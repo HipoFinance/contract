@@ -11,9 +11,14 @@
 //
 // The wallet's mnemonic is read from VERIFY_WALLET_MNEMONIC, or else from the file ~/.config/hipo/verify-testnet-wallet.
 // Set TONCENTER_TESTNET_API_KEY to lift toncenter's anonymous rate limit.
+//
+// The verifier's payments are looked up through toncenter's indexed API (v3). Its older getTransactions (v2) asks a
+// liteserver for the account's history and, since 2026-11, mostly answers 500 "lt not in db" for this account.
+// An earlier payment is reused only while it is among the verifier's last 100 transactions (about six weeks in
+// 2026-11); after that a rerun pays again.
 
 import { compile } from '@ton/blueprint'
-import { Address, beginCell, fromNano, internal, SendMode, Transaction } from '@ton/core'
+import { Address, beginCell, Cell, fromNano, internal, SendMode } from '@ton/core'
 import { mnemonicNew, mnemonicToPrivateKey } from '@ton/crypto'
 import { TonClient, WalletContractV4 } from '@ton/ton'
 import { execFileSync } from 'child_process'
@@ -37,6 +42,7 @@ const verifierApi = 'https://verifier.ton.org/api/v1'
 const userAgent = 'hipo-contract-verify'
 const maxFee = 20_000_000_000n // refuse a quote above 20 GRAM instead of paying it
 const walletFile = join(homedir(), '.config', 'hipo', 'verify-testnet-wallet')
+const toncenterIndex = 'https://testnet.toncenter.com/api/v3'
 
 interface Status {
     code_hash: string
@@ -130,13 +136,13 @@ async function pay(ticket: Extract<Ticket, { status: 'payment_required' }>): Pro
     })
     const keys = await mnemonicToPrivateKey(readMnemonic())
     const wallet = client.open(WalletContractV4.create({ workchain: 0, publicKey: keys.publicKey }))
-    const matches = (tx: Transaction) => isPayment(tx, wallet.address, amount, ticket.comment)
+    const findPayment = (limit: number) =>
+        paced(() => payment(recipient, wallet.address, amount, ticket.comment, limit))
 
-    const earlier = (await paced(() => client.getTransactions(recipient, { limit: 100 }))).find(matches)
+    const earlier = await findPayment(100)
     if (earlier !== undefined) {
-        const hash = earlier.hash().toString('hex')
-        console.info(`Reusing the earlier payment ${hash}`)
-        return hash
+        console.info(`Reusing the earlier payment ${earlier}`)
+        return earlier
     }
 
     const balance = await paced(() => wallet.getBalance())
@@ -164,31 +170,64 @@ async function pay(ticket: Extract<Ticket, { status: 'payment_required' }>): Pro
     )
     for (let attempt = 0; attempt < 60; attempt++) {
         await sleep(3000)
-        const paid = (await paced(() => client.getTransactions(recipient, { limit: 20 }))).find(matches)
+        const paid = await findPayment(20)
         if (paid !== undefined) {
-            const hash = paid.hash().toString('hex')
-            console.info(`Payment landed: ${hash}`)
+            console.info(`Payment landed: ${paid}`)
             await sleep(5000) // let it finalize before the verifier looks it up
-            return hash
+            return paid
         }
     }
     throw new Error('The payment did not reach the verifier within 3 minutes; run again to pick it up once it does')
 }
 
-function isPayment(tx: Transaction, from: Address, amount: bigint, comment: string): boolean {
-    const message = tx.inMessage
-    if (message?.info.type !== 'internal' || message.info.bounced || !message.info.src.equals(from)) {
-        return false
+interface IndexedTransaction {
+    hash: string // base64
+    description: { type: string; aborted?: boolean }
+    in_msg: {
+        source: string | null
+        value: string | null
+        bounced: boolean | null
+        message_content: { body: string } | null
+    } | null
+}
+
+// The hex hash of the newest of the recipient's last `limit` transactions that is our payment: an ordinary,
+// not aborted transaction on an internal, not bounced message from `from`, of at least `amount`, whose body is
+// exactly the text comment. The body is parsed here rather than read from the indexer's decoded comment.
+async function payment(
+    recipient: Address,
+    from: Address,
+    amount: bigint,
+    comment: string,
+    limit: number,
+): Promise<string | undefined> {
+    const query = `account=${recipient.toRawString()}&limit=${limit.toString()}&sort=desc`
+    const headers: Record<string, string> = { 'User-Agent': userAgent }
+    if (process.env.TONCENTER_TESTNET_API_KEY) {
+        headers['X-API-Key'] = process.env.TONCENTER_TESTNET_API_KEY
     }
-    if (message.info.value.coins < amount || tx.description.type !== 'generic' || tx.description.aborted) {
-        return false
-    }
-    try {
-        const body = message.body.beginParse()
-        return body.loadUint(32) === 0 && body.loadStringTail() === comment
-    } catch {
-        return false
-    }
+    const { transactions } = await response<{ transactions: IndexedTransaction[] }>(
+        await fetch(`${toncenterIndex}/transactions?${query}`, { headers }),
+    )
+    const found = transactions.find((tx) => {
+        const message = tx.in_msg
+        if (message?.source == null || message.value == null || message.bounced !== false) {
+            return false
+        }
+        if (!Address.parseRaw(message.source).equals(from) || BigInt(message.value) < amount) {
+            return false
+        }
+        if (tx.description.type !== 'ord' || tx.description.aborted !== false || message.message_content == null) {
+            return false
+        }
+        try {
+            const body = Cell.fromBase64(message.message_content.body).beginParse()
+            return body.loadUint(32) === 0 && body.loadStringTail() === comment
+        } catch {
+            return false
+        }
+    })
+    return found === undefined ? undefined : Buffer.from(found.hash, 'base64').toString('hex')
 }
 
 function readMnemonic(): string[] {
