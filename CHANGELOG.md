@@ -16,10 +16,15 @@ This file starts at **2026-07-16**. Earlier history is in the git log.
 
 ---
 
-## Unreleased — Soft close of the loan auction
+## 2026-11-22 — Soft close of the loan auction
 
-**Treasury code** `5f22ab654edd76d8e96cbf1740d981fe1e78c9493f008b613d839d219f520b8a` (built, not deployed)
+**Treasury code** `5f22ab654edd76d8e96cbf1740d981fe1e78c9493f008b613d839d219f520b8a`
 · Spec [`2026-11-17-soft-close-four-hours.md`](docs/specs/2026-11-17-soft-close-four-hours.md)
+
+Deployed 2026-11-22 at 09:33:56 UTC by the governor, with no migrator (treasury transaction
+`5737e9bb9915720c11ee5fe1a37d46f9545f74afaaebd710e6f4ff916b4509c8`). Checked afterwards: the code
+hash above is live, `get_auction_close` for the next round answers status 0 with its close four
+hours before `participate_since`, and `get_treasury_state` still returns 31 values.
 
 The last bidder before `participate_since` could copy the best bid with a smaller loan, win the tie
 and leave no time to answer. Now new bids stop four hours earlier. A bid in the last 15 minutes

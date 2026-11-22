@@ -1262,6 +1262,10 @@ Worth doing on any constant-only release. It is cheap, and it is the only check 
 
 ## Soft Close of the Loan Auction
 
+> **Already performed on mainnet, 2026-11-22 09:33:56 UTC** (treasury transaction
+> `5737e9bb9915720c11ee5fe1a37d46f9545f74afaaebd710e6f4ff916b4509c8`, code hash `5f22ab65…`, no
+> migrator). Kept as the record of what was run.
+
 New bids stop four hours before `participate_since`. A bid in the last 15 minutes before the close
 moves the close 15 minutes past it, never past `participate_since`. After the close a borrower may
 only shrink its own standing request. Spec: `docs/specs/2026-11-17-soft-close-four-hours.md`.

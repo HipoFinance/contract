@@ -1,6 +1,6 @@
 # Soft close for loan requests, four hours ahead
 
-**Status:** implemented (not deployed)
+**Status:** implemented, deployed 2026-11-22 09:33:56 UTC (treasury code `5f22ab65…`)
 
 ## Problem
 
