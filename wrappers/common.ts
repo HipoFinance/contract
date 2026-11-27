@@ -11,6 +11,7 @@ export const err = {
     invalidComment: 108,
     invalidParameters: 109,
     depositTooSmall: 110,
+    decidingLoans: 111,
 
     notAcceptingLoanRequests: 201,
     unableToParticipate: 202,
@@ -79,7 +80,7 @@ export const op = {
     acceptGovernance: 0x06e237e3,
     setHalter: 0x16bb5b17,
     setStopped: 0x0e5e9773,
-    setInstantMint: 0x535b09d2,
+    // 0x535b09d2 was setInstantMint, retired with the instant_mint flag; never reused.
     setGovernanceFee: 0x470fe5f6,
     setBorrowerFee: 0x3b9a4c17,
     setRoundsImbalance: 0x1b4463b6,

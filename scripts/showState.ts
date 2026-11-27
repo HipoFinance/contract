@@ -34,16 +34,19 @@ export async function run(provider: NetworkProvider) {
         }
     }
     const parentAddress = treasuryState.parent
-    const [balance, maxBurnableTokens, surplus, fees, jettonData, collectionAddressList] = await Promise.all([
-        read(() => treasury.getBalance()),
-        read(() => treasury.getMaxBurnableTokens()),
-        read(() => treasury.getSurplus()),
-        read(() => treasury.getTreasuryFees(0n)),
-        parentAddress != null
-            ? read(() => provider.open(Parent.createFromAddress(parentAddress)).getJettonData())
-            : Promise.resolve(null),
-        Promise.all(collectionKeys.map((key) => read(() => treasury.getCollectionAddress(key)))),
-    ])
+    const [balance, maxBurnableTokens, surplus, fees, pendingTake, jettonData, collectionAddressList] =
+        await Promise.all([
+            read(() => treasury.getBalance()),
+            read(() => treasury.getMaxBurnableTokens()),
+            read(() => treasury.getSurplus()),
+            read(() => treasury.getTreasuryFees(0n)),
+            // null on a treasury that predates get_pending_take
+            read(() => treasury.getPendingTake().catch(() => null)),
+            parentAddress != null
+                ? read(() => provider.open(Parent.createFromAddress(parentAddress)).getJettonData())
+                : Promise.resolve(null),
+            Promise.all(collectionKeys.map((key) => read(() => treasury.getCollectionAddress(key)))),
+        ])
     const collectionAddresses = new Map<bigint, Address>(
         collectionKeys.map((key, i) => [key, collectionAddressList[i]]),
     )
@@ -120,7 +123,27 @@ export async function run(provider: NetworkProvider) {
     )
     console.info('                  %s %s', c.grey('deficit:'), formatDeficit(treasuryState.deficit, c))
     console.info('                  %s %s', c.grey('stopped:'), formatBoolean(treasuryState.stopped, c, false))
+    // Always true since instant minting became the only mode; the getter keeps the slot.
     console.info('             %s %s', c.grey('instant_mint:'), formatBoolean(treasuryState.instantMint, c, true))
+    if (pendingTake == null) {
+        console.info('             %s %s', c.grey('pending_take:'), c.grey('absent (treasury predates the getter)'))
+    } else {
+        // What a deposit is priced with: c coins mint c * total_tokens / (total_coins + pending_take).
+        const depositRate =
+            Number(treasuryState.totalCoins + pendingTake.pendingTake) / Number(treasuryState.totalTokens)
+        console.info(
+            '             %s %s GRAM   %s %s',
+            c.grey('pending_take:'),
+            formatNano(pendingTake.pendingTake),
+            c.grey('Deposit rate:'),
+            c.green(formatExchangeRate(depositRate)),
+        )
+        console.info(
+            '                 %s %s',
+            c.grey('deciding:'),
+            pendingTake.deciding ? c.yellow('yes, deposits are refused until the round is decided') : 'no',
+        )
+    }
     console.info()
 
     console.info('    %s', c.bold('APY'))
@@ -383,6 +406,13 @@ export async function run(provider: NetworkProvider) {
             console.info('                 %s %s', c.grey('staked:'), participation.staked?.size ?? '')
             console.info('           %s %s GRAM', c.grey('total_staked:'), formatNano(participation.totalStaked ?? 0n))
             console.info('       %s %s', c.grey('stake_held_until:'), formatDate(participation.stakeHeldUntil ?? 0n))
+            console.info(
+                '           %s %s',
+                c.grey('pending_take:'),
+                participation.pendingTake == null
+                    ? c.grey('absent (record predates the field)')
+                    : formatNano(participation.pendingTake) + ' GRAM',
+            )
             console.info('     %s %s', c.grey('collection address:'), c.cyan(String(collectionAddress)))
         }
         console.info()

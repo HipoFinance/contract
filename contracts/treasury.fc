@@ -32,7 +32,6 @@ global int deficit;
 global slice parent;
 global cell participations;
 global int stopped?;
-global int instant_mint?;
 global cell loan_config;
 global cell extension;
 
@@ -146,14 +145,14 @@ int min_request_stake(int auction_floors) inline { return (auction_floors >> 32)
 int stake_cap_floor(int auction_floors) inline { return auction_floors & 0xffffffff; }
 
 ;; The root cell's bit budget, against the 1023-bit cell ceiling. Seven varuint16 counters, a
-;; parent address, the participations maybe-flag and two flags; the three refs (participations when
+;; parent address, the participations maybe-flag and one flag; the three refs (participations when
 ;; not empty, loan_config, extension) are counted separately.
 ;;
-;;   - every counter at a value the coin supply allows (< 2^63 nano, so 8 bytes): 7 x 68 + 270 = 746
-;;   - varuint16's own maximum (>= 2^112):                                       7 x 124 + 270 = 1138
+;;   - every counter at a value the coin supply allows (< 2^63 nano, so 8 bytes): 7 x 68 + 269 = 745
+;;   - varuint16's own maximum (>= 2^112):                                       7 x 124 + 269 = 1137
 ;;
 ;; Only the second overflows, and it is unreachable: no counter here can exceed the coin supply, which
-;; caps them at about 5.1e18 nano. Adding an eighth counter costs another 68 bits of the 277 that are
+;; caps them at about 5.1e18 nano. Adding an eighth counter costs another 68 bits of the 278 that are
 ;; left. Loan-side settings do not belong here: every transaction loads and stores this cell, and
 ;; they go in loan_config, which only the lending handlers open.
 () save_data() impure inline_ref {
@@ -168,7 +167,6 @@ int stake_cap_floor(int auction_floors) inline { return auction_floors & 0xfffff
         .store_slice(parent)
         .store_dict(participations)
         .store_int(stopped?, 1)
-        .store_int(instant_mint?, 1)
         .store_ref(loan_config)
         .store_ref(extension)
         .end_cell()
@@ -187,7 +185,6 @@ int stake_cap_floor(int auction_floors) inline { return auction_floors & 0xfffff
     parent = ds~load_msg_addr();
     participations = ds~load_dict();
     stopped? = ds~load_int(1);
-    instant_mint? = ds~load_int(1);
     loan_config = ds~load_ref();
     extension = ds~load_ref();
     ds.end_parse();
@@ -245,6 +242,12 @@ int stake_cap_floor(int auction_floors) inline { return auction_floors & 0xfffff
     s.end_parse();
 }
 
+;; pending_take is the last field: the sum of the min_payment of this round's loans that are decided but
+;; not yet recovered, each as stored with the loan (an accrued loan's is already scaled to its accrued
+;; size). It is 0 while the round is open, grows by each loan's min_payment in decide_loan_requests as
+;; the loan enters accrued, and shrinks by it, clamped at 0, in recover_stake_result. Every other write
+;; of the record carries it unchanged. deposit_coins sums it over the rounds that still owe their
+;; reward, and mints at the rate the pool will have once those rounds have booked it.
 builder pack_participation
     ( int state
     , int size
@@ -260,6 +263,7 @@ builder pack_participation
     , int current_vset_hash
     , int stake_held_for
     , int stake_held_until
+    , int pending_take
     ) inline_ref {
     return begin_cell()
         .store_uint(state, 4)
@@ -275,7 +279,8 @@ builder pack_participation
         .store_coins(total_recovered)
         .store_uint(current_vset_hash, 256)
         .store_uint(stake_held_for, 32)
-        .store_uint(stake_held_until, 32);
+        .store_uint(stake_held_until, 32)
+        .store_coins(pending_take);
 }
 
 var unpack_participation(slice s) inline_ref {
@@ -293,6 +298,7 @@ var unpack_participation(slice s) inline_ref {
     int current_vset_hash = s~load_uint(256);
     int stake_held_for = s~load_uint(32);
     int stake_held_until = s~load_uint(32);
+    int pending_take = s~load_coins();
     s.end_parse();
     return
         ( state
@@ -309,20 +315,55 @@ var unpack_participation(slice s) inline_ref {
         , current_vset_hash
         , stake_held_for
         , stake_held_until
+        , pending_take
         );
 }
 
 int owes_reward?(int state) inline {
     ;; A round that has not settled yet still adds its reward to total_coins when it does. No later
-    ;; round may burn its bills before that happens, otherwise the deferred deposits of that later
-    ;; round mint at a rate which excludes the reward and capture a part of it.
+    ;; round may burn its bills before that happens, otherwise its bills burn at a rate which excludes
+    ;; that reward. These are also the rounds whose pending take deposit_coins prices a deposit with.
     return (state > participation::open) & (state < participation::ready_to_burn);
 }
 
 int holds_bills?(int state) inline {
-    ;; A round holds deposit and unstake bills from the moment it is committed until its collection
-    ;; burns them, which includes a round that has settled but is still waiting behind the barrier.
+    ;; A round holds bills from the moment it is committed until its collection burns them, which
+    ;; includes a round that has settled but is still waiting behind the barrier. Deposits no longer
+    ;; mint bills; unstakes still do, and so did deposits made before instant minting was the only mode.
     return (state > participation::open) & (state < participation::burning);
+}
+
+;; The pending take of a packed participation, read without unpacking it: past state, size and the
+;; seven dict flags (their refs are not in the bits), the two coins, the vset hash and the two times.
+int participation_pending_take(slice v) inline {
+    v~skip_bits(4 + 16 + 7);
+    v~load_coins();
+    v~load_coins();
+    v~skip_bits(256 + 32 + 32);
+    return v~load_coins();
+}
+
+;; The pending take of every round that still owes its reward, net of the governance fee that
+;; recover_stake_result will take from it at the current rate, and whether a round is in distributing.
+;; While a round is distributing its loans are still entering accrued, so its pending take is not
+;; complete yet; deposit_coins refuses deposits then. Read by deposit_coins and get_pending_take, so
+;; the quote and the mint can never disagree.
+(int, int) pool_pending_take() inline {
+    int pending = 0;
+    int deciding? = false;
+    int k = -1;
+    do {
+        ( k, slice v, int f? ) = participations.udict_get_next?(32, k);
+        if f? {
+            int state = v.preload_uint(4);
+            if owes_reward?(state) {
+                deciding? |= state == participation::distributing;
+                pending += participation_pending_take(v);
+            }
+        }
+    } until ~ f?;
+    int governance_fee = loan_config.begin_parse().preload_uint(16);
+    return ( pending - muldiv(pending, governance_fee, 65535), deciding? );
 }
 
 ;; borrower_reward_share is 16 bits out of 65535, not 8 out of 255: one step of the old scale moved
@@ -389,7 +430,7 @@ cell find_code(cell dict, int round_since) inline {
         owner = src;
     }
 
-    ( int total_fee, int proxy_save_coins_fee ) = deposit_coins_fee(ownership_assigned_amount);
+    int total_fee = deposit_coins_fee(ownership_assigned_amount);
     int incoming_ton = get_incoming_value().pair_first();
     int max_coins = incoming_ton - total_fee;
     ifnot coins {
@@ -398,74 +439,36 @@ cell find_code(cell dict, int round_since) inline {
     int enough_fee? = (max_coins >= coins) & (max_coins > 0);
     ( int owner_wc, _ ) = parse_std_addr(owner);
 
-    int tokens = muldiv(coins, total_tokens, total_coins);
+    ;; Deposits mint at the rate after the owing rounds settle: the coins this deposit adds cannot be
+    ;; lent in a round whose lendable amount is already fixed, so the pending take of those rounds is
+    ;; counted in the pool's value, at the governance fee recover_stake_result will take from it. A
+    ;; depositor who holds until those rounds book their take keeps the value of the deposit, and the
+    ;; holders whose stake earns it keep all of it. With no round owing this is total_coins alone.
+    ( int pending_net, int deciding? ) = pool_pending_take();
+    int tokens = muldiv(coins, total_tokens, total_coins + pending_net);
 
     throw_unless(err::only_basechain_allowed, owner_wc == chain::base);
     throw_unless(err::insufficient_fee, enough_fee?);
     throw_if(err::stopped, stopped?);
+    ;; Refuse deposits while distributing: the round's lendable amount is fixed but its loans are still
+    ;; entering accrued, so its pending take is not complete until the decision ends. The deposit
+    ;; bounces back to the sender. get_pending_take reports this, so an app can wait instead.
+    throw_if(err::deciding_loans, deciding?);
     throw_unless(err::deposit_too_small, tokens > 0);
-
-    int round_since = 0;
-    ifnot instant_mint? {
-        int k = 1 << 32;
-        do {
-            ( k, slice v, int f? ) = participations.udict_get_prev?(32, k);
-            if f? {
-                int state = v~load_uint(4);
-                if holds_bills?(state) {
-                    ;; stake after rewards for this round has been distributed
-                    round_since = k;
-                    f? = false;
-                }
-            }
-        } until ~ f?;
-    }
 
     raw_reserve(coins, reserve::add_original_balance);
 
-    ifnot round_since {
-        total_coins += coins;
-        total_tokens += tokens;
+    total_coins += coins;
+    total_tokens += tokens;
 
-        builder minted = begin_cell()
-            .store_uint(op::proxy_tokens_minted, 32)
-            .store_uint(query_id, 64)
-            .store_coins(tokens)
-            .store_coins(coins)
-            .store_slice(owner)
-            .store_uint(round_since, 32);
-        send_msg(false, parent.to_builder(), null(), minted, 0, send::unreserved_balance);
-    } else {
-        total_staking += coins;
-
-        unpack_extension();
-
-        cell collection_code = collection_codes.find_code(round_since);
-        cell bill_code = bill_codes.find_code(round_since);
-
-        ( builder collection
-        , builder state_init
-        , _
-        ) = create_collection_address(my_address(), round_since, bill_code, collection_code);
-
-        builder save = begin_cell()
-            .store_uint(op::proxy_save_coins, 32)
-            .store_uint(query_id, 64)
-            .store_coins(coins)
-            .store_slice(owner)
-            .store_uint(round_since, 32);
-        send_msg(false, parent.to_builder(), null(), save, proxy_save_coins_fee, send::pay_gas_separately);
-
-        builder mint = begin_cell()
-            .store_uint(op::mint_bill, 32)
-            .store_uint(query_id, 64)
-            .store_coins(coins)
-            .store_int(false, 1)
-            .store_slice(owner)
-            .store_slice(parent)
-            .store_coins(ownership_assigned_amount);
-        send_msg(false, collection, state_init, mint, 0, send::unreserved_balance);
-    }
+    builder minted = begin_cell()
+        .store_uint(op::proxy_tokens_minted, 32)
+        .store_uint(query_id, 64)
+        .store_coins(tokens)
+        .store_coins(coins)
+        .store_slice(owner)
+        .store_uint(0, 32);
+    send_msg(false, parent.to_builder(), null(), minted, 0, send::unreserved_balance);
 }
 
 () reserve_tokens(slice src, slice s) impure inline {
@@ -844,7 +847,7 @@ cell find_code(cell dict, int round_since) inline {
     int lower_peer? = false;
     ( slice ps, int f? ) = participations.udict_get?(32, next_round_since);
     if f? {
-        ( state, size, sorted, requests, _, _, _, _, _, _, _, _, _, auction_close ) = unpack_participation(ps);
+        ( state, size, sorted, requests, _, _, _, _, _, _, _, _, _, auction_close, _ ) = unpack_participation(ps);
         ( slice old_request, int e? ) = requests~udict_delete_get?(256, borrower_addr);
         if e? {
             size -= 1;
@@ -1007,7 +1010,7 @@ cell find_code(cell dict, int round_since) inline {
 
     builder pb = pack_participation(
         state, size, sorted, requests, new_dict(), new_dict(), new_dict(), new_dict(), new_dict(),
-        0, 0, 0, 0, auction_close
+        0, 0, 0, 0, auction_close, 0
     );
     participations~udict_set_builder(32, next_round_since, pb);
 }
@@ -1026,7 +1029,7 @@ cell find_code(cell dict, int round_since) inline {
         query_id = cur_lt();
     }
     ( slice ps, _ ) = participations.udict_get?(32, round_since);
-    ( int state, int size, cell sorted, cell requests, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
+    ( int state, int size, cell sorted, cell requests, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
     ( _, _, int participate_until, _, int next_round_until, int stake_held_for ) = get_times();
 
     int current_vset_hash = config_param(config::current_validators).cell_hash();
@@ -1071,7 +1074,7 @@ cell find_code(cell dict, int round_since) inline {
     int last_total_staked = 0;
     ( _, ps, int f? ) = participations.udict_get_prev?(32, round_since);
     if f? {
-        ( _, _, _, _, _, _, _, _, _, last_total_staked, _, _, _, _ ) = unpack_participation(ps);
+        ( _, _, _, _, _, _, _, _, _, last_total_staked, _, _, _, _, _ ) = unpack_participation(ps);
     }
     ( _, _, _, int rounds_imbalance, _, _ ) = unpack_loan_config();
     int available_max = muldiv(available_now + last_total_staked, rounds_imbalance + 1 + 256, 512);
@@ -1087,7 +1090,7 @@ cell find_code(cell dict, int round_since) inline {
         ;; decrement it once per refund, and calculate_min_coins keeps reserving each one's fee
         builder pb = pack_participation(
             state, size, new_dict(), new_dict(), requests, new_dict(), new_dict(), new_dict(), new_dict(),
-            0, 0, current_vset_hash, stake_held_for, stake_held_until
+            0, 0, current_vset_hash, stake_held_for, stake_held_until, 0
         );
         participations~udict_set_builder(32, round_since, pb);
 
@@ -1100,7 +1103,7 @@ cell find_code(cell dict, int round_since) inline {
         ;; use total_staked field as a temp var for storing available amount
         builder pb = pack_participation(
             state, size, sorted, requests, new_dict(), new_dict(), new_dict(), new_dict(), new_dict(),
-            available, 0, current_vset_hash, stake_held_for, stake_held_until
+            available, 0, current_vset_hash, stake_held_for, stake_held_until, 0
         );
         participations~udict_set_builder(32, round_since, pb);
 
@@ -1132,6 +1135,7 @@ cell find_code(cell dict, int round_since) inline {
     , int current_vset_hash
     , int stake_held_for
     , int stake_held_until
+    , int pending_take
     ) = unpack_participation(ps);
     ( _, int participate_since, _, _, _, _ ) = get_times();
 
@@ -1144,7 +1148,7 @@ cell find_code(cell dict, int round_since) inline {
 
     builder pb = pack_participation(
         state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
-        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until
+        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take
     );
     participations~udict_set_builder(32, round_since, pb);
 
@@ -1183,6 +1187,7 @@ cell find_code(cell dict, int round_since) inline {
     , int current_vset_hash
     , int stake_held_for
     , int stake_held_until
+    , int pending_take
     ) = unpack_participation(ps);
 
     int available = total_staked; ;; use the total_staked field as a temp var for available amount
@@ -1266,10 +1271,12 @@ cell find_code(cell dict, int round_since) inline {
                 request_fee, max_stake, new_stake_msg
             );
             accrued~udict_set_builder(256, borrower_addr, accrued_request);
+            pending_take += accrued_min_payment;
         } else {
             ;; No accrual, and available is left as it was, so this loan's share goes on to the loans
             ;; after it rather than sitting idle.
             accrued~udict_set(256, borrower_addr, request);
+            pending_take += min_payment;
         }
     }
 
@@ -1295,7 +1302,7 @@ cell find_code(cell dict, int round_since) inline {
 
     builder pb = pack_participation(
         state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
-        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until
+        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take
     );
     participations~udict_set_builder(32, round_since, pb);
 }
@@ -1355,12 +1362,13 @@ cell find_code(cell dict, int round_since) inline {
                 , int current_vset_hash
                 , int stake_held_for
                 , int stake_held_until
+                , int pending_take
                 ) = unpack_participation(v);
 
                 builder pb = pack_participation(
                     participation::burning, size, sorted, requests, rejected, accepted, accrued,
                     staked, recovering, total_staked, total_recovered, current_vset_hash,
-                    stake_held_for, stake_held_until
+                    stake_held_for, stake_held_until, pending_take
                 );
                 participations~udict_set_builder(32, k, pb);
 
@@ -1434,6 +1442,7 @@ cell find_code(cell dict, int round_since) inline {
     , int current_vset_hash
     , int stake_held_for
     , int stake_held_until
+    , int pending_take
     ) = unpack_participation(ps);
 
     ( int total_fee, int proxy_new_stake_fee, _ ) = request_loan_fee();
@@ -1520,7 +1529,7 @@ cell find_code(cell dict, int round_since) inline {
 
     builder pb = pack_participation(
         state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
-        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until
+        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take
     );
     participations~udict_set_builder(32, round_since, pb);
 
@@ -1548,6 +1557,7 @@ cell find_code(cell dict, int round_since) inline {
     , int current_vset_hash
     , int stake_held_for
     , int stake_held_until
+    , int pending_take
     ) = unpack_participation(ps);
     int new_vset_hash = config_param(config::current_validators).cell_hash();
     ( _, int next_round_since ) = get_vset_times(config::current_validators);
@@ -1567,7 +1577,7 @@ cell find_code(cell dict, int round_since) inline {
 
     builder pb = pack_participation(
         state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
-        total_staked, total_recovered, new_vset_hash, stake_held_for, stake_held_until
+        total_staked, total_recovered, new_vset_hash, stake_held_for, stake_held_until, pending_take
     );
     participations~udict_set_builder(32, round_since, pb);
 
@@ -1597,6 +1607,7 @@ cell find_code(cell dict, int round_since) inline {
     , int current_vset_hash
     , int stake_held_for
     , int stake_held_until
+    , int pending_take
     ) = unpack_participation(ps);
 
     throw_unless(err::not_ready_to_finish_participation, state == participation::held);
@@ -1608,7 +1619,7 @@ cell find_code(cell dict, int round_since) inline {
 
     builder pb = pack_participation(
         state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
-        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until
+        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take
     );
     participations~udict_set_builder(32, round_since, pb);
 
@@ -1645,6 +1656,7 @@ cell find_code(cell dict, int round_since) inline {
     , int current_vset_hash
     , int stake_held_for
     , int stake_held_until
+    , int pending_take
     ) = unpack_participation(ps);
 
     ( _, _, int recover_stake_fee ) = request_loan_fee();
@@ -1683,7 +1695,7 @@ cell find_code(cell dict, int round_since) inline {
 
     builder pb = pack_participation(
         state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
-        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until
+        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take
     );
     participations~udict_set_builder(32, round_since, pb);
 }
@@ -1754,6 +1766,7 @@ cell find_code(cell dict, int round_since) inline {
         , int current_vset_hash
         , int stake_held_for
         , int stake_held_until
+        , int pending_take
         ) = unpack_participation(ps);
 
         ( slice request, int e? ) = recovering~udict_delete_get?(256, borrower_addr);
@@ -1773,6 +1786,10 @@ cell find_code(cell dict, int round_since) inline {
             , _
             , _
             ) = unpack_request(request);
+            ;; This loan's agreed take leaves the round's pending take, whatever the loan pays: what it
+            ;; does pay is booked into total_coins below. Clamped, so a record that never counted the
+            ;; loan cannot drive it negative.
+            pending_take -= min(pending_take, min_payment);
 
             int fee = 0;
             int new_coins = 0;
@@ -1884,16 +1901,16 @@ cell find_code(cell dict, int round_since) inline {
                 ;;
                 ;; This round has settled, but an older round may still add its reward to total_coins,
                 ;; for example when the elector rejects this round's stake instantly and it finishes
-                ;; ahead of an older round that is still validating. Burning the bills now would mint
-                ;; this round's deferred deposits at a rate that excludes that reward and let them
-                ;; capture a part of it. Hold the bills instead; burn_ready_participations below burns
-                ;; every settled round in round_since order, once no older round owes a reward.
+                ;; ahead of an older round that is still validating. Burning the bills now would burn
+                ;; this round's bills at a rate that excludes that reward. Hold the bills instead;
+                ;; burn_ready_participations below burns every settled round in round_since order,
+                ;; once no older round owes a reward.
                 state = participation::ready_to_burn;
             }
 
             builder pb = pack_participation(
                 state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
-                total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until
+                total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take
             );
             participations~udict_set_builder(32, round_since, pb);
 
@@ -1976,6 +1993,7 @@ cell find_code(cell dict, int round_since) inline {
     , int current_vset_hash
     , int stake_held_for
     , int stake_held_until
+    , int pending_take
     ) = unpack_participation(ps);
 
     log_finish(round_since, total_staked, total_recovered, total_coins, total_tokens);
@@ -2056,21 +2074,6 @@ cell find_code(cell dict, int round_since) inline {
 
     int query_id = s~load_uint(64);
     stopped? = s~load_int(1);
-    s.end_parse();
-
-    throw_unless(err::access_denied, equal_slice_bits(src, governor) | equal_slice_bits(src, halter));
-
-    builder excess = begin_cell()
-        .store_uint(op::gas_excess, 32)
-        .store_uint(query_id, 64);
-    send_msg(false, src.to_builder(), null(), excess, 0, send::remaining_value + send::ignore_errors);
-}
-
-() set_instant_mint(slice src, slice s) impure inline {
-    unpack_extension();
-
-    int query_id = s~load_uint(64);
-    instant_mint? = s~load_int(1);
     s.end_parse();
 
     throw_unless(err::access_denied, equal_slice_bits(src, governor) | equal_slice_bits(src, halter));
@@ -2249,7 +2252,7 @@ cell find_code(cell dict, int round_since) inline {
     if f? {
         ;; the guard below relies on vset_hash actually being current_vset_hash (the 12th of
         ;; unpack_participation's 14 fields), not total_recovered (the 11th)
-        ( _, _, _, _, _, _, _, _, _, _, _, vset_hash, _, stake_held_until ) = unpack_participation(ps);
+        ( _, _, _, _, _, _, _, _, _, _, _, vset_hash, _, stake_held_until, _ ) = unpack_participation(ps);
     }
     int previous = config_param(config::previous_validators).cell_hash();
     int current = config_param(config::current_validators).cell_hash();
@@ -2273,7 +2276,7 @@ cell find_code(cell dict, int round_since) inline {
     int state = -1;
     ( slice ps, int f? ) = participations.udict_get?(32, round_since);
     if f? {
-        ( state, _, _, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
+        ( state, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
     }
 
     throw_unless(err::access_denied, equal_slice_bits(src, governor) | equal_slice_bits(src, halter));
@@ -2303,13 +2306,16 @@ cell find_code(cell dict, int round_since) inline {
     int state = -1;
     ( slice ps, int found? ) = participations.udict_get?(32, round_since);
     if found? {
-        ( state, _, _, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
+        ( state, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
     }
     ( _, int fixed_parent_addr ) = parse_std_addr(fixed_parent);
     ( _, int f?) = old_parents.udict_get?(256, fixed_parent_addr);
 
     throw_unless(err::access_denied, equal_slice_bits(src, governor));
     throw_unless(err::invalid_parameters, equal_slice_bits(fixed_parent, parent) | f?);
+    ;; Only unstake bills. Deposits no longer mint bills, and a deposit bill's mint_tokens would mint at
+    ;; total_coins / total_tokens without the pending take and take its coins out of total_staking.
+    throw_unless(err::invalid_parameters, unstake?);
     ;; deliberately wider than holds_bills?, which stops short of burning. A gap in the burn chain
     ;; only becomes visible once the round is already burning, and the chain cannot be finished
     ;; without stepping over the gap, so this is the one window in which the lost bill can be put
@@ -2356,7 +2362,7 @@ cell find_code(cell dict, int round_since) inline {
     int state = -1;
     ( slice ps, int f? ) = participations.udict_get?(32, round_since);
     if f? {
-        ( state, _, _, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
+        ( state, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
     }
 
     throw_unless(err::access_denied, equal_slice_bits(src, governor) | equal_slice_bits(src, halter));
@@ -2383,12 +2389,13 @@ cell find_code(cell dict, int round_since) inline {
         , int current_vset_hash
         , int stake_held_for
         , int stake_held_until
+        , int pending_take
         ) = unpack_participation(ps);
 
         builder pb = pack_participation(
             participation::burning, size, sorted, requests, rejected, accepted, accrued, staked,
             recovering, total_staked, total_recovered, current_vset_hash, stake_held_for,
-            stake_held_until
+            stake_held_until, pending_take
         );
         participations~udict_set_builder(32, round_since, pb);
 
@@ -2494,6 +2501,7 @@ int calculate_min_coins() inline_ref {
             , _
             , int total_staked
             , int total_recovered
+            , _
             , _
             , _
             , _
@@ -2846,10 +2854,6 @@ int calculate_min_coins() inline_ref {
         return set_stopped(src, s);
     }
 
-    if op == op::set_instant_mint {
-        return set_instant_mint(src, s);
-    }
-
     if op == op::set_borrower_fee {
         return set_borrower_fee(src, s);
     }
@@ -3039,7 +3043,7 @@ var get_treasury_state() method_id {
         , participations
         , rounds_imbalance
         , stopped?
-        , instant_mint?
+        , true ;; instant mint, the only mode; the slot stays so that no positional reader moves
         , loan_codes
         , previous_rate
         , current_rate
@@ -3090,7 +3094,7 @@ var get_treasury_state() method_id {
     , cell accrued
     , cell staked
     , cell recovering
-    , _, _, _, _, _
+    , _, _, _, _, _, _
     ) = unpack_participation(ps);
 
     int stage = 0;
@@ -3144,7 +3148,49 @@ var get_participation(int round_since) method_id {
     load_data();
 
     ( slice ps, _ ) = participations.udict_get?(32, round_since);
-    return unpack_participation(ps);
+    ;; The same 14 values as before pending_take was stored; get_pending_take reports the pool's sum.
+    ( int state
+    , int size
+    , cell sorted
+    , cell requests
+    , cell rejected
+    , cell accepted
+    , cell accrued
+    , cell staked
+    , cell recovering
+    , int total_staked
+    , int total_recovered
+    , int current_vset_hash
+    , int stake_held_for
+    , int stake_held_until
+    , _
+    ) = unpack_participation(ps);
+    return
+        ( state
+        , size
+        , sorted
+        , requests
+        , rejected
+        , accepted
+        , accrued
+        , staked
+        , recovering
+        , total_staked
+        , total_recovered
+        , current_vset_hash
+        , stake_held_for
+        , stake_held_until
+        );
+}
+
+;; What deposit_coins prices a deposit with, so a quote matches the mint: a deposit of c coins (after
+;; fees) gets muldiv(c, total_tokens, total_coins + pending_take) tokens. pending_take is the agreed take
+;; of the loans of every round that still owes its reward, net of the current governance fee. deciding?
+;; is true while a round is distributing, when deposit_coins refuses deposits; an app should wait.
+(int, int) get_pending_take() method_id {
+    load_data();
+
+    return pool_pending_take();
 }
 
 ;; The soft close of a round's loan auction, without knowing that an open round keeps S in its
@@ -3168,7 +3214,7 @@ var get_participation(int round_since) method_id {
     ifnot f? {
         return ( 0, base_close, base_close, participate_since );
     }
-    ( int state, _, _, _, _, _, _, _, _, _, _, _, _, int auction_close ) = unpack_participation(ps);
+    ( int state, _, _, _, _, _, _, _, _, _, _, _, _, int auction_close, _ ) = unpack_participation(ps);
     if state != participation::open {
         return ( 2, 0, 0, 0 );
     }
@@ -3215,7 +3261,7 @@ slice get_loan_address(slice borrower, int round_since) method_id {
 }
 
 var get_treasury_fees(int ownership_assigned_amount) method_id {
-    ( int deposit_fee, _ ) = deposit_coins_fee(ownership_assigned_amount);
+    int deposit_fee = deposit_coins_fee(ownership_assigned_amount);
     ( int loan_fee, _, _ ) = request_loan_fee();
     return
         ( loan_fee

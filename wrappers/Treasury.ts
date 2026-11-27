@@ -124,6 +124,25 @@ export interface Participation {
     currentVsetHash?: bigint
     stakeHeldFor?: bigint
     stakeHeldUntil?: bigint
+    /**
+     * The min_payment of this round's loans that are decided but not yet recovered: 0 while open, plus
+     * each loan's min_payment as it enters accrued, minus it as the loan is recovered. The last field of
+     * the record; absent (undefined) on a record stored before the field existed. Written as 0 when left
+     * out. `get_participation` does not return it; read it from the participations dict, and the pool's
+     * sum from `getPendingTake`.
+     */
+    pendingTake?: bigint
+}
+
+/** What `getPendingTake` returns: what a deposit is priced with, and whether deposits are refused now. */
+export interface PendingTake {
+    /**
+     * The pending take of every round that still owes its reward, net of the current governance fee. A
+     * deposit of `c` coins (after fees) mints `c * totalTokens / (totalCoins + pendingTake)` tokens.
+     */
+    pendingTake: bigint
+    /** True while a round is distributing; a deposit is refused (bounced) then, so wait. */
+    deciding: boolean
 }
 
 export interface TreasuryConfig {
@@ -142,7 +161,6 @@ export interface TreasuryConfig {
     participations: Dictionary<bigint, Participation>
     roundsImbalance: bigint
     stopped: boolean
-    instantMint: boolean
     loanCodes: Dictionary<bigint, Cell>
     previousRate: bigint
     currentRate: bigint
@@ -196,6 +214,12 @@ export interface TreasuryConfig {
     stakeCapFloor?: bigint
 }
 
+/** `get_treasury_state`'s tuple: the stored fields, and the instant-mint slot it keeps for positional readers. */
+export interface TreasuryState extends TreasuryConfig {
+    /** Always true: instant minting is the only mode. The slot stays so that no positional reader moves. */
+    instantMint: boolean
+}
+
 export function treasuryConfigToCell(config: TreasuryConfig): Cell {
     const treasuryExtension = beginCell()
         .storeCoins(config.previousRate)
@@ -232,7 +256,6 @@ export function treasuryConfigToCell(config: TreasuryConfig): Cell {
         .storeAddress(config.parent)
         .storeDict(config.participations)
         .storeBit(config.stopped)
-        .storeBit(config.instantMint)
         .storeRef(loanConfig)
         .storeRef(treasuryExtension)
         .endCell()
@@ -305,9 +328,10 @@ export const participationDictionaryValue: DictionaryValue<Participation> = {
             .storeUint(src.currentVsetHash ?? 0, 256)
             .storeUint(src.stakeHeldFor ?? 0, 32)
             .storeUint(src.stakeHeldUntil ?? 0, 32)
+            .storeCoins(src.pendingTake ?? 0)
     },
     parse: function (src: Slice): Participation {
-        return {
+        const participation: Participation = {
             // eslint-disable-next-line @typescript-eslint/no-unsafe-enum-assignment -- the chain stores the state as a uint
             state: src.loadUint(4),
             size: src.loadUintBig(16),
@@ -324,6 +348,11 @@ export const participationDictionaryValue: DictionaryValue<Participation> = {
             stakeHeldFor: src.loadUintBig(32),
             stakeHeldUntil: src.loadUintBig(32),
         }
+        // read when present: a record stored before the field existed ends at stake_held_until
+        if (src.remainingBits > 0) {
+            participation.pendingTake = src.loadCoins()
+        }
+        return participation
     },
 }
 
@@ -608,29 +637,6 @@ export class Treasury implements Contract {
                 .storeUint(op.setStopped, 32)
                 .storeUint(opts.queryId ?? 0, 64)
                 .storeBit(opts.newStopped)
-                .endCell(),
-        })
-    }
-
-    async sendSetInstantMint(
-        provider: ContractProvider,
-        via: Sender,
-        opts: {
-            value: bigint | string
-            bounce?: boolean
-            sendMode?: SendMode
-            queryId?: bigint
-            newInstantMint: boolean
-        },
-    ) {
-        await this.sendMessage(provider, via, {
-            value: opts.value,
-            bounce: opts.bounce,
-            sendMode: opts.sendMode,
-            body: beginCell()
-                .storeUint(op.setInstantMint, 32)
-                .storeUint(opts.queryId ?? 0, 64)
-                .storeBit(opts.newInstantMint)
                 .endCell(),
         })
     }
@@ -1173,7 +1179,7 @@ export class Treasury implements Contract {
      * The tuple is append-only and covers every field the treasury stores; it does not mirror storage
      * order.
      */
-    async getTreasuryState(provider: ContractProvider): Promise<TreasuryConfig> {
+    async getTreasuryState(provider: ContractProvider): Promise<TreasuryState> {
         const { stack } = await provider.get('get_treasury_state', [])
 
         const totalCoins = stack.readBigNumber()
@@ -1354,6 +1360,18 @@ export class Treasury implements Contract {
             requestLoanFee: stack.readBigNumber(),
             depositCoinsFee: stack.readBigNumber(),
             unstakeAllTokensFee: stack.readBigNumber(),
+        }
+    }
+
+    /**
+     * What a deposit is priced with: a deposit of `c` coins (after fees) mints
+     * `c * totalTokens / (totalCoins + pendingTake)` tokens, and `deciding` says deposits are refused now.
+     */
+    async getPendingTake(provider: ContractProvider): Promise<PendingTake> {
+        const { stack } = await provider.get('get_pending_take', [])
+        return {
+            pendingTake: stack.readBigNumber(),
+            deciding: stack.readBoolean(),
         }
     }
 

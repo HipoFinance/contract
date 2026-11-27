@@ -326,10 +326,8 @@ set_stopped#0e5e9773
     new_stopped:Bool
         = InternalMsgBody;
 
-set_instant_mint#535b09d2
-    query_id:uint64
-    new_instant_mint:Bool
-        = InternalMsgBody;
+// 0x535b09d2 was set_instant_mint. Retired with the instant_mint flag, when instant minting became the
+// only mode; the treasury refuses it like any unknown op, and the number is never reused.
 
 set_governance_fee#470fe5f6
     query_id:uint64
@@ -385,6 +383,7 @@ retry_recover_stakes#2b7ad9e8
     round_since:uint32
         = InternalMsgBody;
 
+// Unstake bills only: unstake = false is refused, since deposits no longer mint bills.
 retry_mint_bill#654de488
     query_id:uint64
     round_since:uint32
@@ -790,6 +789,11 @@ participation#_
     current_vset_hash:bits256
     stake_held_for:uint32
     stake_held_until:uint32
+    // the min_payment of this round's loans that are decided but not yet recovered: 0 while open,
+    // + each loan's min_payment as it enters accrued, - it as the loan is recovered. A deposit mints
+    // at total_tokens / (total_coins + the sum of this over the rounds that owe their reward, less
+    // the governance fee); get_pending_take returns that sum.
+    pending_take:Coins
         = Participation;
 
 extension#_
@@ -831,7 +835,6 @@ treasury_storage#_
     parent:MsgAddress
     participations:(HashmapE 32 Participation)
     stopped:Bool
-    instant_mint:Bool
     loan_config:^LoanConfig
     extension:^Extension
         = TreasuryStorage;

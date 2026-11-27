@@ -106,9 +106,32 @@ async function snapshot(treasury: SandboxContract<Treasury>, code: Cell, data: C
         ['collection_codes', dictSize(s.collectionCodes)],
         ['bill_codes', dictSize(s.billCodes)],
         ['old_parents', dictSize(s.oldParents)],
+        ['pending_take', await pendingTake(treasury)],
     ]
 
+    // Each participation's pending take, the one field of a participation record this diff reads: a
+    // migration that adds or rewrites it shows here per round, and any other field it touches still
+    // moves the data hash above.
+    for (const [round, participation] of [...s.participations].sort(([a], [b]) => (a < b ? -1 : 1))) {
+        fields.push([
+            `participation ${String(round)} pending_take`,
+            participation.pendingTake == null
+                ? 'absent (record predates the field)'
+                : String(participation.pendingTake),
+        ])
+    }
+
     return { ...shell, fields }
+}
+
+// get_pending_take, or `absent` on a treasury whose code predates it.
+async function pendingTake(treasury: SandboxContract<Treasury>): Promise<string> {
+    try {
+        const p = await treasury.getPendingTake()
+        return `${String(p.pendingTake)}${p.deciding ? ' (deciding)' : ''}`
+    } catch {
+        return 'absent (getter not in this code)'
+    }
 }
 
 async function accountCells(blockchain: Blockchain, address: Address): Promise<{ code: Cell; data: Cell }> {

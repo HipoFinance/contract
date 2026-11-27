@@ -14,7 +14,6 @@ global int deficit;
 global slice parent;
 global cell participations;
 global int stopped?;
-global int instant_mint?;
 global cell loan_config;
 global cell extension;
 
@@ -43,7 +42,6 @@ global cell old_parents;
     parent = ds~load_msg_addr();
     participations = ds~load_dict();
     stopped? = ds~load_int(1);
-    instant_mint? = ds~load_int(1);
     loan_config = ds~load_ref();
     extension = ds~load_ref();
     ds.end_parse();

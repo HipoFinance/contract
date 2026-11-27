@@ -448,18 +448,14 @@ int send_tokens_fee() {
     return storage_fee + compute_fee + forward_fee;
 }
 
-(int, int) deposit_coins_fee(int ownership_assigned_amount) {
+int deposit_coins_fee(int ownership_assigned_amount) {
+    ;; A deposit always mints at once: deposit_coins, then proxy_tokens_minted in the parent and
+    ;; tokens_minted in the owner's wallet, which notifies the owner. No deposit sends proxy_save_coins
+    ;; or mints a bill any more, so that path is no longer charged.
     int storage_fee = wallet_storage_fee();
 
     int compute_gas =
         gas::deposit_coins +
-        gas::proxy_save_coins +
-        gas::save_coins +
-        gas::mint_bill +
-        gas::assign_bill +
-        gas::burn_bill +
-        gas::bill_burned +
-        gas::mint_tokens +
         gas::proxy_tokens_minted +
         gas::tokens_minted;
     int compute_fee = get_compute_fee(compute_gas, false);
@@ -468,30 +464,11 @@ int send_tokens_fee() {
     int m_fwd_fee = get_forward_fee(1, 1023, false);
     int l_fwd_fee = get_forward_fee(1 + 3, 1023 * 2, false);
     int forward_fee =
-        m_fwd_fee + ;; proxy_save_coins
-        l_fwd_fee + ;; save_coins
-        l_fwd_fee + ;; mint_bill
-        l_fwd_fee + ;; assign_bill
-        s_fwd_fee + ;; ownership_assigned
-        s_fwd_fee + ;; burn_bill
-        m_fwd_fee + ;; bill_burned
-        m_fwd_fee + ;; mint_tokens
         m_fwd_fee + ;; proxy_tokens_minted
-        l_fwd_fee; ;; tokens_minted
+        l_fwd_fee + ;; tokens_minted
+        s_fwd_fee; ;; transfer_notification
 
-    int total = storage_fee + compute_fee + forward_fee + ownership_assigned_amount;
-
-    int proxy_compute_gas =
-        gas::proxy_save_coins +
-        gas::save_coins;
-    int proxy_compute_fee = get_compute_fee(proxy_compute_gas, false);
-
-    int proxy_forward_fee =
-        l_fwd_fee; ;; save_coins
-
-    int proxy_save_coins_fee = storage_fee + proxy_compute_fee + proxy_forward_fee;
-
-    return ( total, proxy_save_coins_fee );
+    return storage_fee + compute_fee + forward_fee + ownership_assigned_amount;
 }
 
 int unstake_tokens_fee() {
