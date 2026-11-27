@@ -1,0 +1,129 @@
+#include "../../contracts/imports/stdlib.fc";
+
+;; One-off migrator for the release in which deposits mint at the rate after the owing rounds settle and
+;; instant minting is the only mode. It does two things, in one rewrite:
+;;
+;;   1. Appends pending_take:Coins to EVERY participation record, in every state, since the new
+;;      unpack_participation ends with it and end_parse() would throw on a record without it. A round
+;;      that owes its reward (distributing to recovering) gets the sum of min_payment over its accrued,
+;;      staked and recovering requests, each as stored with the loan, which for an accrued loan is
+;;      already scaled to its accrued size. Every other round gets 0. Requests still in `accepted`, if
+;;      the upgrade lands inside a decision, are not counted: the new decide_loan_requests adds them as
+;;      they enter accrued. Nothing else in a record moves; its bits and refs are copied as they are.
+;;   2. Drops the instant_mint bit from the root. The flag, its setter and the deferred deposit path are
+;;      gone, so nothing reads it.
+;;
+;; It throws, and the upgrade reverts whole, unless total_staking is 0: no deposit bill may still be
+;; waiting for mint_tokens. On mainnet it has been 0 since instant_mint was turned on on 2026-08-15.
+;;
+;; Gas grows with the number of requests in the owing rounds' accrued, staked and recovering dicts. It is
+;; measured in tests/TreasuryMigration.spec.ts against the largest participation the auction allows.
+;;
+;; This is never deployed. It rides inside the upgrade message as `migrate_code`, and the treasury
+;; blesses the cell and enters it at 0x6d67 for the duration of one transaction. See `run_migrator` in
+;; contracts/treasury.fc and the procedure in scripts/upgrade_treasury.md.
+;;
+;; Three rules, all enforced by tests/TreasuryMigration.spec.ts:
+;;   - no COMMIT, or a failed migration becomes permanent instead of reverting
+;;   - no SETCODE, or this could redirect the treasury behind the upgrade message's back
+;;   - everything inlined, so the compiled cell holds exactly method ids 0 and 0x6d67. EXECUTE leaves c3
+;;     pointing at the treasury, so a non-inlined function here would CALLDICT into the treasury's own
+;;     dictionary.
+;;
+;; It parses the old layout by hand rather than through a helper. By the time this runs, upgrade_code
+;; has already called set_c3, so the treasury's own load_data() is the NEW parser.
+;;
+;; The end_parse() calls are the re-run guard. Against storage that already has the new layout, the root
+;; parse asks for the instant_mint bit where none is left, and a record's parse finds the pending_take
+;; bits left over, so either throws, and a second run reverts the upgrade whole.
+
+;; The sum of min_payment, the first field of a request, over a dict of requests keyed by address.
+int sum_min_payment(cell requests) inline {
+    int sum = 0;
+    int k = -1;
+    do {
+        ( k, slice request, int f? ) = requests.udict_get_next?(256, k);
+        if f? {
+            sum += request~load_coins();
+        }
+    } until ~ f?;
+    return sum;
+}
+
+() migrate() impure method_id(0x6d67) {
+    slice old = get_data().begin_parse();
+    int total_coins = old~load_coins();
+    int total_tokens = old~load_coins();
+    int total_staking = old~load_coins();
+    int total_unstaking = old~load_coins();
+    int total_borrowers_stake = old~load_coins();
+    int total_request_fees = old~load_coins();
+    int deficit = old~load_coins();
+    slice parent = old~load_msg_addr();
+    cell participations = old~load_dict();
+    int stopped? = old~load_int(1);
+    old~load_int(1); ;; instant_mint, dropped
+    cell loan_config = old~load_ref();
+    cell extension = old~load_ref();
+    old.end_parse();
+
+    ;; 0xa001: no deposit bill may be outstanding, so that no mint_tokens is still to come
+    throw_unless(0xa001, total_staking == 0);
+
+    cell new_participations = new_dict();
+    int k = -1;
+    do {
+        ( k, slice record, int f? ) = participations.udict_get_next?(32, k);
+        if f? {
+            ;; The old record, parsed to its end to prove it has the old layout.
+            slice v = record;
+            int state = v~load_uint(4);
+            v~load_uint(16); ;; size
+            v~load_dict(); ;; sorted
+            v~load_dict(); ;; requests
+            v~load_dict(); ;; rejected
+            v~load_dict(); ;; accepted
+            cell accrued = v~load_dict();
+            cell staked = v~load_dict();
+            cell recovering = v~load_dict();
+            v~load_coins(); ;; total_staked
+            v~load_coins(); ;; total_recovered
+            v~load_uint(256); ;; current_vset_hash
+            v~load_uint(32); ;; stake_held_for
+            v~load_uint(32); ;; stake_held_until
+            v.end_parse();
+
+            int pending_take = 0;
+            ;; owes_reward?: distributing (1) to recovering (5)
+            if (state > 0) & (state < 6) {
+                pending_take = sum_min_payment(accrued) + sum_min_payment(staked) + sum_min_payment(recovering);
+            }
+
+            new_participations~udict_set_builder(
+                32, k, begin_cell().store_slice(record).store_coins(pending_take)
+            );
+        }
+    } until ~ f?;
+
+    begin_cell()
+        .store_coins(total_coins)
+        .store_coins(total_tokens)
+        .store_coins(total_staking)
+        .store_coins(total_unstaking)
+        .store_coins(total_borrowers_stake)
+        .store_coins(total_request_fees)
+        .store_coins(deficit)
+        .store_slice(parent)
+        .store_dict(new_participations)
+        .store_int(stopped?, 1)
+        .store_ref(loan_config)
+        .store_ref(extension)
+        .end_cell()
+        .set_data();
+}
+
+;; A migrator is never deployed and never receives a message. This exists only because a compiled
+;; contract needs an entry point, and it is the other half of the two-method-id rule above.
+() recv_internal(cell in_msg_full, slice in_msg_body) impure {
+    throw(0xffff);
+}

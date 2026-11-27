@@ -1,102 +1,81 @@
 import { compile } from '@ton/blueprint'
 import { Blockchain, SendMessageResult, createShardAccount } from '@ton/sandbox'
 import '@ton/test-utils'
-import { Address, Cell, Slice, beginCell, toNano } from '@ton/core'
+import { Address, Builder, Cell, Dictionary, DictionaryValue, Slice, beginCell, toNano } from '@ton/core'
 import { readFileSync } from 'fs'
 import { bodyOp } from './helper'
 import { op } from '../wrappers/common'
-import { Treasury } from '../wrappers/Treasury'
+import {
+    Participation,
+    ParticipationState,
+    Request,
+    Treasury,
+    requestDictionaryValue,
+    sortedDictionaryValue,
+} from '../wrappers/Treasury'
 import { dryRunUpgrade, formatDryRun } from '../wrappers/migrationDryRun'
 import { makePalette } from '../wrappers/colors'
 
-// The live treasury account captured from mainnet on 2026-09-28 at masterchain seqno 95592649: its
-// code as deployed (the stake-cap release, 54d84afc...), and its storage cell exactly as it stands.
-// The auction-floors release appends three required fields to the extension, so every existing
-// treasury needs its storage rewritten during the upgrade.
+// The live treasury account captured from mainnet on 2026-11-27 (last transaction lt 119414629000065): its
+// code as deployed (the soft-close release, 5f22ab65...), and its storage cell exactly as it stands, with
+// two rounds owing: one held with three loans, one validating with two.
 //
-// Only the migration being released is exercised here. Migrators for releases already on mainnet used
-// to be kept and chained, so each stayed tested against the layout it was written for -- but the
-// chain walked from an old capture through code nobody will ever run again, and every change to the
-// extension forced each of those dead fixtures to be updated to keep parsing. Re-capturing the live
-// account is strictly better evidence: it is the state that will actually be migrated.
+// This release appends pending_take to every participation record and drops the instant_mint bit from
+// the root, so every existing treasury needs its storage rewritten during the upgrade, by the
+// AddPendingTake migrator. RemovePendingTake is its reverse, kept ready for a rollback to the code before.
 //
-// That migration runs as a `migrate_code` cell carried inside the upgrade message: upgrade_code
-// installs the new code, the treasury blesses the migrator and executes it once, and then the
-// template's own load_data() + governor check prove the result is readable and still ours. Nothing
-// one-off is ever stored on chain and the released hash stays the hash of the plain contract.
-//
-// Testing it against synthetic state would prove little, since the whole risk is that the deployed
-// layout is not what the migration assumes. This replays the actual bytes on chain.
+// Only the migration being released is exercised here, against the state it will actually migrate. The
+// migration runs as a `migrate_code` cell carried inside the upgrade message: upgrade_code installs the
+// new code, the treasury blesses the migrator and executes it once, and then the template's own
+// load_data() + governor check prove the result is readable and still ours. Nothing one-off is ever
+// stored on chain and the released hash stays the hash of the plain contract.
 const treasuryAddress = Address.parse('EQCLyZHP4Xe8fpchQz76O-_RmUhaVc_9BAoGyJrwJrcbz2eZ')
 
 // The id the treasury enters a migrator at, matching `run_migrator` in treasury.fc.
 const migrateMethodId = 0x6d67
 
+// The participation record of the code before this release: everything up to stake_held_until.
+const previousParticipationValue: DictionaryValue<Participation> = {
+    serialize: function (src: Participation, builder: Builder) {
+        builder
+            .storeUint(src.state ?? 0, 4)
+            .storeUint(src.size ?? 0, 16)
+            .storeDict(src.sorted)
+            .storeDict(src.requests)
+            .storeMaybeRef(src.rejected ?? null)
+            .storeMaybeRef(src.accepted ?? null)
+            .storeMaybeRef(src.accrued ?? null)
+            .storeDict(src.staked)
+            .storeDict(src.recovering)
+            .storeCoins(src.totalStaked ?? 0)
+            .storeCoins(src.totalRecovered ?? 0)
+            .storeUint(src.currentVsetHash ?? 0, 256)
+            .storeUint(src.stakeHeldFor ?? 0, 32)
+            .storeUint(src.stakeHeldUntil ?? 0, 32)
+    },
+    parse: function (): Participation {
+        throw new Error('not used')
+    },
+}
+
 describe('Treasury Migration', () => {
     let treasuryCode: Cell
     let migratorCode: Cell
+    let reverseCode: Cell
     let mainnetCode: Cell
     let mainnetData: Cell
 
     beforeAll(async () => {
         treasuryCode = await compile('Treasury')
-        migratorCode = await compile('upgrade-code-test/AddAuctionFloors')
-        mainnetCode = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-mainnet-code.boc'))[0]
-        mainnetData = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-mainnet-state.boc'))[0]
+        migratorCode = await compile('upgrade-code-test/AddPendingTake')
+        reverseCode = await compile('upgrade-code-test/RemovePendingTake')
+        mainnetCode = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-live-code.boc'))[0]
+        mainnetData = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-live-state.boc'))[0]
+        expect(mainnetCode.hash().toString('hex').startsWith('5f22ab65')).toBe(true)
     })
 
-    // The deployed layout, read by hand: the root with rounds_imbalance and loan_codes in it, and the
-    // extension with the three loan-side settings and no floors.
+    // The deployed root, read by hand: the instant_mint bit after stopped.
     function parseOldRoot(data: Cell) {
-        const s = data.beginParse()
-        const parsed = {
-            totalCoins: s.loadCoins(),
-            totalTokens: s.loadCoins(),
-            totalStaking: s.loadCoins(),
-            totalUnstaking: s.loadCoins(),
-            totalBorrowersStake: s.loadCoins(),
-            totalRequestFees: s.loadCoins(),
-            deficit: s.loadCoins(),
-            parent: s.loadAddress(),
-            participations: s.loadMaybeRef(),
-            roundsImbalance: s.loadUint(8),
-            stopped: s.loadBit(),
-            instantMint: s.loadBit(),
-            loanCodes: s.loadRef(),
-            extension: s.loadRef(),
-        }
-        s.endParse()
-        return parsed
-    }
-
-    function parseOldExtension(data: Cell) {
-        const ext = data.refs[data.refs.length - 1].beginParse()
-        const parsed = {
-            previousRate: ext.loadCoins(),
-            currentRate: ext.loadCoins(),
-            windowDuration: ext.loadUint(32),
-            lastSettledRound: ext.loadUint(32),
-            midRate: ext.loadCoins(),
-            midRound: ext.loadUint(32),
-            halter: ext.loadAddress(),
-            governor: ext.loadAddress(),
-            proposedGovernor: ext.loadMaybeRef(),
-            governanceFee: ext.loadUint(16),
-            borrowerFee: ext.loadUint(16),
-            rewardShare: ext.loadUint(16),
-            collectionCodes: ext.loadRef(),
-            billCodes: ext.loadRef(),
-            oldParents: ext.loadMaybeRef(),
-        }
-        ext.endParse()
-        return parsed
-    }
-
-    // The released layout, read by hand so that each field's position is pinned and not just its value:
-    // the root keeps its shape with the loan config in loan_codes' old ref slot, the extension loses the
-    // three loan-side settings, and the loan config holds them with rounds_imbalance, the floors and
-    // loan_codes. Every parse must end exactly where the layout does.
-    function parseNewRoot(data: Cell) {
         const s = data.beginParse()
         const parsed = {
             totalCoins: s.loadCoins(),
@@ -117,7 +96,30 @@ describe('Treasury Migration', () => {
         return parsed
     }
 
-    function parseNewExtension(data: Cell) {
+    // The released root: the same without the instant_mint bit. Every parse ends exactly where the
+    // layout does.
+    function parseNewRoot(data: Cell) {
+        const s = data.beginParse()
+        const parsed = {
+            totalCoins: s.loadCoins(),
+            totalTokens: s.loadCoins(),
+            totalStaking: s.loadCoins(),
+            totalUnstaking: s.loadCoins(),
+            totalBorrowersStake: s.loadCoins(),
+            totalRequestFees: s.loadCoins(),
+            deficit: s.loadCoins(),
+            parent: s.loadAddress(),
+            participations: s.loadMaybeRef(),
+            stopped: s.loadBit(),
+            loanConfig: s.loadRef(),
+            extension: s.loadRef(),
+        }
+        s.endParse()
+        return parsed
+    }
+
+    // The extension, the same on both sides of this release.
+    function parseExtension(data: Cell) {
         const ext = data.refs[data.refs.length - 1].beginParse()
         const parsed = {
             previousRate: ext.loadCoins(),
@@ -137,18 +139,41 @@ describe('Treasury Migration', () => {
         return parsed
     }
 
-    function parseLoanConfig(cell: Cell) {
-        const s = cell.beginParse()
+    // A participation record, read by hand: the fields of the old layout, and the bits left after them.
+    function parseRecord(s: Slice) {
         const parsed = {
-            governanceFee: s.loadUint(16),
-            borrowerFee: s.loadUint(16),
-            rewardShare: s.loadUint(16),
-            roundsImbalance: s.loadUint(8),
-            floors: [s.loadUint(24), s.loadUint(32), s.loadUint(32)],
-            loanCodes: s.loadRef(),
+            state: s.loadUint(4),
+            size: s.loadUint(16),
+            dicts: [0, 1, 2, 3, 4, 5, 6].map(() => s.loadMaybeRef()),
+            totalStaked: s.loadCoins(),
+            totalRecovered: s.loadCoins(),
+            vsetHash: s.loadUintBig(256),
+            heldFor: s.loadUint(32),
+            heldUntil: s.loadUint(32),
         }
-        s.endParse()
-        return parsed
+        return { parsed, rest: s }
+    }
+
+    function records(root: Cell | null): Map<bigint, Slice> {
+        const out = new Map<bigint, Slice>()
+        if (root == null) return out
+        const raw = root.beginParse().loadDictDirect(Dictionary.Keys.BigUint(32), {
+            serialize: () => undefined,
+            parse: (src: Slice) => src.clone(),
+        })
+        for (const [k, v] of raw) out.set(k, v)
+        return out
+    }
+
+    // Σ min_payment over a record's accrued, staked and recovering dicts (the 5th to 7th).
+    function agreedTake(dicts: (Cell | null)[]): bigint {
+        let sum = 0n
+        for (const d of dicts.slice(4, 7)) {
+            if (d == null) continue
+            const parsed = d.beginParse().loadDictDirect(Dictionary.Keys.BigUint(256), requestDictionaryValue)
+            for (const r of parsed.values()) sum += r.minPayment
+        }
+        return sum
     }
 
     async function readStorage(blockchain: Blockchain, address: Address): Promise<Cell> {
@@ -167,7 +192,7 @@ describe('Treasury Migration', () => {
         return state.state.code?.hash().toString('hex') ?? 'none'
     }
 
-    async function stand() {
+    async function stand(data: Cell = mainnetData) {
         const blockchain = await Blockchain.create()
         await blockchain.setShardAccount(
             treasuryAddress,
@@ -175,32 +200,77 @@ describe('Treasury Migration', () => {
                 workchain: 0,
                 address: treasuryAddress,
                 code: mainnetCode,
-                data: mainnetData,
+                data,
                 balance: toNano('100'),
             }),
         )
         const treasury = blockchain.openContract(Treasury.createFromAddress(treasuryAddress))
         // The governor lives in the extension cell, so take it from the live state rather than
-        // hardcoding it; the upgrade is access-checked against exactly this address. Read it straight
-        // out of the cell rather than through get_treasury_state: this is a pre-upgrade account, and
-        // the wrapper tracks the getter shape of the code being released, not of the code deployed.
-        const governor = parseOldExtension(mainnetData).governor
+        // hardcoding it; the upgrade is access-checked against exactly this address.
+        const governor = parseExtension(data).governor
         return { blockchain, treasury, governor }
     }
 
-    // Takes the captured mainnet account to the released layout. One step, because only one migration
-    // is unreleased: the account on chain is already running the code this repo compiled before this
-    // release, so there is nothing to walk through.
     async function upgradeToReleased(
         blockchain: Blockchain,
         treasury: Awaited<ReturnType<typeof stand>>['treasury'],
         governor: Address,
+        migrateCode: Cell = migratorCode,
     ) {
         return await treasury.sendUpgradeCode(blockchain.sender(governor), {
             value: toNano('1'),
             newCode: treasuryCode,
-            migrateCode: migratorCode,
+            migrateCode,
         })
+    }
+
+    // The live root with its participations, and optionally total_staking, replaced; old layout.
+    function liveWith(participations: Dictionary<bigint, Participation>, totalStaking?: bigint): Cell {
+        const old = parseOldRoot(mainnetData)
+        return beginCell()
+            .storeCoins(old.totalCoins)
+            .storeCoins(old.totalTokens)
+            .storeCoins(totalStaking ?? old.totalStaking)
+            .storeCoins(old.totalUnstaking)
+            .storeCoins(old.totalBorrowersStake)
+            .storeCoins(old.totalRequestFees)
+            .storeCoins(old.deficit)
+            .storeAddress(old.parent)
+            .storeDict(participations)
+            .storeBit(old.stopped)
+            .storeBit(old.instantMint)
+            .storeRef(old.loanConfig)
+            .storeRef(old.extension)
+            .endCell()
+    }
+
+    // `count` requests, each with its own min_payment, keyed by address, as a dict and as its raw cell.
+    function requestsOf(count: number, base: bigint) {
+        const dict = Dictionary.empty(Dictionary.Keys.BigUint(256), requestDictionaryValue)
+        let sum = 0n
+        for (let i = 0; i < count; i++) {
+            const request: Request = {
+                minPayment: toNano('900') + base + BigInt(i),
+                borrowerRewardShare: 1799n,
+                loanAmount: toNano('700000'),
+                accrueAmount: toNano('300000'),
+                stakeAmount: toNano('1200'),
+                requestFee: 0n,
+                maxStake: toNano('3000000'),
+                newStakeMsg: beginCell().storeUint(i, 256).storeRef(beginCell().storeUint(i, 256)).endCell(),
+            }
+            dict.set(0x1000n * base + BigInt(i) + 1n, request)
+            sum += request.minPayment
+        }
+        return { dict, cell: count > 0 ? beginCell().storeDictDirect(dict).endCell() : null, sum }
+    }
+
+    function gasUsed(result: SendMessageResult): bigint {
+        const tx = result.transactions.find((t) => t.inMessage?.info.dest?.toString() === treasuryAddress.toString())
+        if (tx?.description.type !== 'generic' || tx.description.computePhase.type !== 'vm') {
+            throw new Error('no treasury transaction')
+        }
+        return tx.description.computePhase.gasUsed
     }
 
     // Every transaction the treasury ran in a result has to have succeeded -- the upgrade is a chain of
@@ -269,121 +339,270 @@ describe('Treasury Migration', () => {
         expect(ids).not.toContain(migrateMethodId)
     })
 
-    it('should compile the migrator to exactly the entry point and nothing else', () => {
+    it('should compile both migrators to exactly the entry point and nothing else', () => {
         // EXECUTE does not set c3, so c3 still holds the TREASURY's code while a migrator runs. A
         // non-inlined function in the migrator compiles to CALLDICT and would dispatch into the
         // treasury's own dictionary — silently running a treasury internal with wrong arguments.
         // Exactly two ids means everything is inlined and that cannot happen.
         expect(methodIds(migratorCode)).toEqual([0, migrateMethodId])
+        expect(methodIds(reverseCode)).toEqual([0, migrateMethodId])
     })
 
-    it('should compile the migrator without COMMIT or SETCODE', () => {
+    it('should compile both migrators without COMMIT or SETCODE', () => {
         // COMMIT locks in c4 and the already-queued set_code action, which makes the checks after the
-        // migration decorative: a migrator that commits and then writes an unparseable cell leaves
-        // the treasury on the new code with storage it cannot read, and recv_internal loads data
-        // before dispatch, so no further upgrade can be received. Unrecoverable.
-        //
-        // SETCODE is appended after the set_code upgrade_code queued, and the last action wins, so a
-        // migrator could redirect the treasury to code the upgrade message never named.
-        const source = readFileSync(__dirname + '/../wrappers/upgrade-code-test/add_auction_floors.fc', 'utf8')
-        // Comments are stripped first, or the explanation of this very rule would trip it.
-        const code = source.replace(/;;.*$/gm, '')
-        expect(code).not.toMatch(/\bcommit\s*\(/)
-        expect(code).not.toMatch(/\bset_code\s*\(/)
-        // A raw asm block could emit either opcode without naming the stdlib function, so migrators
-        // are held to plain FunC. stdlib's own asm definitions are unaffected: they are inlined at
-        // call sites, and an unused one emits nothing.
-        expect(code).not.toMatch(/\basm\b/)
+        // migration decorative. SETCODE is appended after the set_code upgrade_code queued, and the last
+        // action wins, so a migrator could redirect the treasury to code the upgrade message never named.
+        for (const file of ['add_pending_take.fc', 'remove_pending_take.fc']) {
+            const source = readFileSync(__dirname + '/../wrappers/upgrade-code-test/' + file, 'utf8')
+            // Comments are stripped first, or the explanation of this very rule would trip it.
+            const code = source.replace(/;;.*$/gm, '')
+            expect(code).not.toMatch(/\bcommit\s*\(/)
+            expect(code).not.toMatch(/\bset_code\s*\(/)
+            // A raw asm block could emit either opcode without naming the stdlib function, so migrators
+            // are held to plain FunC.
+            expect(code).not.toMatch(/\basm\b/)
+        }
     })
 
     // ---------------------------------------------------------------------------------------------
     // The migration itself, against real mainnet bytes.
     // ---------------------------------------------------------------------------------------------
 
-    it('should migrate to the released layout and land on the plain released code hash', async () => {
+    it('should migrate the live account to the released layout and land on the plain released code hash', async () => {
         const before = parseOldRoot(mainnetData)
-        const stateBefore = parseOldExtension(mainnetData)
+        const extBefore = parseExtension(mainnetData)
+        const governanceFee = BigInt(before.loanConfig.beginParse().loadUint(16))
         const { blockchain, treasury, governor } = await stand()
 
         const result = await upgradeToReleased(blockchain, treasury, governor)
-
         expect(result.transactions).toHaveTransaction({
             to: treasuryAddress,
             body: bodyOp(op.upgradeCode),
             success: true,
         })
         expect(result.transactions).toHaveTransaction({ from: treasuryAddress, body: bodyOp(op.gasExcess) })
-
-        // The code left behind is the plain contract, with no one-off logic stored on chain.
         expect(await readCodeHash(blockchain, treasuryAddress)).toEqual(treasuryCode.hash().toString('hex'))
+        console.info('migrator gas on the live account: %s', gasUsed(result).toString())
 
-        // Every field the migration does not touch comes through unchanged, read through the released
-        // getter.
-        const stateAfter = await treasury.getTreasuryState()
-        expect(stateAfter.totalCoins).toEqual(before.totalCoins)
-        expect(stateAfter.totalTokens).toEqual(before.totalTokens)
-        expect(stateAfter.totalStaking).toEqual(before.totalStaking)
-        expect(stateAfter.totalUnstaking).toEqual(before.totalUnstaking)
-        expect(stateAfter.totalBorrowersStake).toEqual(before.totalBorrowersStake)
-        expect(stateAfter.totalRequestFees).toEqual(before.totalRequestFees)
-        expect(stateAfter.deficit).toEqual(before.deficit)
-        expect(stateAfter.parent?.toString()).toEqual(before.parent.toString())
-        expect(stateAfter.roundsImbalance).toEqual(BigInt(before.roundsImbalance))
-        expect(stateAfter.stopped).toEqual(before.stopped)
-        expect(stateAfter.instantMint).toEqual(before.instantMint)
-        expect(stateAfter.governor.toString()).toEqual(stateBefore.governor.toString())
-        expect(stateAfter.halter.toString()).toEqual(stateBefore.halter.toString())
-        expect(stateAfter.governanceFee).toEqual(BigInt(stateBefore.governanceFee))
-        expect(stateAfter.borrowerFee).toEqual(BigInt(stateBefore.borrowerFee))
-        expect(stateAfter.rewardShare).toEqual(BigInt(stateBefore.rewardShare))
-        expect(stateAfter.previousRate).toEqual(stateBefore.previousRate)
-        expect(stateAfter.currentRate).toEqual(stateBefore.currentRate)
-        expect(stateAfter.midRate).toEqual(stateBefore.midRate)
-        expect(stateAfter.midRound).toEqual(BigInt(stateBefore.midRound))
-        expect(stateAfter.windowDuration).toEqual(BigInt(stateBefore.windowDuration))
-        expect(stateAfter.lastSettledRound).toEqual(BigInt(stateBefore.lastSettledRound))
-
-        // The three fields it adds, at the starting values the migrator seeds, so the floors are in
-        // force from the first request after the upgrade.
-        expect([stateAfter.minEfficiency, stateAfter.minRequestStake, stateAfter.stakeCapFloor]).toEqual([
-            620n,
-            680000n,
-            2500000n,
-        ])
-
-        // Read from the cells too, so the fields' position is pinned and not just their value, and so
-        // that everything the migrator moves as an opaque ref is proven untouched byte for byte.
+        // the root keeps every field but the instant_mint bit, and moves its refs untouched
         const dataAfter = await readStorage(blockchain, treasuryAddress)
-        const rootAfter = parseNewRoot(dataAfter)
-        const extAfter = parseNewExtension(dataAfter)
-        const loanConfig = parseLoanConfig(rootAfter.loanConfig)
-        expect(loanConfig).toMatchObject({
-            governanceFee: stateBefore.governanceFee,
-            borrowerFee: stateBefore.borrowerFee,
-            rewardShare: stateBefore.rewardShare,
-            roundsImbalance: before.roundsImbalance,
-            floors: [620, 680000, 2500000],
-        })
-        expect(loanConfig.loanCodes.hash().toString('hex')).toEqual(before.loanCodes.hash().toString('hex'))
-        expect(rootAfter.participations?.hash().toString('hex')).toEqual(before.participations?.hash().toString('hex'))
-        expect([rootAfter.totalCoins, rootAfter.totalRequestFees, rootAfter.deficit]).toEqual([
+        const after = parseNewRoot(dataAfter)
+        expect(before.instantMint).toBe(true)
+        expect([after.totalCoins, after.totalTokens, after.totalStaking, after.totalUnstaking]).toEqual([
             before.totalCoins,
+            before.totalTokens,
+            before.totalStaking,
+            before.totalUnstaking,
+        ])
+        expect([after.totalBorrowersStake, after.totalRequestFees, after.deficit]).toEqual([
+            before.totalBorrowersStake,
             before.totalRequestFees,
             before.deficit,
         ])
-        expect([extAfter.previousRate, extAfter.midRound, extAfter.governor.toString()]).toEqual([
-            stateBefore.previousRate,
-            stateBefore.midRound,
-            stateBefore.governor.toString(),
-        ])
-        expect(extAfter.collectionCodes.hash().toString('hex')).toEqual(
-            stateBefore.collectionCodes.hash().toString('hex'),
+        expect(after.parent.toString()).toEqual(before.parent.toString())
+        expect(after.stopped).toEqual(before.stopped)
+        expect(after.loanConfig.equals(before.loanConfig)).toBe(true)
+        expect(after.extension.equals(before.extension)).toBe(true)
+
+        // every record keeps its bits and refs and gains its pending take: the sum of its loans' min_payment
+        const oldRecords = records(before.participations)
+        const newRecords = records(after.participations)
+        expect([...newRecords.keys()]).toEqual([...oldRecords.keys()])
+        expect(oldRecords.size).toEqual(2)
+        let total = 0n
+        for (const [round, oldRecord] of oldRecords) {
+            const newRecord = must(newRecords.get(round))
+            const { parsed } = parseRecord(oldRecord.clone())
+            const { rest } = parseRecord(newRecord.clone())
+            const pending = rest.loadCoins()
+            rest.endParse()
+            expect([ParticipationState.Held as number, ParticipationState.Validating as number]).toContain(parsed.state)
+            expect(pending).toEqual(agreedTake(parsed.dicts))
+            expect(pending).toBeGreaterThan(toNano('1000'))
+            total += pending
+            // the old record's bits and refs come through as they were
+            const o = oldRecord.clone()
+            const n = newRecord.clone()
+            expect(n.loadBits(o.remainingBits).equals(o.loadBits(o.remainingBits))).toBe(true)
+            expect(n.remainingRefs).toEqual(o.remainingRefs)
+            while (o.remainingRefs > 0) expect(n.loadRef().equals(o.loadRef())).toBe(true)
+        }
+
+        // and the released getters read it: every field as it was, and the pool's pending take
+        const state = await treasury.getTreasuryState()
+        expect(state.totalCoins).toEqual(before.totalCoins)
+        expect(state.instantMint).toBe(true)
+        expect(state.governor.toString()).toEqual(extBefore.governor.toString())
+        expect(state.halter.toString()).toEqual(extBefore.halter.toString())
+        expect(await treasury.getPendingTake()).toEqual({
+            pendingTake: total - (total * governanceFee) / 65535n,
+            deciding: false,
+        })
+        for (const round of oldRecords.keys()) {
+            const p = await treasury.getParticipation(round)
+            expect(p.staked?.size).toBeGreaterThan(0)
+        }
+    })
+
+    it('should rewrite the records in every state, ready_to_burn and burning included', async () => {
+        const participations = Dictionary.empty(Dictionary.Keys.BigUint(32), previousParticipationValue)
+        const expected = new Map<bigint, bigint>()
+        const states = [
+            ParticipationState.Open,
+            ParticipationState.Distributing,
+            ParticipationState.Staked,
+            ParticipationState.Validating,
+            ParticipationState.Held,
+            ParticipationState.Recovering,
+            ParticipationState.ReadyToBurn,
+            ParticipationState.Burning,
+        ]
+        for (const [i, state] of states.entries()) {
+            const round = 1_800_000_000n + BigInt(i) * 65536n
+            const accrued = requestsOf(state === ParticipationState.Distributing ? 3 : 0, BigInt(i) * 10n + 1n)
+            const staked = requestsOf(state === ParticipationState.Open ? 0 : 2, BigInt(i) * 10n + 2n)
+            const recovering = requestsOf(state >= ParticipationState.Held ? 2 : 0, BigInt(i) * 10n + 3n)
+            // a decision's accepted loans have not entered accrued yet, so they are not counted
+            const accepted = Dictionary.empty(Dictionary.Keys.Buffer(52), requestDictionaryValue)
+            if (state === ParticipationState.Distributing) {
+                accepted.set(Buffer.alloc(52, 7), must(requestsOf(1, 99n).dict.values()[0]))
+            }
+            const requests = requestsOf(state === ParticipationState.Open ? 2 : 0, BigInt(i) * 10n + 4n)
+            const sorted = Dictionary.empty(Dictionary.Keys.BigUint(120), sortedDictionaryValue)
+            participations.set(round, {
+                state,
+                size: 4n,
+                sorted,
+                requests: requests.dict,
+                accepted: accepted.size > 0 ? beginCell().storeDictDirect(accepted).endCell() : null,
+                accrued: accrued.dict.size > 0 ? accrued.cell : null,
+                staked: staked.dict,
+                recovering: recovering.dict,
+                totalStaked: toNano('1000000'),
+                totalRecovered: 0n,
+                currentVsetHash: BigInt(i) + 1n,
+                stakeHeldFor: 32768n,
+                stakeHeldUntil: round + 40000n,
+            })
+            const owing = state > ParticipationState.Open && state < ParticipationState.ReadyToBurn
+            expected.set(round, owing ? accrued.sum + staked.sum + recovering.sum : 0n)
+        }
+        const data = liveWith(participations)
+        const governanceFee = BigInt(parseOldRoot(data).loanConfig.beginParse().loadUint(16))
+        const { blockchain, treasury, governor } = await stand(data)
+
+        const result = await upgradeToReleased(blockchain, treasury, governor)
+        expectTreasurySucceeded(result.transactions)
+        expect(await readCodeHash(blockchain, treasuryAddress)).toEqual(treasuryCode.hash().toString('hex'))
+
+        const state = await treasury.getTreasuryState()
+        let owingTotal = 0n
+        for (const [round, pending] of expected) {
+            const p = must(state.participations.get(round))
+            expect([round, p.pendingTake]).toEqual([round, pending])
+            const owing = (p.state ?? 0) > ParticipationState.Open && (p.state ?? 0) < ParticipationState.ReadyToBurn
+            if (owing) owingTotal += pending
+            // the released unpack_participation reads every record to its end
+            expect((await treasury.getParticipation(round)).state).toEqual(p.state)
+        }
+        expect(owingTotal).toBeGreaterThan(0n)
+        expect(await treasury.getPendingTake()).toEqual({
+            pendingTake: owingTotal - (owingTotal * governanceFee) / 65535n,
+            deciding: true, // one round is distributing
+        })
+    })
+
+    it('should fit one transaction for the largest participation the auction allows', async () => {
+        // The auction keeps at most 100 requests a round (request_loan caps max_validators at 100) and at
+        // most 8 participations. The largest participation is a round of 100 loans; the bound is every one
+        // of 8 participations owing with 100 loans each.
+        const live = Dictionary.empty(Dictionary.Keys.BigUint(32), previousParticipationValue)
+        const one = requestsOf(100, 1n)
+        live.set(1_800_000_000n, {
+            state: ParticipationState.Staked,
+            size: 100n,
+            staked: one.dict,
+            totalStaked: toNano('100000000'),
+            currentVsetHash: 1n,
+            stakeHeldFor: 32768n,
+            stakeHeldUntil: 1_800_040_000n,
+        })
+        const largest = await stand(liveWith(live))
+        const a = await upgradeToReleased(largest.blockchain, largest.treasury, largest.governor)
+        expectTreasurySucceeded(a.transactions)
+        expect(
+            must((await largest.treasury.getTreasuryState()).participations.get(1_800_000_000n)).pendingTake,
+        ).toEqual(one.sum)
+        const gasOne = gasUsed(a)
+
+        const full = Dictionary.empty(Dictionary.Keys.BigUint(32), previousParticipationValue)
+        let sum = 0n
+        for (let i = 0; i < 8; i++) {
+            const loans = requestsOf(100, BigInt(i) + 1n)
+            sum += loans.sum
+            full.set(1_800_000_000n + BigInt(i) * 65536n, {
+                state: i % 2 === 0 ? ParticipationState.Staked : ParticipationState.Recovering,
+                size: 100n,
+                staked: i % 2 === 0 ? loans.dict : undefined,
+                recovering: i % 2 === 0 ? undefined : loans.dict,
+                totalStaked: toNano('100000000'),
+                currentVsetHash: 1n,
+                stakeHeldFor: 32768n,
+                stakeHeldUntil: 1_800_040_000n,
+            })
+        }
+        const bound = await stand(liveWith(full))
+        const b = await upgradeToReleased(bound.blockchain, bound.treasury, bound.governor)
+        expectTreasurySucceeded(b.transactions)
+        let migrated = 0n
+        for (const p of (await bound.treasury.getTreasuryState()).participations.values())
+            migrated += p.pendingTake ?? 0n
+        expect(migrated).toEqual(sum)
+        const gasAll = gasUsed(b)
+        console.info(
+            'migrator gas: %s with one round of 100 loans, %s with 8 rounds of 100 loans (limit 1000000)',
+            gasOne.toString(),
+            gasAll.toString(),
         )
-        expect(extAfter.billCodes.hash().toString('hex')).toEqual(stateBefore.billCodes.hash().toString('hex'))
-        expect(extAfter.oldParents?.hash().toString('hex')).toEqual(stateBefore.oldParents?.hash().toString('hex'))
-        expect(extAfter.proposedGovernor?.hash().toString('hex')).toEqual(
-            stateBefore.proposedGovernor?.hash().toString('hex'),
-        )
+        expect(gasAll).toBeLessThan(1_000_000n)
+    })
+
+    it('should revert the whole upgrade while a deposit bill is outstanding', async () => {
+        const participations = Dictionary.empty(Dictionary.Keys.BigUint(32), previousParticipationValue)
+        const data = liveWith(participations, 1n)
+        const { blockchain, treasury, governor } = await stand(data)
+        const result = await upgradeToReleased(blockchain, treasury, governor)
+        expect(result.transactions).toHaveTransaction({ to: treasuryAddress, success: false, exitCode: 0xa001 })
+        expect(await readCodeHash(blockchain, treasuryAddress)).toEqual(mainnetCode.hash().toString('hex'))
+        expect((await readStorage(blockchain, treasuryAddress)).equals(data)).toBe(true)
+    })
+
+    it('should restore the previous layout byte for byte with the reverse migrator', async () => {
+        const { blockchain, treasury, governor } = await stand()
+        await upgradeToReleased(blockchain, treasury, governor)
+        expect((await readStorage(blockchain, treasuryAddress)).equals(mainnetData)).toBe(false)
+
+        const back = await treasury.sendUpgradeCode(blockchain.sender(governor), {
+            value: toNano('1'),
+            newCode: mainnetCode,
+            migrateCode: reverseCode,
+        })
+        expectTreasurySucceeded(back.transactions)
+        expect(await readCodeHash(blockchain, treasuryAddress)).toEqual(mainnetCode.hash().toString('hex'))
+        expect((await readStorage(blockchain, treasuryAddress)).equals(mainnetData)).toBe(true)
+        // the code before reads it as it always did
+        const state = await treasury.getTreasuryState()
+        expect(state.instantMint).toBe(true)
+        expect(state.participations.size).toEqual(2)
+
+        // and the reverse migrator refuses to run against the old layout a second time
+        const again = await treasury.sendUpgradeCode(blockchain.sender(governor), {
+            value: toNano('1'),
+            newCode: mainnetCode,
+            migrateCode: reverseCode,
+        })
+        expect(again.transactions).toHaveTransaction({ to: treasuryAddress, success: false })
+        expect((await readStorage(blockchain, treasuryAddress)).equals(mainnetData)).toBe(true)
     })
 
     it('should leave data alone when no migrator is supplied', async () => {
@@ -397,15 +616,10 @@ describe('Treasury Migration', () => {
         })
         expectTreasurySucceeded(plain.transactions)
         expect((await readStorage(blockchain, treasuryAddress)).equals(migrated)).toBe(true)
-        expect((await treasury.getTreasuryState()).deficit).toEqual(0n)
     })
 
     it('should reject an empty cell rather than treating it as no migrator', async () => {
-        // Absent is the only way to say "no migration". An empty cell is not a second way: tolerating
-        // it would let a value-only migration - one that changes numbers without changing the layout -
-        // skip silently while the upgrade reported success, since load_data() would parse the
-        // unmigrated cell fine. Older upgrade scripts sent one unconditionally, so this must fail
-        // loudly rather than quietly do nothing.
+        // Absent is the only way to say "no migration". An empty cell is not a second way.
         const { blockchain, treasury, governor } = await stand()
         const codeBefore = await readCodeHash(blockchain, treasuryAddress)
         const dataBefore = await readStorage(blockchain, treasuryAddress)
@@ -435,18 +649,12 @@ describe('Treasury Migration', () => {
             migrateCode: migratorCode,
         })
         expect(result.transactions).toHaveTransaction({ to: treasuryAddress, success: false })
-
-        // Storage still has to parse as the OLD layout, which it would not if the migrator had run.
         expect((await readStorage(blockchain, treasuryAddress)).equals(mainnetData)).toBe(true)
-        expect(parseOldExtension(await readStorage(blockchain, treasuryAddress)).rewardShare).toEqual(
-            parseOldExtension(mainnetData).rewardShare,
-        )
     })
 
     it('should revert the whole upgrade when the migrator is not runnable code', async () => {
         const { blockchain, treasury, governor } = await stand()
         const codeBefore = await readCodeHash(blockchain, treasuryAddress)
-        const dataBefore = await readStorage(blockchain, treasuryAddress)
 
         const result = await treasury.sendUpgradeCode(blockchain.sender(governor), {
             value: toNano('1'),
@@ -455,7 +663,19 @@ describe('Treasury Migration', () => {
         })
         expect(result.transactions).toHaveTransaction({ to: treasuryAddress, success: false })
         expect(await readCodeHash(blockchain, treasuryAddress)).toEqual(codeBefore)
-        expect((await readStorage(blockchain, treasuryAddress)).equals(dataBefore)).toBe(true)
+        expect((await readStorage(blockchain, treasuryAddress)).equals(mainnetData)).toBe(true)
+    })
+
+    it('should refuse to run the migration a second time', async () => {
+        const { blockchain, treasury, governor } = await stand()
+        await upgradeToReleased(blockchain, treasury, governor)
+        const dataAfterFirst = await readStorage(blockchain, treasuryAddress)
+
+        // The guard is the end_parse() in the migrator, not a flag: a second pass asks for the
+        // instant_mint bit where none is left.
+        const again = await upgradeToReleased(blockchain, treasury, governor)
+        expect(again.transactions).toHaveTransaction({ to: treasuryAddress, success: false })
+        expect((await readStorage(blockchain, treasuryAddress)).equals(dataAfterFirst)).toBe(true)
     })
 
     // ---------------------------------------------------------------------------------------------
@@ -477,64 +697,57 @@ describe('Treasury Migration', () => {
 
         expect(result.ok).toBe(true)
         expect(result.after?.codeHash).toEqual(treasuryCode.hash().toString('hex'))
-
-        // The storage cell itself must change even though no accounting value does.
         expect(result.after?.dataHash).not.toEqual(result.before.dataHash)
 
-        // Both sides are field-level: the wrapper reads the deployed 28-value getter too, with the three
-        // floors as `absent`, so the diff is exactly the three fields this migration adds.
-        expect(result.changes.map((c) => c.field).sort()).toEqual([
-            'min_efficiency',
-            'min_request_stake',
-            'stake_cap_floor',
-        ])
+        // each live round's pending take, set to the sum of its loans' min_payment, and the new getter;
+        // nothing else moves, instant_mint included (true before, the getter's constant after)
+        const old = parseOldRoot(mainnetData)
+        const governanceFee = BigInt(old.loanConfig.beginParse().loadUint(16))
+        const expected = new Map<string, string>()
+        let total = 0n
+        for (const [round, record] of records(old.participations)) {
+            const sum = agreedTake(parseRecord(record).parsed.dicts)
+            total += sum
+            expected.set(`participation ${round.toString()} pending_take`, sum.toString())
+        }
+        expected.set('pending_take', (total - (total * governanceFee) / 65535n).toString())
+        expect(result.changes.map((c) => c.field).sort()).toEqual([...expected.keys()].sort())
+        for (const change of result.changes) {
+            expect(change.after).toEqual(expected.get(change.field))
+            expect(change.before).toMatch(/^absent/)
+        }
         const before = new Map(result.before.fields)
         const after = new Map(result.after?.fields ?? [])
-        for (const field of ['min_efficiency', 'min_request_stake', 'stake_cap_floor']) {
-            expect(before.get(field)).toEqual('absent (getter predates the field)')
-        }
-        expect(after.get('min_efficiency')).toEqual('620')
-        expect(after.get('min_request_stake')).toEqual('680000')
-        expect(after.get('stake_cap_floor')).toEqual('2500000')
-        expect(after.get('reward_share')).toEqual(before.get('reward_share'))
-        expect(after.get('total_request_fees')).toEqual(before.get('total_request_fees'))
+        expect(before.get('instant_mint')).toEqual('true')
+        expect(after.get('instant_mint')).toEqual('true')
 
-        // the target is whatever this repo builds: pinned to the build rather than a literal, which
-        // would fail on every treasury change that is not this migration's business
         const rendered = formatDryRun(result, makePalette(false))
         expect(rendered).toContain(treasuryCode.hash().toString('hex').slice(0, 16))
     })
 
     it('should itemise every field when the getter shape is stable', async () => {
-        // The counterpart to the test above: once both sides speak the released getter, the diff is
-        // field-level again. Rehearsing the released code against itself must report nothing moving,
-        // which is what proves an empty diff means "nothing changed" rather than "could not tell".
+        // Rehearsing the released code against itself must report nothing moving, which is what proves
+        // an empty diff means "nothing changed" rather than "could not tell".
         const { blockchain, treasury, governor } = await stand()
         await upgradeToReleased(blockchain, treasury, governor)
-        const { code, data } = {
-            code: treasuryCode,
-            data: await readStorage(blockchain, treasuryAddress),
-        }
-
         const result = await dryRunUpgrade({
             address: treasuryAddress,
-            currentCode: code,
-            currentData: data,
+            currentCode: treasuryCode,
+            currentData: await readStorage(blockchain, treasuryAddress),
             newCode: treasuryCode,
             governor,
         })
 
         expect(result.ok).toBe(true)
         expect(result.changes).toEqual([])
-        expect(result.before.fields.map((f) => f[0])).toContain('borrower_fee')
         expect(result.before.fields.map((f) => f[0])).toContain('governance_fee')
+        expect(result.before.fields.map((f) => f[0])).toContain('pending_take')
         expect(formatDryRun(result, makePalette(false))).toContain('no field changed')
     })
 
     it('should catch a forgotten migrator in the dry run', async () => {
-        // Upgrading the deployed storage to code that expects the floors, with no migrator, leaves the
-        // new unpack_extension() reading a layout 88 bits short. This is the mistake most likely to
-        // actually happen, and the operator sees it as a refusal rather than as a bricked treasury.
+        // Upgrading the deployed storage to the released code with no migrator leaves load_data() reading
+        // the instant_mint bit as part of the next field, and the records one field short.
         const { governor } = await stand()
         const result = await dryRunUpgrade({
             address: treasuryAddress,
@@ -554,9 +767,6 @@ describe('Treasury Migration', () => {
     const stripAnsi = (text: string) => text.split(new RegExp(esc + '\\[[0-9;]*m', 'g')).join('')
 
     it('should colour the diff, and emit no escape codes when colour is off', async () => {
-        // A colour feature that quietly does nothing looks identical to one that works, so both
-        // directions are pinned. Piped output must stay clean: this text gets pasted to co-signers
-        // and captured into deploy records.
         const { governor } = await stand()
         const result = await dryRunUpgrade({
             address: treasuryAddress,
@@ -608,28 +818,10 @@ describe('Treasury Migration', () => {
         expect(result.after).toBeUndefined()
         expect(result.changes).toHaveLength(0)
     })
-
-    it('should refuse to run the migration a second time', async () => {
-        const { blockchain, treasury, governor } = await stand()
-        await upgradeToReleased(blockchain, treasury, governor)
-        const migrated = await treasury.getTreasuryState()
-        const dataAfterFirst = await readStorage(blockchain, treasuryAddress)
-        expect((await treasury.getTreasuryState()).deficit).toEqual(0n)
-
-        // The guard is the trailing end_parse() in the migrator, not a flag: a second pass reads up to
-        // reward_share correctly and then takes the first of the 88 appended bits as old_parents' dict
-        // flag, so end_parse() throws on the rest.
-        const again = await treasury.sendUpgradeCode(blockchain.sender(governor), {
-            value: toNano('1'),
-            newCode: treasuryCode,
-            migrateCode: migratorCode,
-        })
-        expect(again.transactions).toHaveTransaction({ to: treasuryAddress, success: false })
-        expect((await readStorage(blockchain, treasuryAddress)).equals(dataAfterFirst)).toBe(true)
-
-        const after = await treasury.getTreasuryState()
-        expect(after.totalCoins).toEqual(migrated.totalCoins)
-        expect(after.governor.toString()).toEqual(migrated.governor.toString())
-        expect((await treasury.getTreasuryState()).deficit).toEqual(0n)
-    })
 })
+
+// a value the test knows is there; fails the test rather than asserting it with `!`
+function must<T>(value: T | undefined | null): T {
+    if (value == null) throw new Error('expected a value')
+    return value
+}
