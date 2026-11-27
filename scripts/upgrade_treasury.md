@@ -813,7 +813,7 @@ the expected shape there, not a wedge.
 > layout it was written for, but that chain walked from a stale capture through code nobody will run
 > again, and every change to a stored layout forced each dead fixture to be updated to keep parsing.
 > Re-capturing the live account is stronger evidence anyway: the migration under test is rehearsed
-> against the bytes that will actually be migrated. Re-capture `tests/fixtures/treasury-mainnet-*.boc`
+> against the bytes that will actually be migrated. Re-capture `tests/fixtures/treasury-live-*.boc`
 > when starting a release.
 
 ## Protocol-Set Reward Share
