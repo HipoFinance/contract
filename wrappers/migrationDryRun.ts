@@ -1,5 +1,5 @@
 import { Address, Cell, Dictionary, toNano } from '@ton/core'
-import { Blockchain, SandboxContract, createShardAccount } from '@ton/sandbox'
+import { Blockchain, GetMethodError, SandboxContract, createShardAccount } from '@ton/sandbox'
 import { Treasury } from './Treasury'
 import { Palette, makePalette } from './colors'
 
@@ -17,6 +17,12 @@ export interface Snapshot {
     dataBits: number
     dataRefs: number
     fields: [string, string][]
+    /**
+     * Getters that threw on this state for any reason but not existing in this code. On the migrated
+     * side any entry fails the dry run: the root parsed (the upgrade itself succeeded) but something it
+     * points to does not, as when a migrator rewrites the root and leaves the records in the old layout.
+     */
+    failures: string[]
 }
 
 export interface FieldChange {
@@ -69,8 +75,13 @@ async function snapshot(treasury: SandboxContract<Treasury>, code: Cell, data: C
     try {
         s = await treasury.getTreasuryState()
     } catch {
-        return { ...shell, fields: [['state', 'not readable by this wrapper (get_treasury_state shape differs)']] }
+        return {
+            ...shell,
+            fields: [['state', 'not readable by this wrapper (get_treasury_state shape differs)']],
+            failures: [],
+        }
     }
+    const failures: string[] = []
 
     const fields: [string, string][] = [
         ['total_coins', String(s.totalCoins)],
@@ -106,7 +117,7 @@ async function snapshot(treasury: SandboxContract<Treasury>, code: Cell, data: C
         ['collection_codes', dictSize(s.collectionCodes)],
         ['bill_codes', dictSize(s.billCodes)],
         ['old_parents', dictSize(s.oldParents)],
-        ['pending_take', await pendingTake(treasury)],
+        ['pending_take', await pendingTake(treasury, failures)],
     ]
 
     // Each participation's pending take, the one field of a participation record this diff reads: a
@@ -119,18 +130,37 @@ async function snapshot(treasury: SandboxContract<Treasury>, code: Cell, data: C
                 ? 'absent (record predates the field)'
                 : String(participation.pendingTake),
         ])
+        // The code's own parse of the record: get_participation unpacks it to its end.
+        try {
+            await treasury.getParticipation(round)
+        } catch (e) {
+            failures.push(`get_participation(${String(round)}) ${describeFailure(e)}`)
+        }
     }
 
-    return { ...shell, fields }
+    return { ...shell, fields, failures }
 }
 
-// get_pending_take, or `absent` on a treasury whose code predates it.
-async function pendingTake(treasury: SandboxContract<Treasury>): Promise<string> {
+// The exit code a FunC get-method dispatcher throws for a method id it does not have.
+const unknownMethod = 11
+
+function describeFailure(e: unknown): string {
+    return e instanceof GetMethodError ? `fails with exit code ${String(e.exitCode)}` : `fails: ${String(e)}`
+}
+
+// get_pending_take, or `absent` on a treasury whose code predates it. Any other failure is a failure,
+// recorded as one and shown as one, never as absent.
+async function pendingTake(treasury: SandboxContract<Treasury>, failures: string[]): Promise<string> {
     try {
         const p = await treasury.getPendingTake()
         return `${String(p.pendingTake)}${p.deciding ? ' (deciding)' : ''}`
-    } catch {
-        return 'absent (getter not in this code)'
+    } catch (e) {
+        if (e instanceof GetMethodError && e.exitCode === unknownMethod) {
+            return 'absent (getter not in this code)'
+        }
+        const failure = `get_pending_take ${describeFailure(e)}`
+        failures.push(failure)
+        return 'FAILED: ' + failure
     }
 }
 
@@ -203,6 +233,17 @@ export async function dryRunUpgrade(opts: {
 
     const cells = await accountCells(blockchain, opts.address)
     const after = await snapshot(treasury, cells.code, cells.data)
+
+    // The upgrade went through, but the new code cannot read what it left behind.
+    if (after.failures.length > 0) {
+        return {
+            ok: false,
+            failure: 'the migrated state does not read under the new code: ' + after.failures.join('; '),
+            before,
+            after,
+            changes: [],
+        }
+    }
 
     const changes: FieldChange[] = []
     for (let i = 0; i < before.fields.length; i++) {

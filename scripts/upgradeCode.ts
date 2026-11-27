@@ -123,7 +123,11 @@ export async function run(provider: NetworkProvider) {
         return
     }
 
-    await treasury.sendUpgradeCode(provider.sender(), { value: '0.1', newCode, migrateCode })
+    // 1 GRAM, the value the dry run rehearses with: enough gas for the migrator's worst case (about 636k
+    // gas for 8 rounds of 100 loans) at any gas price up to 1000 nano a unit. What is left after the
+    // transaction's gas comes back: upgrade_data sends gas_excess with send::remaining_value to the
+    // return address, which sendUpgradeCode sets to the sender.
+    await treasury.sendUpgradeCode(provider.sender(), { value: '1', newCode, migrateCode })
 
     ui.write('Done')
 

@@ -183,7 +183,10 @@ const int op::remove_library = 0x6bd0ce52;
 
 const int gas::send_tokens = 10678;
 const int gas::receive_tokens = 11691;
-const int gas::deposit_coins = 19636;
+;; The worst of both routes into deposit_coins with eight owing rounds in a deep participations dict,
+;; measured by MaxGas.spec.ts: 26452 by the "d" text comment, which compares every op before it
+;; reaches deposit_coins (19636 by op). Raised by 10% and rounded up to a thousand, as the loan ops are.
+const int gas::deposit_coins = 30000;
 const int gas::mint_bill = 7757;
 const int gas::assign_bill = 5960;
 const int gas::burn_bill = 6558;

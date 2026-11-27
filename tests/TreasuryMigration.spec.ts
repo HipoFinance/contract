@@ -1,5 +1,5 @@
 import { compile } from '@ton/blueprint'
-import { Blockchain, SendMessageResult, createShardAccount } from '@ton/sandbox'
+import { Blockchain, SendMessageResult, createShardAccount, internal } from '@ton/sandbox'
 import '@ton/test-utils'
 import { Address, Builder, Cell, Dictionary, DictionaryValue, Slice, beginCell, toNano } from '@ton/core'
 import { readFileSync } from 'fs'
@@ -62,6 +62,7 @@ describe('Treasury Migration', () => {
     let treasuryCode: Cell
     let migratorCode: Cell
     let reverseCode: Cell
+    let rootOnlyCode: Cell
     let mainnetCode: Cell
     let mainnetData: Cell
 
@@ -69,6 +70,7 @@ describe('Treasury Migration', () => {
         treasuryCode = await compile('Treasury')
         migratorCode = await compile('upgrade-code-test/AddPendingTake')
         reverseCode = await compile('upgrade-code-test/RemovePendingTake')
+        rootOnlyCode = await compile('upgrade-code-test/DropInstantMintBit')
         mainnetCode = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-live-code.boc'))[0]
         mainnetData = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-live-state.boc'))[0]
         expect(mainnetCode.hash().toString('hex').startsWith('5f22ab65')).toBe(true)
@@ -192,7 +194,7 @@ describe('Treasury Migration', () => {
         return state.state.code?.hash().toString('hex') ?? 'none'
     }
 
-    async function stand(data: Cell = mainnetData) {
+    async function stand(data: Cell = mainnetData, balance: bigint = toNano('100')) {
         const blockchain = await Blockchain.create()
         await blockchain.setShardAccount(
             treasuryAddress,
@@ -201,7 +203,7 @@ describe('Treasury Migration', () => {
                 address: treasuryAddress,
                 code: mainnetCode,
                 data,
-                balance: toNano('100'),
+                balance,
             }),
         )
         const treasury = blockchain.openContract(Treasury.createFromAddress(treasuryAddress))
@@ -225,14 +227,18 @@ describe('Treasury Migration', () => {
     }
 
     // The live root with its participations, and optionally total_staking, replaced; old layout.
-    function liveWith(participations: Dictionary<bigint, Participation>, totalStaking?: bigint): Cell {
+    function liveWith(
+        participations: Dictionary<bigint, Participation>,
+        totalStaking?: bigint,
+        borrowersStake?: bigint,
+    ): Cell {
         const old = parseOldRoot(mainnetData)
         return beginCell()
             .storeCoins(old.totalCoins)
             .storeCoins(old.totalTokens)
             .storeCoins(totalStaking ?? old.totalStaking)
             .storeCoins(old.totalUnstaking)
-            .storeCoins(old.totalBorrowersStake)
+            .storeCoins(borrowersStake ?? old.totalBorrowersStake)
             .storeCoins(old.totalRequestFees)
             .storeCoins(old.deficit)
             .storeAddress(old.parent)
@@ -565,6 +571,18 @@ describe('Treasury Migration', () => {
             gasAll.toString(),
         )
         expect(gasAll).toBeLessThan(1_000_000n)
+        // what the governor attached and the transaction did not burn comes back to it, in gas_excess
+        const excess = b.transactions.find(
+            (t) => t.inMessage?.info.type === 'internal' && bodyOp(op.gasExcess)(t.inMessage.body),
+        )
+        const info = excess?.inMessage?.info
+        expect(info?.type === 'internal' && info.dest.equals(bound.governor)).toBe(true)
+        const back = info?.type === 'internal' ? info.value.coins : 0n
+        console.info(
+            'of the 1 GRAM attached to the 8 x 100 upgrade, %s GRAM came back',
+            (Number(back) / 1e9).toFixed(4),
+        )
+        expect(back).toBeGreaterThan(toNano('0.5'))
     })
 
     it('should revert the whole upgrade while a deposit bill is outstanding', async () => {
@@ -760,6 +778,128 @@ describe('Treasury Migration', () => {
         expect(result.ok).toBe(false)
         expect(result.failure).toMatch(/FAIL|skipped/)
         expect(formatDryRun(result, makePalette(false))).toContain('Do not send this upgrade')
+    })
+
+    it('should fail the dry run for a migrator that rewrites the root but leaves the records', async () => {
+        // The released load_data() reads the root such a migrator leaves, so the upgrade itself succeeds:
+        const { blockchain, treasury, governor } = await stand()
+        const upgraded = await upgradeToReleased(blockchain, treasury, governor, rootOnlyCode)
+        expectTreasurySucceeded(upgraded.transactions)
+        // ...and the records, still without pending_take, are what the new code cannot read. The dry run
+        // has to say so, not report the pending take as absent.
+        const result = await dryRunUpgrade({
+            address: treasuryAddress,
+            currentCode: mainnetCode,
+            currentData: mainnetData,
+            newCode: treasuryCode,
+            migrateCode: rootOnlyCode,
+            governor,
+        })
+        expect(result.ok).toBe(false)
+        expect(result.failure).toMatch(/get_pending_take fails with exit code/)
+        expect(result.failure).toMatch(/get_participation\(\d+\) fails with exit code/)
+        expect(new Map(result.after?.fields ?? []).get('pending_take')).toMatch(/^FAILED/)
+        expect(formatDryRun(result, makePalette(false))).toContain('Do not send this upgrade')
+    })
+
+    it('should count every loan once when the upgrade lands inside a decision', async () => {
+        // Two loans already in accrued, two still in accepted, as between two decide_loan_requests
+        // messages. The migrator counts the accrued ones; the new code's decide_loan_requests adds the
+        // accepted ones as they enter accrued.
+        const round = 1_800_000_000n
+        const request = (i: number, loan: bigint, accrue: bigint): Request => ({
+            minPayment: (toNano('400') * (loan + accrue)) / loan + BigInt(i),
+            borrowerRewardShare: 1799n,
+            loanAmount: loan,
+            accrueAmount: accrue,
+            stakeAmount: toNano('50000'),
+            requestFee: 0n,
+            maxStake: 0n,
+            newStakeMsg: beginCell().storeUint(i, 256).storeRef(beginCell().storeUint(i, 256)).endCell(),
+        })
+        const accrued = Dictionary.empty(Dictionary.Keys.BigUint(256), requestDictionaryValue)
+        accrued.set(0x101n, request(1, toNano('700000'), toNano('100000')))
+        accrued.set(0x102n, request(2, toNano('700000'), toNano('100000')))
+        // accepted is keyed by accrual_key: room per GRAM of loan in 160 bits (all ones: uncapped), then
+        // the borrower's address in 256
+        const accepted = Dictionary.empty(Dictionary.Keys.Buffer(52), requestDictionaryValue)
+        for (const [i, addr] of [0x201n, 0x202n].entries()) {
+            const key = Buffer.concat([Buffer.alloc(20, 0xff), Buffer.from(addr.toString(16).padStart(64, '0'), 'hex')])
+            const r = request(3 + i, toNano('700000'), 0n)
+            r.minPayment = toNano('400') + BigInt(3 + i) // as bid; decide scales it
+            accepted.set(key, r)
+        }
+        const leftover = toNano('200000')
+        const participations = Dictionary.empty(Dictionary.Keys.BigUint(32), previousParticipationValue).set(round, {
+            state: ParticipationState.Distributing,
+            size: 4n,
+            accrued: beginCell().storeDictDirect(accrued).endCell(),
+            accepted: beginCell().storeDictDirect(accepted).endCell(),
+            totalStaked: leftover, // decide's `available`
+            totalRecovered: toNano('1400000'), // decide's `allocated`: the accepted loans
+            currentVsetHash: 1n,
+            stakeHeldFor: 32768n,
+            stakeHeldUntil: round + 40000n,
+        })
+        let accruedBefore = 0n
+        for (const r of accrued.values()) accruedBefore += r.minPayment
+        const { blockchain, treasury, governor } = await stand(
+            liveWith(participations, undefined, toNano('50000') * 4n),
+            toNano('10000000'),
+        )
+
+        const upgraded = await upgradeToReleased(blockchain, treasury, governor)
+        expectTreasurySucceeded(upgraded.transactions)
+        expect(must((await treasury.getTreasuryState()).participations.get(round)).pendingTake).toEqual(accruedBefore)
+        expect(await treasury.getPendingTake()).toMatchObject({ deciding: true })
+
+        // the decision's next message, as the treasury sends it to itself
+        const decide = internal({
+            from: treasuryAddress,
+            to: treasuryAddress,
+            value: toNano('1'),
+            body: beginCell().storeUint(op.decideLoanRequests, 32).storeUint(0, 64).storeUint(round, 32).endCell(),
+        })
+        const iter = await blockchain.sendMessageIter(decide, { allowParallel: true })
+        let decided = false
+        let processed = false
+        for (let step = await iter.next(); !step.done && !processed; step = await iter.next()) {
+            const tx = step.value
+            if (tx.inMessage?.info.dest?.toString() !== treasuryAddress.toString()) continue
+            const body = tx.inMessage.body
+            const p = must((await treasury.getTreasuryState()).participations.get(round))
+            if (bodyOp(op.decideLoanRequests)(body)) {
+                decided = true
+                expect(p.state).toEqual(ParticipationState.Distributing)
+                const now = must(p.accrued)
+                    .beginParse()
+                    .loadDictDirect(Dictionary.Keys.BigUint(256), requestDictionaryValue)
+                expect(now.size).toEqual(4)
+                let sum = 0n
+                for (const [addr, r] of now) {
+                    sum += r.minPayment
+                    if (addr === 0x201n || addr === 0x202n) {
+                        // entered accrued in the new code, scaled to the accrued size
+                        expect(r.accrueAmount).toBeGreaterThan(0n)
+                        expect(r.minPayment).toEqual(
+                            ((toNano('400') + (addr === 0x201n ? 3n : 4n)) * (r.loanAmount + r.accrueAmount)) /
+                                r.loanAmount,
+                        )
+                    }
+                }
+                expect(p.pendingTake).toEqual(sum)
+                expect(sum).toBeGreaterThan(accruedBefore)
+            }
+            if (bodyOp(op.processLoanRequests)(body)) {
+                processed = true
+                expect(p.state).toEqual(ParticipationState.Staked)
+                let sum = 0n
+                for (const r of p.staked?.values() ?? []) sum += r.minPayment
+                expect(p.staked?.size).toEqual(4)
+                expect(p.pendingTake).toEqual(sum)
+            }
+        }
+        expect([decided, processed]).toEqual([true, true])
     })
 
     // Built at runtime so no control character ever appears inside a regex literal.

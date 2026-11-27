@@ -280,6 +280,55 @@ describe('Min Gas', () => {
         })
     })
 
+    it('should complete a "d" deposit on exactly the fee with eight rounds owing in a deep dict', async () => {
+        // The "d" text comment reaches deposit_coins after every op in the dispatch, and with eight owing
+        // rounds in a dict as deep as eight keys make it, that is deposit_coins' worst case. With exactly
+        // the fee on top of the deposit, every hop has to complete, the owner's notification included.
+        const staker = await blockchain.treasury('staker')
+        const deepBase = 1795706632n & ~0x7fn
+        const keys = [deepBase, ...[...Array(7).keys()].map((i) => deepBase ^ (1n << BigInt(i)))]
+        const state = await treasury.getTreasuryState()
+        state.participations = Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue)
+        for (const [i, key] of keys.entries()) {
+            state.participations.set(key, {
+                state: ParticipationState.Validating,
+                pendingTake: toNano('1000') + BigInt(i),
+            })
+        }
+        await blockchain.setShardAccount(
+            treasury.address,
+            createShardAccount({
+                workchain: 0,
+                address: treasury.address,
+                code: treasuryCode,
+                data: treasuryConfigToCell(state),
+                balance: await treasury.getBalance(),
+            }),
+        )
+
+        const coins = toNano('1')
+        const result = await treasury.sendMessage(staker.getSender(), {
+            value: fees.depositCoinsFee + coins,
+            body: 'd',
+        })
+        expect(failedTransactions(result)).toEqual([])
+        const walletAddress = await parent.getWalletAddress(staker.address)
+        expect(result.transactions).toHaveTransaction({
+            from: parent.address,
+            to: walletAddress,
+            body: bodyOp(op.tokensMinted),
+            success: true,
+        })
+        expect(result.transactions).toHaveTransaction({
+            from: walletAddress,
+            to: staker.address,
+            body: bodyOp(op.transferNotification),
+            success: true,
+        })
+        const after = await treasury.getTreasuryState()
+        expect(after.totalCoins - state.totalCoins).toEqual(coins)
+    })
+
     it('should require min gas fee in wallet', async () => {
         const staker = await blockchain.treasury('staker')
         const walletAddress = await parent.getWalletAddress(staker.address)

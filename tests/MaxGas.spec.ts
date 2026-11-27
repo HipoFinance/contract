@@ -701,59 +701,86 @@ describe('Max Gas', () => {
         storeComputeGas('merge_wallet', op.mergeWallet, result12.transactions[5])
     })
 
-    it('should find max gas for deposit_coins with eight rounds owing', async () => {
+    it('should find max gas for deposit_coins with eight rounds owing, by op and by the "d" comment', async () => {
         // The most participations request_loan allows, all owing their reward and none distributing (a
         // deposit is refused then), each with a pending take, so deposit_coins reads every one of them.
-        const staker = await blockchain.treasury('staker')
-        const state = await treasury.getTreasuryState()
-        state.participations = Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue)
+        // Two key sets: mainnet-like round_since values one round apart, and a set at the same magnitude
+        // whose keys differ in one low bit each, which makes the dict as deep as 8 keys can make it. Each
+        // is deposited into both ways: by op, and by the "d" text comment, which reaches deposit_coins
+        // only after every op in the dispatch has been compared.
+        const base = 1795706632n
+        const spaced = [...Array(8).keys()].map((i) => base + BigInt(i) * 65536n)
+        const deepBase = base & ~0x7fn
+        const deep = [deepBase, ...[...Array(7).keys()].map((i) => deepBase ^ (1n << BigInt(i)))]
         const owing = [
             ParticipationState.Staked,
             ParticipationState.Validating,
             ParticipationState.Held,
             ParticipationState.Recovering,
         ]
-        let pending = 0n
-        for (let i = 0; i < 8; i++) {
-            const take = toNano('1000') + BigInt(i)
-            pending += take
-            state.participations.set(BigInt(10 * (i + 1)), { state: owing[i % owing.length], pendingTake: take })
+        const initial = await treasury.getTreasuryState()
+        const balance = await treasury.getBalance()
+        for (const [name, keys] of [
+            ['spaced', spaced],
+            ['deep', deep],
+        ] as const) {
+            for (const route of ['op', 'comment'] as const) {
+                const staker = await blockchain.treasury(`staker-${name}-${route}`)
+                const state = { ...initial }
+                state.participations = Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue)
+                let pending = 0n
+                for (const [i, key] of keys.entries()) {
+                    const take = toNano('1000') + BigInt(i)
+                    pending += take
+                    state.participations.set(key, { state: owing[i % owing.length], pendingTake: take })
+                }
+                await blockchain.setShardAccount(
+                    treasury.address,
+                    createShardAccount({
+                        workchain: 0,
+                        address: treasury.address,
+                        code: treasuryCode,
+                        data: treasuryConfigToCell(state),
+                        balance,
+                    }),
+                )
+                const pendingNet = pending - (pending * state.governanceFee) / 65535n
+                expect(await treasury.getPendingTake()).toEqual({ pendingTake: pendingNet, deciding: false })
+
+                const coins = toNano('10')
+                const result =
+                    route === 'op'
+                        ? await treasury.sendDepositCoins(staker.getSender(), {
+                              value: coins + fees.depositCoinsFee,
+                              coins,
+                          })
+                        : await treasury.sendMessage(staker.getSender(), {
+                              value: coins + fees.depositCoinsFee,
+                              body: 'd',
+                          })
+                expect(result.transactions).toHaveTransaction({
+                    from: treasury.address,
+                    to: parent.address,
+                    body: bodyOp(op.proxyTokensMinted),
+                    success: true,
+                    outMessagesCount: 1,
+                })
+                expect(result.transactions).not.toHaveTransaction({ success: false })
+                expect(result.transactions).not.toHaveTransaction({ exitCode: -14 })
+                expect(result.transactions).not.toHaveTransaction({ actionResultCode: 37 })
+                expect(result.transactions).toHaveLength(5)
+                const after = await treasury.getTreasuryState()
+                expect(after.totalCoins - state.totalCoins).toEqual(coins)
+                expect(after.totalTokens - state.totalTokens).toEqual(
+                    (coins * state.totalTokens) / (state.totalCoins + pendingNet),
+                )
+
+                accumulateFees(result.transactions)
+                storeComputeGas('deposit_coins', op.depositCoins, result.transactions[1])
+                storeComputeGas('proxy_tokens_minted', op.proxyTokensMinted, result.transactions[2])
+                storeComputeGas('tokens_minted', op.tokensMinted, result.transactions[3])
+            }
         }
-        await blockchain.setShardAccount(
-            treasury.address,
-            createShardAccount({
-                workchain: 0,
-                address: treasury.address,
-                code: treasuryCode,
-                data: treasuryConfigToCell(state),
-                balance: await treasury.getBalance(),
-            }),
-        )
-        const pendingNet = pending - (pending * state.governanceFee) / 65535n
-        expect(await treasury.getPendingTake()).toEqual({ pendingTake: pendingNet, deciding: false })
-
-        const coins = toNano('10')
-        const result = await treasury.sendDepositCoins(staker.getSender(), { value: coins + fees.depositCoinsFee })
-        expect(result.transactions).toHaveTransaction({
-            from: treasury.address,
-            to: parent.address,
-            body: bodyOp(op.proxyTokensMinted),
-            success: true,
-            outMessagesCount: 1,
-        })
-        expect(result.transactions).not.toHaveTransaction({ success: false })
-        expect(result.transactions).not.toHaveTransaction({ exitCode: -14 })
-        expect(result.transactions).not.toHaveTransaction({ actionResultCode: 37 })
-        expect(result.transactions).toHaveLength(5)
-        const after = await treasury.getTreasuryState()
-        expect(after.totalTokens - state.totalTokens).toEqual(
-            (coins * state.totalTokens) / (state.totalCoins + pendingNet),
-        )
-
-        accumulateFees(result.transactions)
-        storeComputeGas('deposit_coins', op.depositCoins, result.transactions[1])
-        storeComputeGas('proxy_tokens_minted', op.proxyTokensMinted, result.transactions[2])
-        storeComputeGas('tokens_minted', op.tokensMinted, result.transactions[3])
     })
 
     it('should find max gas for burn_tokens when no round can absorb a postponed bill', async () => {
