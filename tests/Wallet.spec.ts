@@ -72,7 +72,6 @@ describe('Wallet', () => {
                     participations: Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue),
                     roundsImbalance: 255n,
                     stopped: false,
-                    instantMint: false,
                     loanCodes: Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell()).set(
                         0n,
                         loanCode,
@@ -228,7 +227,9 @@ describe('Wallet', () => {
         accumulateFees(result.transactions)
     })
 
-    it('should deposit and save coins when there is an active round', async () => {
+    it('should mint at once, with no bill, when there is an active round', async () => {
+        // Deposits no longer wait for a bill while a round holds bills: they mint at once, at the rate
+        // after the owing rounds' pending take (none here).
         const roundSince = 1n
         const fakeState1 = await treasury.getTreasuryState()
         fakeState1.participations.set(roundSince, { state: ParticipationState.Staked })
@@ -251,7 +252,6 @@ describe('Wallet', () => {
         const walletAddress = await parent.getWalletAddress(staker.address)
         const wallet = blockchain.openContract(Wallet.createFromAddress(walletAddress))
         const collectionAddress = await treasury.getCollectionAddress(roundSince)
-        const billAddress = await treasury.getBillAddress(roundSince, 0n)
         const result1 = await treasury.sendDepositCoins(staker.getSender(), {
             value: amount + fees.depositCoinsFee + ownershipAssignedAmount,
             ownershipAssignedAmount,
@@ -264,164 +264,34 @@ describe('Wallet', () => {
             value: amount + fees.depositCoinsFee + ownershipAssignedAmount,
             body: bodyOp(op.depositCoins),
             success: true,
-            outMessagesCount: 2,
+            outMessagesCount: 1,
         })
         expect(result1.transactions).toHaveTransaction({
             from: treasury.address,
             to: parent.address,
-            value: between('0', fees.depositCoinsFee),
-            body: bodyOp(op.proxySaveCoins),
-            success: true,
-            outMessagesCount: 1,
-        })
-        expect(result1.transactions).toHaveTransaction({
-            from: parent.address,
-            to: wallet.address,
-            value: between('0', fees.depositCoinsFee),
-            body: bodyOp(op.saveCoins),
-            deploy: true,
-            success: true,
-            outMessagesCount: 0,
-        })
-        expect(result1.transactions).toHaveTransaction({
-            from: treasury.address,
-            to: collectionAddress,
-            value: between('0', fees.depositCoinsFee + ownershipAssignedAmount),
-            body: bodyOp(op.mintBill),
-            deploy: true,
-            success: true,
-            outMessagesCount: 1,
-        })
-        expect(result1.transactions).toHaveTransaction({
-            from: collectionAddress,
-            to: billAddress,
-            value: between('0', fees.depositCoinsFee + ownershipAssignedAmount),
-            body: bodyOp(op.assignBill),
-            deploy: true,
-            success: true,
-            outMessagesCount: 1,
-        })
-        expect(result1.transactions).toHaveTransaction({
-            from: billAddress,
-            to: staker.address,
-            value: ownershipAssignedAmount,
-            body: bodyOp(op.ownershipAssigned),
-            success: true,
-            outMessagesCount: 0,
-        })
-        expect(result1.transactions).toHaveLength(7)
-
-        const treasuryBalance = await treasury.getBalance()
-        const treasuryState = await treasury.getTreasuryState()
-        expect(treasuryBalance).toBeBetween(treasuryStorage + amount - 5n, treasuryStorage + amount)
-        expect(treasuryState.totalCoins).toBeGramValue(deadShares)
-        expect(treasuryState.totalTokens).toBeGramValue(deadShares)
-        expect(treasuryState.totalStaking).toBeGramValue(amount)
-        expect(treasuryState.totalUnstaking).toBeGramValue('0')
-        expect(treasuryState.totalBorrowersStake).toBeGramValue('0')
-
-        const [parentTotalTokens] = await parent.getJettonData()
-        expect(parentTotalTokens).toBeGramValue('0')
-
-        const walletBalance = await wallet.getBalance()
-        const [tokens, staking, unstaking] = await wallet.getWalletState()
-        expect(walletBalance).toBeBetween('0', '0.006')
-        expect(tokens).toBeGramValue('0')
-        expect(staking.keys()).toHaveLength(1)
-        expect(staking.get(roundSince)).toBeGramValue(amount)
-        expect(unstaking).toBeGramValue('0')
-
-        const fakeState2 = await treasury.getTreasuryState()
-        fakeState2.participations.set(roundSince, { state: ParticipationState.Burning })
-        const fakeData2 = treasuryConfigToCell(fakeState2)
-        await blockchain.setShardAccount(
-            treasury.address,
-            createShardAccount({
-                workchain: 0,
-                address: treasury.address,
-                code: treasuryCode,
-                data: fakeData2,
-                balance: await treasury.getBalance(),
-            }),
-        )
-
-        const fee = toNano('0.2')
-        const result2 = await treasury.sendRetryBurnAll(halter.getSender(), { value: fee, roundSince })
-
-        expect(result2.transactions).toHaveTransaction({
-            from: halter.address,
-            to: treasury.address,
-            value: fee,
-            body: bodyOp(op.retryBurnAll),
-            success: true,
-            outMessagesCount: 1,
-        })
-        expect(result2.transactions).toHaveTransaction({
-            from: treasury.address,
-            to: collectionAddress,
-            value: between('0', fee),
-            body: bodyOp(op.burnAll),
-            success: true,
-            outMessagesCount: 1,
-        })
-        expect(result2.transactions).toHaveTransaction({
-            from: collectionAddress,
-            to: billAddress,
-            value: between('0', fee),
-            body: bodyOp(op.burnBill),
-            success: true,
-            outMessagesCount: 1,
-        })
-        expect(result2.transactions).toHaveTransaction({
-            from: billAddress,
-            to: collectionAddress,
-            value: between('0', fee),
-            body: bodyOp(op.billBurned),
-            success: true,
-            outMessagesCount: 2,
-        })
-        expect(result2.transactions).toHaveTransaction({
-            from: collectionAddress,
-            to: treasury.address,
-            value: between('0', fee),
-            body: bodyOp(op.lastBillBurned),
-            success: true,
-            outMessagesCount: 0 + 1,
-        })
-        expect(result2.transactions).toHaveTransaction({
-            from: collectionAddress,
-            to: treasury.address,
-            value: between('0', '0.3'),
-            body: bodyOp(op.mintTokens),
-            success: true,
-            outMessagesCount: 1,
-        })
-        expect(result2.transactions).toHaveTransaction({
-            from: treasury.address,
-            to: parent.address,
-            value: between('0', '0.2'),
             body: bodyOp(op.proxyTokensMinted),
             success: true,
             outMessagesCount: 1,
         })
-        expect(result2.transactions).toHaveTransaction({
+        expect(result1.transactions).toHaveTransaction({
             from: parent.address,
             to: wallet.address,
-            value: between('0', '0.2'),
             body: bodyOp(op.tokensMinted),
+            deploy: true,
             success: true,
-            outMessagesCount: 1,
         })
-        expect(result2.transactions).toHaveTransaction({
-            from: wallet.address,
-            to: staker.address,
-            value: between('0', '0.2'),
-            body: bodyOp(op.transferNotification),
-            success: true,
-            outMessagesCount: 0,
-        })
-        expect(result2.transactions).toHaveLength(10)
-        expect(result2.externals).toHaveLength(1)
+        expect(result1.transactions).not.toHaveTransaction({ body: bodyOp(op.proxySaveCoins) })
+        expect(result1.transactions).not.toHaveTransaction({ to: collectionAddress })
+
+        const treasuryState = await treasury.getTreasuryState()
+        expect(treasuryState.totalStaking).toBeGramValue('0')
+        expect(treasuryState.totalCoins).toBeGramValue(deadShares + amount)
+        expect(treasuryState.totalTokens).toBeGramValue(deadShares + amount)
+
+        const [tokens, staking, unstaking] = await wallet.getWalletState()
+        expect(tokens).toBeGramValue(amount)
+        expect(staking.keys()).toHaveLength(0)
+        expect(unstaking).toBeGramValue('0')
 
         accumulateFees(result1.transactions)
     })
@@ -1889,37 +1759,35 @@ describe('Wallet', () => {
         await treasury.sendDepositCoins(staker1.getSender(), { value: toNano('1') + fees.depositCoinsFee })
         await treasury.sendDepositCoins(staker3.getSender(), { value: toNano('3') + fees.depositCoinsFee })
 
-        // 0 2 1 | 1 4 1 | 1 3 0
+        // deposits mint at once, at 1:1 with no round owing a pending take
+        // 2 0 1 | 5 0 1 | 4 0 0
 
         await wallet2.sendUnstakeTokens(staker2.getSender(), { value: walletFees.unstakeTokensFee, tokens: '1' })
 
-        // 0 2 1 | 0 4 1 | 1 3 0
+        // 2 0 1 | 4 0 1 | 4 0 0
 
         await treasury.sendDepositCoins(staker2.getSender(), { value: toNano('1') + fees.depositCoinsFee })
 
-        // 0 2 1 | 0 5 1 | 1 3 0
+        // 2 0 1 | 5 0 1 | 4 0 0
 
         treasuryBalance = await treasury.getBalance()
         treasuryState = await treasury.getTreasuryState()
         expect(treasuryBalance).toBeBetween(treasuryStorage + toNano('9'), treasuryStorage + toNano('9') + 5n)
-        expect(treasuryState.totalCoins).toBeGramValue(deadShares + toNano('3'))
-        expect(treasuryState.totalTokens).toBeGramValue(deadShares + toNano('3'))
-        expect(treasuryState.totalStaking).toBeGramValue('10')
+        expect(treasuryState.totalCoins).toBeGramValue(deadShares + toNano('13'))
+        expect(treasuryState.totalTokens).toBeGramValue(deadShares + toNano('13'))
+        expect(treasuryState.totalStaking).toBeGramValue('0')
         expect(treasuryState.totalUnstaking).toBeGramValue('2')
         ;[tokens1, staking1, unstaking1] = await wallet1.getWalletState()
-        expect(tokens1).toBeGramValue('0')
-        expect(staking1.keys()).toHaveLength(1)
-        expect(staking1.get(roundSince1)).toBeGramValue('2')
+        expect(tokens1).toBeGramValue('2')
+        expect(staking1.keys()).toHaveLength(0)
         expect(unstaking1).toBeGramValue('1')
         ;[tokens2, staking2, unstaking2] = await wallet2.getWalletState()
-        expect(tokens2).toBeGramValue('0')
-        expect(staking2.keys()).toHaveLength(1)
-        expect(staking2.get(roundSince1)).toBeGramValue('5')
+        expect(tokens2).toBeGramValue('5')
+        expect(staking2.keys()).toHaveLength(0)
         expect(unstaking2).toBeGramValue('1')
         ;[tokens3, staking3, unstaking3] = await wallet3.getWalletState()
-        expect(tokens3).toBeGramValue('1')
-        expect(staking3.keys()).toHaveLength(1)
-        expect(staking3.get(roundSince1)).toBeGramValue('3')
+        expect(tokens3).toBeGramValue('4')
+        expect(staking3.keys()).toHaveLength(0)
         expect(unstaking3).toBeGramValue('0')
 
         const roundSince2 = 2n
@@ -1940,43 +1808,39 @@ describe('Wallet', () => {
 
         await wallet3.sendUnstakeTokens(staker3.getSender(), { value: walletFees.unstakeTokensFee, tokens: '1' })
 
-        // 0 2 1 | 0 5 1 | 0 3 1
+        // 2 0 1 | 5 0 1 | 3 0 1
 
         await treasury.sendDepositCoins(staker2.getSender(), { value: toNano('1') + fees.depositCoinsFee })
         await treasury.sendDepositCoins(staker2.getSender(), { value: toNano('1') + fees.depositCoinsFee })
         await treasury.sendDepositCoins(staker3.getSender(), { value: toNano('1') + fees.depositCoinsFee })
         await treasury.sendDepositCoins(staker3.getSender(), { value: toNano('1') + fees.depositCoinsFee })
 
-        // 0 2 1 | 0 5,2 1 | 0 3,2 1
+        // 2 0 1 | 7 0 1 | 5 0 1
 
         treasuryBalance = await treasury.getBalance()
         treasuryState = await treasury.getTreasuryState()
         expect(treasuryBalance).toBeBetween(treasuryStorage + toNano('4'), treasuryStorage + toNano('4') + 5n)
-        expect(treasuryState.totalCoins).toBeGramValue(deadShares + toNano('3'))
-        expect(treasuryState.totalTokens).toBeGramValue(deadShares + toNano('3'))
-        expect(treasuryState.totalStaking).toBeGramValue('14')
+        expect(treasuryState.totalCoins).toBeGramValue(deadShares + toNano('17'))
+        expect(treasuryState.totalTokens).toBeGramValue(deadShares + toNano('17'))
+        expect(treasuryState.totalStaking).toBeGramValue('0')
         expect(treasuryState.totalUnstaking).toBeGramValue('3')
         ;[tokens1, staking1, unstaking1] = await wallet1.getWalletState()
-        expect(tokens1).toBeGramValue('0')
-        expect(staking1.keys()).toHaveLength(1)
-        expect(staking1.get(roundSince1)).toBeGramValue('2')
+        expect(tokens1).toBeGramValue('2')
+        expect(staking1.keys()).toHaveLength(0)
         expect(unstaking1).toBeGramValue('1')
         ;[tokens2, staking2, unstaking2] = await wallet2.getWalletState()
-        expect(tokens2).toBeGramValue('0')
-        expect(staking2.keys()).toHaveLength(2)
-        expect(staking2.get(roundSince1)).toBeGramValue('5')
-        expect(staking2.get(roundSince2)).toBeGramValue('2')
+        expect(tokens2).toBeGramValue('7')
+        expect(staking2.keys()).toHaveLength(0)
         expect(unstaking2).toBeGramValue('1')
         ;[tokens3, staking3, unstaking3] = await wallet3.getWalletState()
-        expect(tokens3).toBeGramValue('0')
-        expect(staking3.keys()).toHaveLength(2)
-        expect(staking3.get(roundSince1)).toBeGramValue('3')
-        expect(staking3.get(roundSince2)).toBeGramValue('2')
+        expect(tokens3).toBeGramValue('5')
+        expect(staking3.keys()).toHaveLength(0)
         expect(unstaking3).toBeGramValue('1')
 
         await treasury.sendRetryBurnAll(halter.getSender(), { value: toNano('0.1'), roundSince: roundSince1 })
 
-        // 2 0 0 | 5 2 0 | 3 2 1
+        // round 1's unstake bills burn and are paid
+        // 2 0 0 | 7 0 0 | 5 0 1
 
         treasuryBalance = await treasury.getBalance()
         treasuryState = await treasury.getTreasuryState()
@@ -1984,23 +1848,21 @@ describe('Wallet', () => {
             treasuryStorage + toNano('2'),
             treasuryStorage + toNano('2') + toNano('0.005'),
         )
-        expect(treasuryState.totalCoins).toBeGramValue(deadShares + toNano('11'))
-        expect(treasuryState.totalTokens).toBeGramValue(deadShares + toNano('11'))
-        expect(treasuryState.totalStaking).toBeGramValue('4')
+        expect(treasuryState.totalCoins).toBeGramValue(deadShares + toNano('15'))
+        expect(treasuryState.totalTokens).toBeGramValue(deadShares + toNano('15'))
+        expect(treasuryState.totalStaking).toBeGramValue('0')
         expect(treasuryState.totalUnstaking).toBeGramValue('1')
         ;[tokens1, staking1, unstaking1] = await wallet1.getWalletState()
         expect(tokens1).toBeGramValue('2')
         expect(staking1.keys()).toHaveLength(0)
         expect(unstaking1).toBeGramValue('0')
         ;[tokens2, staking2, unstaking2] = await wallet2.getWalletState()
-        expect(tokens2).toBeGramValue('5')
-        expect(staking2.keys()).toHaveLength(1)
-        expect(staking2.get(roundSince2)).toBeGramValue('2')
+        expect(tokens2).toBeGramValue('7')
+        expect(staking2.keys()).toHaveLength(0)
         expect(unstaking2).toBeGramValue('0')
         ;[tokens3, staking3, unstaking3] = await wallet3.getWalletState()
-        expect(tokens3).toBeGramValue('3')
-        expect(staking3.keys()).toHaveLength(1)
-        expect(staking3.get(roundSince2)).toBeGramValue('2')
+        expect(tokens3).toBeGramValue('5')
+        expect(staking3.keys()).toHaveLength(0)
         expect(unstaking3).toBeGramValue('1')
 
         const roundSince3 = 3n

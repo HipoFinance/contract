@@ -84,7 +84,6 @@ describe('Min Gas', () => {
                     participations: Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue),
                     roundsImbalance: 255n,
                     stopped: false,
-                    instantMint: false,
                     loanCodes: Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell()).set(
                         0n,
                         loanCode,
@@ -368,10 +367,10 @@ describe('Min Gas', () => {
         })
     })
 
-    // The fee the wallet demands is computed from gas constants, and two of them -- reserve_tokens and
-    // burn_tokens -- are deliberately BELOW what their ops now consume, because raising them would move
-    // the Wallet code hash and the repo would stop compiling to the wallet deployed on mainnet. Each
-    // carries a gas::<op>_cost twin holding what it really burns; see MaxGas.spec.ts.
+    // The fee the wallet demands is computed from gas constants that are frozen at the values the deployed
+    // wallet was compiled with, because raising them would move the Wallet code hash and the repo would
+    // stop compiling to the wallet deployed on mainnet. One that falls below what its op consumes carries
+    // a gas::<op>_cost twin holding what it really burns; see MaxGas.spec.ts and constants.fc.
     //
     // So this asks the question that pin raises and nothing else answered: with exactly the fee the
     // wallet demands, does the WHOLE unstake chain complete? Not just the first hop, which is what the
@@ -541,7 +540,7 @@ describe('Min Gas', () => {
         let roundSince = 1n
         const stakerA = await blockchain.treasury('stakerA')
 
-        // slow stake 1
+        // stake while a round owes 1 (no bill any more: it mints at once)
 
         const fakeState1 = await treasury.getTreasuryState()
         fakeState1.participations.set(roundSince, { state: ParticipationState.Staked })
@@ -563,28 +562,12 @@ describe('Min Gas', () => {
             coins: toNano('1'),
             ownershipAssignedAmount: 1n,
         })
-        expect(result1.transactions).toHaveLength(7)
-
-        const fakeState2 = await treasury.getTreasuryState()
-        fakeState2.participations.set(roundSince, { state: ParticipationState.Burning })
-        const fakeData2 = treasuryConfigToCell(fakeState2)
-        await blockchain.setShardAccount(
-            treasury.address,
-            createShardAccount({
-                workchain: 0,
-                address: treasury.address,
-                code: treasuryCode,
-                data: fakeData2,
-                balance: await treasury.getBalance(),
-            }),
-        )
-        const result2 = await treasury.sendRetryBurnAll(halter.getSender(), { value: toNano('0.02'), roundSince })
-        expect(result2.transactions).toHaveLength(10)
+        expect(result1.transactions).toHaveLength(5) // mints at once, a round owing or not
 
         const afterSlowStake1 = await stakerA.getBalance()
         const slowStake1 = -(afterSlowStake1 - beforeSlowStake1 + toNano('1'))
 
-        // slow stake 2
+        // stake while a round owes 2
 
         roundSince = 2n
 
@@ -608,23 +591,7 @@ describe('Min Gas', () => {
             coins: toNano('1'),
             ownershipAssignedAmount: 1n,
         })
-        expect(result3.transactions).toHaveLength(7)
-
-        const fakeState4 = await treasury.getTreasuryState()
-        fakeState4.participations.set(roundSince, { state: ParticipationState.Burning })
-        const fakeData4 = treasuryConfigToCell(fakeState4)
-        await blockchain.setShardAccount(
-            treasury.address,
-            createShardAccount({
-                workchain: 0,
-                address: treasury.address,
-                code: treasuryCode,
-                data: fakeData4,
-                balance: await treasury.getBalance(),
-            }),
-        )
-        const result4 = await treasury.sendRetryBurnAll(halter.getSender(), { value: toNano('0.02'), roundSince })
-        expect(result4.transactions).toHaveLength(10)
+        expect(result3.transactions).toHaveLength(5)
 
         const afterSlowStake2 = await stakerA.getBalance()
         const slowStake2 = -(afterSlowStake2 - beforeSlowStake2 + toNano('1'))
@@ -635,8 +602,10 @@ describe('Min Gas', () => {
         const stakerB = await blockchain.treasury('stakerB')
 
         const fakeState5 = await treasury.getTreasuryState()
+        // rounds 1 and 2 held no bill, so nothing burns them; they leave the dict as their burn used to
+        fakeState5.participations.delete(1n)
+        fakeState5.participations.delete(2n)
         fakeState5.participations.set(roundSince, { state: ParticipationState.Staked })
-        fakeState5.instantMint = true
         const fakeData5 = treasuryConfigToCell(fakeState5)
         await blockchain.setShardAccount(
             treasury.address,
@@ -772,8 +741,8 @@ describe('Min Gas', () => {
         console.info(
             [
                 'Average gas usage:',
-                '         slow stake 1: %s',
-                '         slow stake 2: %s',
+                '   owing-round stake 1: %s',
+                '   owing-round stake 2: %s',
                 '      instant stake 1: %s',
                 '      instant stake 2: %s',
                 '       slow unstake 1: %s',

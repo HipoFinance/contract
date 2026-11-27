@@ -21,7 +21,7 @@ import {
     participationDictionaryValue,
     treasuryConfigToCell,
 } from '../wrappers/Treasury'
-import { Wallet } from '../wrappers/Wallet'
+import { Wallet, walletConfigToCell } from '../wrappers/Wallet'
 import { Parent } from '../wrappers/Parent'
 import { buildBlockchainLibraries, exportLibCode } from '../wrappers/Librarian'
 
@@ -102,7 +102,6 @@ describe('Governance', () => {
                     participations: Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue),
                     roundsImbalance: 255n,
                     stopped: false,
-                    instantMint: false,
                     loanCodes: Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell()).set(
                         0n,
                         loanCode,
@@ -591,7 +590,7 @@ describe('Governance', () => {
 
         // Later transactions that do not touch the loan config carry it through untouched.
         await treasury.sendSetDeficit(governor.getSender(), { value: '0.1', newDeficit: 5n })
-        await treasury.sendSetInstantMint(governor.getSender(), { value: '0.1', newInstantMint: true })
+        await treasury.sendSetStopped(governor.getSender(), { value: '0.1', newStopped: false })
         const end = await read()
         expect(end.settings).toEqual(expected)
         expect(end.loanCodes).toEqual(start.loanCodes)
@@ -732,14 +731,37 @@ describe('Governance', () => {
     it('should re-mint a lost bill while the round is already burning', async () => {
         // A gap in the burn chain only becomes visible once the round is burning, and finishing the
         // chain means stepping over the gap. retry_mint_bill is the only way to put the lost bill
-        // back, so refusing it in that state stranded the owner's coins and left total_staking
-        // inflated with no way to ever settle it.
+        // back, so refusing it in that state stranded the owner's coins and left total_unstaking
+        // inflated with no way to ever settle it. Deposits no longer mint bills, so the lost bill is an
+        // unstake bill: the staker's wallet already moved its tokens to unstaking, and the bill never
+        // reached the collection.
         const staker = await blockchain.treasury('staker')
+        await treasury.sendDepositCoins(staker.getSender(), { value: toNano('1') + fees.depositCoinsFee })
+        const walletAddress = await parent.getWalletAddress(staker.address)
+        const wallet = blockchain.openContract(Wallet.createFromAddress(walletAddress))
+        const [tokens] = await wallet.getWalletState()
+        expect(tokens).toBe(toNano('1'))
+        await blockchain.setShardAccount(
+            walletAddress,
+            createShardAccount({
+                workchain: 0,
+                address: walletAddress,
+                code: walletCode,
+                data: walletConfigToCell({
+                    owner: staker.address,
+                    parent: parent.address,
+                    tokens: 0n,
+                    staking: Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.BigVarUint(4)),
+                    unstaking: tokens,
+                }),
+                balance: toNano('0.1'),
+            }),
+        )
 
         const roundSince = 0n
         const state = await treasury.getTreasuryState()
         state.participations.set(roundSince, { state: ParticipationState.Burning })
-        state.totalStaking = toNano('1') // the deposit whose bill went missing
+        state.totalUnstaking = tokens // the unstake whose bill went missing
         await blockchain.setShardAccount(
             treasury.address,
             createShardAccount({
@@ -755,8 +777,8 @@ describe('Governance', () => {
         const resultMint = await treasury.sendRetryMintBill(governor.getSender(), {
             value: '1',
             roundSince,
-            amount: toNano('1'),
-            unstake: false,
+            amount: tokens,
+            unstake: true,
             owner: staker.address,
             parent: parent.address,
             ownershipAssignedAmount: 1n,
@@ -780,7 +802,13 @@ describe('Governance', () => {
         expect(resultBurn.transactions).toHaveTransaction({
             from: collectionAddress,
             to: treasury.address,
-            body: bodyOp(op.mintTokens),
+            body: bodyOp(op.burnTokens),
+            success: true,
+        })
+        expect(resultBurn.transactions).toHaveTransaction({
+            from: parent.address,
+            to: walletAddress,
+            body: bodyOp(op.tokensBurned),
             success: true,
         })
         expect(resultBurn.transactions).toHaveTransaction({
@@ -791,13 +819,11 @@ describe('Governance', () => {
         })
 
         const finalState = await treasury.getTreasuryState()
+        expect(finalState.totalUnstaking).toBe(0n)
         expect(finalState.totalStaking).toBe(0n)
         expect(finalState.participations.size).toEqual(0)
-
-        const walletAddress = await parent.getWalletAddress(staker.address)
-        const wallet = blockchain.openContract(Wallet.createFromAddress(walletAddress))
-        const [tokens] = await wallet.getWalletState()
-        expect(tokens).toBe(toNano('1'))
+        const [, , unstaking] = await wallet.getWalletState()
+        expect(unstaking).toBe(0n)
 
         accumulateFees(resultBurn.transactions)
     })

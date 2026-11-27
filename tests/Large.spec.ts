@@ -1,7 +1,15 @@
 import { compile } from '@ton/blueprint'
 import { Blockchain, EmulationError, SandboxContract, TreasuryContract, createShardAccount } from '@ton/sandbox'
 import { Cell, Dictionary, beginCell, toNano } from '@ton/core'
-import { bodyOp, createVset, emptyNewStakeMsg, logTotalFees, accumulateFees, setConfig, updateFeeConfig } from './helper'
+import {
+    bodyOp,
+    createVset,
+    emptyNewStakeMsg,
+    logTotalFees,
+    accumulateFees,
+    setConfig,
+    updateFeeConfig,
+} from './helper'
 import { config, op } from '../wrappers/common'
 import {
     Participation,
@@ -69,7 +77,6 @@ describe('Large', () => {
                     participations: Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue),
                     roundsImbalance: 255n,
                     stopped: false,
-                    instantMint: false,
                     loanCodes: Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell()).set(
                         0n,
                         loanCode,

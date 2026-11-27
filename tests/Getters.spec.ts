@@ -91,7 +91,6 @@ describe('Getters', () => {
                     participations: Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue),
                     roundsImbalance: 255n,
                     stopped: false,
-                    instantMint: false,
                     loanCodes: Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell()).set(
                         0n,
                         loanCode,
@@ -508,7 +507,20 @@ describe('Getters', () => {
         const bill2 = blockchain.openContract(Bill.createFromAddress(billAddress2))
 
         await wallet.sendUnstakeTokens(staker.getSender(), { value: walletFees.unstakeTokensFee, tokens: '7.123456' })
-        await treasury.sendDepositCoins(staker.getSender(), { value: toNano('5') + fees.depositCoinsFee })
+        // A deposit no longer mints a bill, but a stake bill minted before instant minting became the only
+        // mode still renders: mint one the way the treasury used to, from the treasury's address.
+        await collection.sendMessage(blockchain.sender(treasury.address), {
+            value: '0.2',
+            body: beginCell()
+                .storeUint(op.mintBill, 32)
+                .storeUint(0, 64)
+                .storeCoins(toNano('5'))
+                .storeBit(false)
+                .storeAddress(staker.address)
+                .storeAddress(parent.address)
+                .storeCoins(0n)
+                .endCell(),
+        })
 
         const [nextItemIndex, metadata, treasuryAddress] = await collection.getCollectionData()
         expect(nextItemIndex).toEqual(2n)

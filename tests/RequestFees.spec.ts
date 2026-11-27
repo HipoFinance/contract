@@ -68,7 +68,6 @@ describe('Request fees', () => {
                     participations: Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue),
                     roundsImbalance: 255n,
                     stopped: false,
-                    instantMint: false,
                     loanCodes: Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell()).set(
                         0n,
                         loanCode,
@@ -155,7 +154,6 @@ describe('Request fees', () => {
         await treasury.sendWithdrawSurplus(governor.getSender(), { value: '10', destination: governor.address })
         const treasuryBalance = await treasury.getBalance()
         expect(treasuryBalance).toBeGramValue('10')
-
     })
 
     // A borrower's request_loan attaches collateral AND a fee. The collateral is tracked as

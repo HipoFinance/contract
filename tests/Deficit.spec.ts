@@ -88,7 +88,6 @@ describe('Deficit', () => {
             participations: Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue),
             roundsImbalance: 255n,
             stopped: false,
-            instantMint: false,
             loanCodes: Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell()).set(0n, loanCode),
             previousRate: 1_000_000_000n,
             currentRate: 1_000_000_000n,

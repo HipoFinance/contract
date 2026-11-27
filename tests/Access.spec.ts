@@ -74,7 +74,6 @@ describe('Access', () => {
                     participations: Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue),
                     roundsImbalance: 255n,
                     stopped: false,
-                    instantMint: false,
                     loanCodes: Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell()).set(
                         0n,
                         loanCode,
@@ -447,17 +446,18 @@ describe('Access', () => {
         })
         expect(result15.transactions).toHaveLength(3)
 
-        const result16 = await treasury.sendSetInstantMint(someone.getSender(), {
+        // 0x535b09d2 was set_instant_mint; the op is retired and refused like any unknown op
+        const result16 = await treasury.sendMessage(someone.getSender(), {
             value: '0.1',
-            newInstantMint: true,
+            body: beginCell().storeUint(0x535b09d2, 32).storeUint(0, 64).storeBit(true).endCell(),
         })
         expect(result16.transactions).toHaveTransaction({
             from: someone.address,
             to: treasury.address,
             value: toNano('0.1'),
-            body: bodyOp(op.setInstantMint),
+            body: bodyOp(0x535b09d2),
             success: false,
-            exitCode: err.accessDenied,
+            exitCode: err.invalidOp,
         })
         expect(result16.transactions).toHaveLength(3)
 
@@ -1155,8 +1155,15 @@ describe('Access', () => {
         const staker = await blockchain.treasury('staker')
         const collectionAddress = await treasury.getCollectionAddress(roundSince)
         const collection = blockchain.openContract(Collection.createFromAddress(collectionAddress))
-        await treasury.sendDepositCoins(staker.getSender(), {
-            value: toNano('10') + fees.depositCoinsFee,
+        // a bill in the round, owned by the staker: deposits mint at once now, so an unstake bill
+        await treasury.sendRetryMintBill(governor.getSender(), {
+            value: '1',
+            roundSince,
+            amount: toNano('10'),
+            unstake: true,
+            owner: staker.address,
+            parent: parent.address,
+            ownershipAssignedAmount: 0n,
         })
 
         const result1 = await collection.sendMessage(someone.getSender(), {
@@ -1238,8 +1245,15 @@ describe('Access', () => {
         const staker = await blockchain.treasury('staker')
         const billAddress = await treasury.getBillAddress(roundSince, 0n)
         const bill = blockchain.openContract(Bill.createFromAddress(billAddress))
-        await treasury.sendDepositCoins(staker.getSender(), {
-            value: toNano('10') + fees.depositCoinsFee,
+        // a bill in the round, owned by the staker: deposits mint at once now, so an unstake bill
+        await treasury.sendRetryMintBill(governor.getSender(), {
+            value: '1',
+            roundSince,
+            amount: toNano('10'),
+            unstake: true,
+            owner: staker.address,
+            parent: parent.address,
+            ownershipAssignedAmount: 0n,
         })
 
         // Operations that are open to anyone:

@@ -105,7 +105,6 @@ describe('Rate Window', () => {
             participations: Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue),
             roundsImbalance: 255n,
             stopped: false,
-            instantMint: false,
             loanCodes: Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell()).set(0n, loanCode),
             previousRate: 1_000_000_000n,
             currentRate: 1_000_000_000n,
@@ -301,7 +300,10 @@ describe('Rate Window', () => {
 
     it('should span two releases, not one, in steady state', async () => {
         const borrower = (await blockchain.treasury('borrower')).address
-        await setUp({ midRound: round - 2n * roundLength, lastSettledRound: previousRound }, new Map([[round, [borrower]]]))
+        await setUp(
+            { midRound: round - 2n * roundLength, lastSettledRound: previousRound },
+            new Map([[round, [borrower]]]),
+        )
 
         await settle(borrower, round)
 
@@ -337,7 +339,10 @@ describe('Rate Window', () => {
         // the span stretches across it. Reporting two rounds' elapsed time against one round's reward
         // is the honest reading; a nominal round length would overstate the APY.
         const borrower = (await blockchain.treasury('borrower')).address
-        await setUp({ midRound: round - 3n * roundLength, lastSettledRound: previousRound }, new Map([[round, [borrower]]]))
+        await setUp(
+            { midRound: round - 3n * roundLength, lastSettledRound: previousRound },
+            new Map([[round, [borrower]]]),
+        )
 
         await settle(borrower, round)
 
@@ -349,7 +354,10 @@ describe('Rate Window', () => {
     it('should span the whole idle stretch when nothing released for days', async () => {
         const borrower = (await blockchain.treasury('borrower')).address
         const idle = 9n // ~a week at mainnet round lengths
-        await setUp({ midRound: round - idle * roundLength, lastSettledRound: previousRound }, new Map([[round, [borrower]]]))
+        await setUp(
+            { midRound: round - idle * roundLength, lastSettledRound: previousRound },
+            new Map([[round, [borrower]]]),
+        )
 
         await settle(borrower, round)
 
@@ -487,9 +495,9 @@ describe('Rate Window', () => {
         // And the sawtooth really was there to remove: over the newest release alone, which is what
         // the old one-settlement window published, consecutive readings differ by more than half.
         // Without this the test above would pass just as happily on a pool that never alternated.
-        expect(
-            relativeDifference(oneReleaseGrowthPerSecond(third), oneReleaseGrowthPerSecond(second)),
-        ).toBeGreaterThan(0.4)
+        expect(relativeDifference(oneReleaseGrowthPerSecond(third), oneReleaseGrowthPerSecond(second))).toBeGreaterThan(
+            0.4,
+        )
     })
 
     it('should report the same rate when only every other round lends', async () => {
@@ -584,7 +592,10 @@ describe('Rate Window', () => {
 
     it('should survive a treasury upgrade, since the fields are stored and not derived', async () => {
         const borrower = (await blockchain.treasury('borrower')).address
-        await setUp({ midRound: round - 2n * roundLength, lastSettledRound: previousRound }, new Map([[round, [borrower]]]))
+        await setUp(
+            { midRound: round - 2n * roundLength, lastSettledRound: previousRound },
+            new Map([[round, [borrower]]]),
+        )
         await settle(borrower, round)
 
         const before = await treasury.getTreasuryState()

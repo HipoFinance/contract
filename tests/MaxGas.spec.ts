@@ -99,13 +99,10 @@ describe('Max Gas', () => {
             'send_tokens',
             'receive_tokens',
             'deposit_coins',
-            'proxy_save_coins',
-            'save_coins',
             'mint_bill',
             'assign_bill',
             'burn_bill',
             'bill_burned',
-            'mint_tokens',
             'proxy_tokens_minted',
             'tokens_minted',
             'unstake_tokens',
@@ -148,7 +145,7 @@ describe('Max Gas', () => {
             .set(20n, { state: ParticipationState.Open })
             .set(30n, { state: ParticipationState.Validating })
             .set(40n, { state: ParticipationState.Held })
-            .set(50n, { state: ParticipationState.Distributing })
+            .set(50n, { state: ParticipationState.Staked })
             .set(60n, { state: ParticipationState.Recovering })
             .set(70n, { state: ParticipationState.Open })
 
@@ -215,7 +212,6 @@ describe('Max Gas', () => {
                     participations,
                     roundsImbalance: 255n,
                     stopped: false,
-                    instantMint: false,
                     loanCodes,
                     previousRate: 1_000_000_000n,
                     currentRate: 1_000_000_000n,
@@ -305,7 +301,6 @@ describe('Max Gas', () => {
         // deposit
 
         const staker = await blockchain.treasury('staker')
-        const collectionAddress1 = await treasury.getCollectionAddress(60n)
         const walletAddress1 = await parent.getWalletAddress(staker.address)
         const staking = Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.BigVarUint(4))
             .set(10n, 10n)
@@ -333,6 +328,8 @@ describe('Max Gas', () => {
             }),
         )
 
+        // A deposit always mints at once. With a round distributing it is refused, so no round in this
+        // dict is; the gas of a deposit with every round owing is measured in its own test below.
         const result1 = await treasury.sendDepositCoins(staker.getSender(), {
             value: toNano('10') + fees.depositCoinsFee + toNano('0.001'),
             ownershipAssignedAmount: toNano('0.001'),
@@ -340,76 +337,25 @@ describe('Max Gas', () => {
         expect(result1.transactions).toHaveTransaction({
             from: treasury.address,
             to: parent.address,
-            value: between('0', fees.depositCoinsFee),
-            body: bodyOp(op.proxySaveCoins),
+            value: between('0', fees.depositCoinsFee + toNano('0.001')),
+            body: bodyOp(op.proxyTokensMinted),
             success: true,
             outMessagesCount: 1,
         })
-        expect(result1.transactions).toHaveTransaction({
-            from: treasury.address,
-            to: collectionAddress1,
-            value: between('0', fees.depositCoinsFee),
-            body: bodyOp(op.mintBill),
-            success: true,
-            outMessagesCount: 1,
-        })
+        expect(result1.transactions).not.toHaveTransaction({ body: bodyOp(op.proxySaveCoins) })
+        expect(result1.transactions).not.toHaveTransaction({ body: bodyOp(op.mintBill) })
         expect(result1.transactions).not.toHaveTransaction({ success: false })
         expect(result1.transactions).not.toHaveTransaction({ exitCode: -14 })
         expect(result1.transactions).not.toHaveTransaction({ actionResultCode: 37 })
-        expect(result1.transactions).toHaveLength(7)
+        expect(result1.transactions).toHaveLength(5)
 
         accumulateFees(result1.transactions)
         storeComputeGas('deposit_coins', op.depositCoins, result1.transactions[1])
-        storeComputeGas('proxy_save_coins', op.proxySaveCoins, result1.transactions[2])
-        storeComputeGas('save_coins', op.saveCoins, result1.transactions[4])
-        storeComputeGas('mint_bill', op.mintBill, result1.transactions[3])
-        storeComputeGas('assign_bill', op.assignBill, result1.transactions[5])
-
-        await treasury.sendDepositCoins(staker.getSender(), { value: toNano('4') + fees.depositCoinsFee })
-        const treasuryState1 = await treasury.getTreasuryState()
-        treasuryState1.participations.set(60n, { state: ParticipationState.Burning })
-        const fakeData1 = treasuryConfigToCell(treasuryState1)
-        await blockchain.setShardAccount(
-            treasury.address,
-            createShardAccount({
-                workchain: 0,
-                address: treasury.address,
-                code: treasuryCode,
-                data: fakeData1,
-                balance: await treasury.getBalance(),
-            }),
-        )
-
-        const result2 = await treasury.sendRetryBurnAll(governor.getSender(), { value: '0.2', roundSince: 60n })
-        expect(result2.transactions).toHaveTransaction({
-            from: parent.address,
-            to: walletAddress1,
-            value: between('0', '0.1'),
-            body: bodyOp(op.tokensMinted),
-            success: true,
-            outMessagesCount: 1,
-        })
-        expect(result2.transactions).not.toHaveTransaction({ success: false })
-        expect(result2.transactions).not.toHaveTransaction({ exitCode: -14 })
-        expect(result2.transactions).not.toHaveTransaction({ actionResultCode: 37 })
-        expect(result2.transactions).toHaveLength(16)
-
-        accumulateFees(result2.transactions)
-        storeComputeGas('burn_bill', op.burnBill, result2.transactions[3])
-        storeComputeGas('bill_burned', op.billBurned, result2.transactions[4])
-        storeComputeGas('burn_bill', op.burnBill, result2.transactions[5])
-        storeComputeGas('mint_tokens', op.mintTokens, result2.transactions[6])
-        storeComputeGas('bill_burned', op.billBurned, result2.transactions[7])
-        storeComputeGas('proxy_tokens_minted', op.proxyTokensMinted, result2.transactions[8])
-        storeComputeGas('mint_tokens', op.mintTokens, result2.transactions[10])
-        storeComputeGas('tokens_minted', op.tokensMinted, result2.transactions[11])
-        storeComputeGas('proxy_tokens_minted', op.proxyTokensMinted, result2.transactions[12])
-        storeComputeGas('tokens_minted', op.tokensMinted, result2.transactions[14])
-
-        await treasury.sendSetInstantMint(governor.getSender(), { value: '0.1', newInstantMint: true })
+        storeComputeGas('proxy_tokens_minted', op.proxyTokensMinted, result1.transactions[2])
+        storeComputeGas('tokens_minted', op.tokensMinted, result1.transactions[3])
 
         const result3 = await treasury.sendDepositCoins(staker.getSender(), {
-            value: toNano('5') + fees.depositCoinsFee,
+            value: toNano('9') + fees.depositCoinsFee,
         })
         expect(result3.transactions).toHaveTransaction({
             from: treasury.address,
@@ -428,6 +374,22 @@ describe('Max Gas', () => {
         storeComputeGas('deposit_coins', op.depositCoins, result3.transactions[1])
         storeComputeGas('proxy_tokens_minted', op.proxyTokensMinted, result3.transactions[2])
         storeComputeGas('tokens_minted', op.tokensMinted, result3.transactions[3])
+
+        // The unstakes below are measured with round 60 gone, as it was when deposits still minted bills
+        // into it and its burn removed it. Round 50 stays staked rather than distributing, which the
+        // unstake scans treat alike, since a deposit below is refused while a round distributes.
+        const depositedState = await treasury.getTreasuryState()
+        depositedState.participations.delete(60n)
+        await blockchain.setShardAccount(
+            treasury.address,
+            createShardAccount({
+                workchain: 0,
+                address: treasury.address,
+                code: treasuryCode,
+                data: treasuryConfigToCell(depositedState),
+                balance: await treasury.getBalance(),
+            }),
+        )
 
         // send
 
@@ -739,6 +701,61 @@ describe('Max Gas', () => {
         storeComputeGas('merge_wallet', op.mergeWallet, result12.transactions[5])
     })
 
+    it('should find max gas for deposit_coins with eight rounds owing', async () => {
+        // The most participations request_loan allows, all owing their reward and none distributing (a
+        // deposit is refused then), each with a pending take, so deposit_coins reads every one of them.
+        const staker = await blockchain.treasury('staker')
+        const state = await treasury.getTreasuryState()
+        state.participations = Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue)
+        const owing = [
+            ParticipationState.Staked,
+            ParticipationState.Validating,
+            ParticipationState.Held,
+            ParticipationState.Recovering,
+        ]
+        let pending = 0n
+        for (let i = 0; i < 8; i++) {
+            const take = toNano('1000') + BigInt(i)
+            pending += take
+            state.participations.set(BigInt(10 * (i + 1)), { state: owing[i % owing.length], pendingTake: take })
+        }
+        await blockchain.setShardAccount(
+            treasury.address,
+            createShardAccount({
+                workchain: 0,
+                address: treasury.address,
+                code: treasuryCode,
+                data: treasuryConfigToCell(state),
+                balance: await treasury.getBalance(),
+            }),
+        )
+        const pendingNet = pending - (pending * state.governanceFee) / 65535n
+        expect(await treasury.getPendingTake()).toEqual({ pendingTake: pendingNet, deciding: false })
+
+        const coins = toNano('10')
+        const result = await treasury.sendDepositCoins(staker.getSender(), { value: coins + fees.depositCoinsFee })
+        expect(result.transactions).toHaveTransaction({
+            from: treasury.address,
+            to: parent.address,
+            body: bodyOp(op.proxyTokensMinted),
+            success: true,
+            outMessagesCount: 1,
+        })
+        expect(result.transactions).not.toHaveTransaction({ success: false })
+        expect(result.transactions).not.toHaveTransaction({ exitCode: -14 })
+        expect(result.transactions).not.toHaveTransaction({ actionResultCode: 37 })
+        expect(result.transactions).toHaveLength(5)
+        const after = await treasury.getTreasuryState()
+        expect(after.totalTokens - state.totalTokens).toEqual(
+            (coins * state.totalTokens) / (state.totalCoins + pendingNet),
+        )
+
+        accumulateFees(result.transactions)
+        storeComputeGas('deposit_coins', op.depositCoins, result.transactions[1])
+        storeComputeGas('proxy_tokens_minted', op.proxyTokensMinted, result.transactions[2])
+        storeComputeGas('tokens_minted', op.tokensMinted, result.transactions[3])
+    })
+
     it('should find max gas for burn_tokens when no round can absorb a postponed bill', async () => {
         // burn_tokens has a third branch besides paying out and postponing: when available_ton is
         // short and no later round still holds bills, it rolls the unstake back instead. That path
@@ -981,8 +998,17 @@ describe('Max Gas', () => {
         storeComputeGas('recover_stakes', op.recoverStakes, result5.transactions[1])
         storeComputeGas('proxy_recover_stake', op.proxyRecoverStake, result5.transactions[2])
         storeComputeGas('recover_stake_result', op.recoverStakeResult, result5.transactions[5])
-        storeComputeGas('burn_all', op.burnAll, result6.transactions[2])
-        storeComputeGas('last_bill_burned', op.lastBillBurned, result6.transactions[5])
+        // round 60 holds no bill now that deposits mint at once, so its collection answers burn_all at once
+        storeComputeGas(
+            'burn_all',
+            op.burnAll,
+            result6.transactions.find((t) => bodyOp(op.burnAll)(t.inMessage?.body)),
+        )
+        storeComputeGas(
+            'last_bill_burned',
+            op.lastBillBurned,
+            result6.transactions.find((t) => bodyOp(op.lastBillBurned)(t.inMessage?.body)),
+        )
         storeComputeGas('new_stake', op.newStake, result2.transactions[4])
         storeComputeGas('new_stake_ok', op.newStakeOk, result2.transactions[5])
         storeComputeGas('recover_stake', op.recoverStake, result5.transactions[3])

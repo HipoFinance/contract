@@ -38,6 +38,7 @@ describe('Soft Close', () => {
     let electorCode: Cell
     let treasuryCode: Cell
     let migratorCode: Cell
+    let reverseCode: Cell
     let parentCode: Cell
     let walletCode: Cell
     let collectionCode: Cell
@@ -52,7 +53,8 @@ describe('Soft Close', () => {
     beforeAll(async () => {
         electorCode = await compile('elector-test/Elector')
         treasuryCode = await compile('Treasury')
-        migratorCode = await compile('upgrade-code-test/AddAuctionFloors')
+        migratorCode = await compile('upgrade-code-test/AddPendingTake')
+        reverseCode = await compile('upgrade-code-test/RemovePendingTake')
         parentCode = await compile('Parent')
         const mainWalletCode = await compile('Wallet')
         const mainCollectionCode = await compile('Collection')
@@ -93,7 +95,6 @@ describe('Soft Close', () => {
                     participations: Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue),
                     roundsImbalance: 255n,
                     stopped: false,
-                    instantMint: false,
                     loanCodes: Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell()).set(
                         0n,
                         loanCode,
@@ -930,11 +931,12 @@ describe('Soft Close', () => {
         })
     })
 
-    it('should refuse a new borrower and accept a valid shrink after an upgrade from the older stake-cap fixture, with its migrator', async () => {
-        // The live treasury (stake-cap release, captured 2026-09-28) holds an open round with a standing
-        // request; it is upgraded to this code with the real migrator, and the soft close governs it.
-        const liveCode = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-mainnet-code.boc'))[0]
-        const liveData = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-mainnet-state.boc'))[0]
+    it('should refuse a new borrower and accept a valid shrink after an upgrade from the live fixture, with its migrator', async () => {
+        // The live treasury (soft-close release, captured 2026-11-27) is given an open round with a
+        // standing request; it is upgraded to this code with the real migrator, and the soft close
+        // still governs it.
+        const liveCode = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-live-code.boc'))[0]
+        const liveData = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-live-state.boc'))[0]
         const liveAddress = Address.parse('EQCLyZHP4Xe8fpchQz76O-_RmUhaVc_9BAoGyJrwJrcbz2eZ')
         const bc = await Blockchain.create()
         await bc.setShardAccount(
@@ -971,8 +973,8 @@ describe('Soft Close', () => {
         expect(B).toBeGreaterThan(bc.now + 1000)
         const roundSince = times.nextRoundSince
 
-        // the migrator seeds min_request_stake = 680,000 GRAM, which every request (a shrink too) must meet,
-        // so this round bids larger than the others do
+        // the live min_request_stake is 680,000 GRAM, which every request (a shrink too) must meet, so this
+        // round bids larger than the others do
         const liveLoan = G(800000)
         const livePay = G(1200)
         const shrunkLoan = G(700000)
@@ -1049,32 +1051,33 @@ describe('Soft Close', () => {
         expect((await live.getLoanRequest(roundSince, standingBorrower.address)).loanAmount).toEqual(shrunkLoan)
     })
 
-    it('should refuse a new borrower and accept a valid shrink after a no-migrator upgrade from the live floors code', async () => {
-        const liveCode = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-floors-code.boc'))[0]
-        expect(liveCode.hash().toString('hex').startsWith('36179377')).toBe(true)
+    it('should keep the close and the book of an open round across a rollback to the live code and the upgrade back', async () => {
+        const liveCode = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-live-code.boc'))[0]
+        expect(liveCode.hash().toString('hex').startsWith('5f22ab65')).toBe(true)
         const r = await setup()
-
-        // put the live code under the deployed treasury: same storage layout, same account
-        const contract = await blockchain.getContract(treasury.address)
-        const state = contract.account.account?.storage.state
-        if (state?.type !== 'active' || state.state.data == null) throw new Error('treasury is not active')
-        await blockchain.setShardAccount(
-            treasury.address,
-            createShardAccount({
-                workchain: 0,
-                address: treasury.address,
-                code: liveCode,
-                data: state.state.data,
-                balance: contract.account.account?.storage.balance.coins ?? 0n,
-            }),
-        )
 
         const x = await req(r, 'x', L0, P0, early(r))
         accepted(x.result, x.borrower.address)
         expect((await treasury.getParticipation(r.until1)).stakeHeldUntil).toEqual(0n)
 
+        // back to the live code, with the reverse migrator, and forward again with the migrator
         blockchain.now = early(r) + 10
-        const upgrade = await treasury.sendUpgradeCode(governor.getSender(), { value: '1', newCode: treasuryCode })
+        const rollback = await treasury.sendUpgradeCode(governor.getSender(), {
+            value: '1',
+            newCode: liveCode,
+            migrateCode: reverseCode,
+        })
+        expect(rollback.transactions).toHaveTransaction({
+            to: treasury.address,
+            body: bodyOp(op.upgradeCode),
+            success: true,
+        })
+        expect((await treasury.getTreasuryState()).instantMint).toBe(true)
+        const upgrade = await treasury.sendUpgradeCode(governor.getSender(), {
+            value: '1',
+            newCode: treasuryCode,
+            migrateCode: migratorCode,
+        })
         expect(upgrade.transactions).toHaveTransaction({
             to: treasury.address,
             body: bodyOp(op.upgradeCode),
@@ -1087,6 +1090,7 @@ describe('Soft Close', () => {
         )
 
         expect((await treasury.getParticipation(r.until1)).stakeHeldUntil).toEqual(0n)
+        expect((await treasury.getTreasuryState()).participations.get(r.until1)?.pendingTake).toEqual(0n)
         const close = await treasury.getAuctionClose(r.until1)
         expect([close.status, close.close]).toEqual([1n, BigInt(r.B)])
 

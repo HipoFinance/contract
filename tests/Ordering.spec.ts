@@ -17,7 +17,7 @@ import {
 } from '../wrappers/Treasury'
 import { UnstakeMode, Wallet } from '../wrappers/Wallet'
 
-// A round that settles must not burn its bills (and hand out deferred deposits at a stale rate)
+// A round that settles must not burn its bills (and pay out unstake bills at a stale rate)
 // while an older round is still validating and has not yet added its reward to total_coins. These
 // tests drive that ordering barrier directly: they push a treasury into a synthetic state where a
 // participation is one recover_stake_result away from settling, deliver that message from the loan
@@ -76,7 +76,6 @@ describe('Ordering', () => {
                     participations: Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue),
                     roundsImbalance: 255n,
                     stopped: false,
-                    instantMint: false,
                     loanCodes: Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell()).set(
                         0n,
                         loanCode,
@@ -427,72 +426,10 @@ describe('Ordering', () => {
     })
 
     // process_loan_requests used to delete a participation outright once every one of its dicts went
-    // empty. That stranded any deposit/unstake bill already minted into the round's collection --
-    // nothing was left in the dict to route a later burn_all to. It must instead hand the round to
-    // the ready_to_burn barrier, exactly like a round that made loans and later settled.
-    it('should burn deposit bills of a round that made no loans', async () => {
-        const round = 1_000_000n
-        const staker = await blockchain.treasury('staker')
-        const borrower = (await blockchain.treasury('borrower')).address
-
-        const participations = Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue).set(
-            round,
-            rejectedParticipation(borrower, 1n, ParticipationState.Distributing),
-        )
-        await setParticipations(participations, rejectedStakeAmount)
-
-        const fees = await treasury.getTreasuryFees(0n)
-        const collectionAddress = await treasury.getCollectionAddress(round)
-        const billAddress = await treasury.getBillAddress(round, 0n)
-
-        // instantMint is false in this suite's default config, so the deposit mints a bill into the
-        // round's collection instead of minting tokens directly.
-        const depositResult = await treasury.sendDepositCoins(staker.getSender(), {
-            value: toNano('10') + fees.depositCoinsFee,
-        })
-        expect(depositResult.transactions).toHaveTransaction({
-            from: treasury.address,
-            to: collectionAddress,
-            body: bodyOp(op.mintBill),
-            success: true,
-        })
-
-        const stateAfterDeposit = await treasury.getTreasuryState()
-        expect(stateAfterDeposit.totalStaking > 0n).toBe(true)
-
-        const result = await processLoanRequests(round)
-
-        expect(result.transactions).not.toHaveTransaction({ success: false })
-        expect(result.transactions).toHaveTransaction({
-            from: treasury.address,
-            to: collectionAddress,
-            body: bodyOp(op.burnAll),
-            success: true,
-        })
-        expect(result.transactions).toHaveTransaction({
-            from: billAddress,
-            to: collectionAddress,
-            body: bodyOp(op.billBurned),
-            success: true,
-        })
-        expect(result.transactions).toHaveTransaction({
-            from: collectionAddress,
-            to: treasury.address,
-            body: bodyOp(op.mintTokens),
-            success: true,
-        })
-        expect(result.transactions).toHaveTransaction({
-            from: collectionAddress,
-            to: treasury.address,
-            body: bodyOp(op.lastBillBurned),
-            success: true,
-        })
-
-        const treasuryState = await treasury.getTreasuryState()
-        expect(treasuryState.totalStaking).toEqual(0n)
-        expect(treasuryState.participations.size).toEqual(0)
-    })
-
+    // empty. That stranded any bill already minted into the round's collection -- nothing was left in
+    // the dict to route a later burn_all to. It must instead hand the round to the ready_to_burn
+    // barrier, exactly like a round that made loans and later settled. Deposits no longer mint bills, so
+    // the unstake bill below is the case.
     it('should burn unstake bills of a round that made no loans', async () => {
         const round = 1_000_000n
         const staker = await blockchain.treasury('staker')
@@ -500,17 +437,13 @@ describe('Ordering', () => {
 
         const fees = await treasury.getTreasuryFees(0n)
 
-        // Deposit before any round holds bills, so this mints tokens directly (instantMint doesn't
-        // matter here -- there is nothing in `participations` yet for deposit_coins to find).
+        // Deposit before any round is distributing, so it is taken; deposits always mint tokens directly.
         await treasury.sendDepositCoins(staker.getSender(), { value: toNano('10') + fees.depositCoinsFee })
         const walletAddress = await parent.getWalletAddress(staker.address)
         const wallet = blockchain.openContract(Wallet.createFromAddress(walletAddress))
         const walletFees = await wallet.getWalletFees()
 
-        // reserve_tokens (unlike deposit_coins) ignores instant_mint? altogether -- this is the
-        // mainnet-live case, since instant_mint has been true since 2026-08-15.
         const treasuryState = await treasury.getTreasuryState()
-        treasuryState.instantMint = true
         treasuryState.totalBorrowersStake = rejectedStakeAmount
         treasuryState.participations.set(round, rejectedParticipation(borrower, 1n, ParticipationState.Distributing))
         // burn_tokens only pays out once the treasury has enough liquid balance above its 10 GRAM
@@ -650,7 +583,7 @@ describe('Ordering', () => {
     // minus total_staking, even though deposit_coins' raw_reserve puts pending-deposit coins on the
     // balance too -- see the comments at those sites for the full argument. This is the regression
     // lock: an unstake bill minted before this round's deposit bills must still be paid out of a
-    // balance the pending deposit is sitting on, not postponed or rolled back.
+    // balance a pending deposit bill is sitting on, not postponed or rolled back.
     it('should pay a matured unstake bill out of balance that pending deposits contributed', async () => {
         const round = 1_000_000n
         const staker = await blockchain.treasury('staker')
@@ -665,8 +598,7 @@ describe('Ordering', () => {
         const wallet = blockchain.openContract(Wallet.createFromAddress(walletAddress))
         const walletFees = await wallet.getWalletFees()
 
-        // Now put `round` in a bill-holding state, matching this suite's default instantMint = false,
-        // which is what keeps a pending deposit's coins in total_staking instead of total_coins.
+        // Now put `round` in a bill-holding state.
         const participations = Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue).set(
             round,
             rejectedParticipation(borrower, 1n, ParticipationState.Distributing),
@@ -690,20 +622,20 @@ describe('Ordering', () => {
             success: true,
         })
 
-        // Deposit SECOND, into the same round, so its bill gets a higher NFT index and total_staking
-        // becomes nonzero while the unstake bill above is still unburned.
+        // A deposit into the round is refused while it distributes, and deposits no longer mint bills, so
+        // total_staking is set by hand: a deposit bill minted before instant minting became the only mode
+        // and not yet burned, its coins on the balance. The unstake bill above is still unburned.
         const depositResult = await treasury.sendDepositCoins(depositor.getSender(), {
             value: toNano('5') + depositFees.depositCoinsFee,
         })
         expect(depositResult.transactions).toHaveTransaction({
-            from: treasury.address,
-            to: collectionAddress,
-            body: bodyOp(op.mintBill),
-            success: true,
+            to: treasury.address,
+            body: bodyOp(op.depositCoins),
+            success: false,
+            exitCode: err.decidingLoans,
         })
-
         const stateBeforeBurn = await treasury.getTreasuryState()
-        expect(stateBeforeBurn.totalStaking > 0n).toBe(true)
+        stateBeforeBurn.totalStaking = toNano('5')
 
         // The unstake bill's payout, computed the same way burn_tokens does: coins = tokens *
         // totalCoins / totalTokens at the current rate.
@@ -747,7 +679,7 @@ describe('Ordering', () => {
         })
 
         const finalState = await treasury.getTreasuryState()
-        expect(finalState.totalStaking).toEqual(0n)
+        expect(finalState.totalStaking).toEqual(toNano('5')) // no bill burned it here
         expect(finalState.totalUnstaking).toEqual(0n)
     })
 
@@ -768,9 +700,7 @@ describe('Ordering', () => {
         const stakerB = await blockchain.treasury('stakerB')
         const borrower = (await blockchain.treasury('borrower')).address
 
-        // Both stakers deposit before any round holds bills, so this mints tokens directly for each of
-        // them (this suite's default instantMint = false means a deposit after a round holds bills
-        // would become a bill instead -- see the sibling test above).
+        // Both stakers deposit before any round is distributing, so both are taken and mint tokens.
         const depositFees = await treasury.getTreasuryFees(0n)
         await treasury.sendDepositCoins(stakerA.getSender(), { value: toNano('100') + depositFees.depositCoinsFee })
         await treasury.sendDepositCoins(stakerB.getSender(), { value: toNano('10') + depositFees.depositCoinsFee })
@@ -783,7 +713,7 @@ describe('Ordering', () => {
         const walletB = blockchain.openContract(Wallet.createFromAddress(walletAddressB))
         const walletFeesB = await walletB.getWalletFees()
 
-        // Now put `round` in a bill-holding state, matching this suite's default instantMint = false.
+        // Now put `round` in a bill-holding state.
         const participations = Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue).set(
             round,
             rejectedParticipation(borrower, 1n, ParticipationState.Distributing),
