@@ -85,6 +85,22 @@ export async function run(provider: NetworkProvider) {
         return
     }
     const liveState = await treasury.getTreasuryState()
+
+    // The excess goes to the governor read here, so the governor must still be the sender when the
+    // message lands. A pending proposal could be accepted in between, by an order run just before this
+    // one, and the excess would then go to the governor it replaced. Finish or cancel a handover first.
+    if (liveState.proposedGovernor != null) {
+        console.info(c.redBold('Aborted: a governor handover is pending. Accept or cancel it, then upgrade.'))
+        return
+    }
+    // A signer whose address is known must be the governor: anyone else is refused by upgrade_code
+    // anyway. A multisig sender has no address here, and the treasury checks it as the governor on chain.
+    const signer = provider.sender().address
+    if (signer != null && !signer.equals(liveState.governor)) {
+        console.info(c.redBold('Aborted: the signer is not the governor (%s).'), liveState.governor.toString())
+        return
+    }
+
     console.info()
     console.info(c.grey('Replaying the upgrade against live state...'))
     const dryRun = await dryRunUpgrade({
@@ -117,6 +133,9 @@ export async function run(provider: NetworkProvider) {
         }
     }
 
+    // Shown before the confirmation, so whoever signs sees where the excess goes.
+    console.info('\nExcess returns to the governor: %s', c.cyan(liveState.governor.toString()))
+
     const confirm = await ui.input('\n\nTo confirm the upgrade, enter yes in capital case')
     if (confirm !== 'YES') {
         console.info(c.red('Aborted'))
@@ -126,8 +145,17 @@ export async function run(provider: NetworkProvider) {
     // 1 GRAM, the value the dry run rehearses with: enough gas for the migrator's worst case (about 636k
     // gas for 8 rounds of 100 loans) at any gas price up to 1000 nano a unit. What is left after the
     // transaction's gas comes back: upgrade_data sends gas_excess with send::remaining_value to the
-    // return address, which sendUpgradeCode sets to the sender.
-    await treasury.sendUpgradeCode(provider.sender(), { value: '1', newCode, migrateCode })
+    // return address. That address is the governor, named here and not left to sendUpgradeCode's
+    // default of the sender's own address: a multisig sender has none, so the default stored addr_none,
+    // upgrade_data's send to it was dropped under send::ignore_errors, and the 2026-11-28 upgrade left
+    // its 1 GRAM in the treasury as surplus. The governor is the only account that can send this
+    // message, so it is the sender in effect whatever wallet signs it.
+    await treasury.sendUpgradeCode(provider.sender(), {
+        value: '1',
+        newCode,
+        migrateCode,
+        returnExcess: liveState.governor,
+    })
 
     ui.write('Done')
 
