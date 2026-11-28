@@ -19,12 +19,14 @@ the exchange rate, because rewards increase `total_coins` while `total_tokens` s
 
 The exchange rate is the core accounting identity:
 
-- Minting a deposit: `tokens = coins * total_tokens / total_coins`
+- Minting a deposit: `tokens = coins * total_tokens / (total_coins + P_net)`, where `P_net` is the
+  pending take of the rounds that still owe their reward (see *Deposit flow*). With no round owing,
+  it is `coins * total_tokens / total_coins`.
 - Burning on unstake: `coins = tokens * total_coins / total_tokens`
 
-Coins in flight are tracked separately (`total_staking` for pending deposits,
-`total_unstaking` for pending withdrawals) and only enter `total_coins`/`total_tokens` at
-the moment tokens are actually minted or burned.
+Tokens in flight are tracked separately: `total_unstaking` for pending withdrawals, which
+only enter `total_coins`/`total_tokens` at the moment tokens are actually burned.
+`total_staking` is a leftover of deferred deposits, which no longer exist, and is always 0.
 
 **Dead shares** keep both totals permanently positive: the treasury starts with
 `total_coins = total_tokens = 10 GRAM` of shares owned by no wallet (on mainnet they were
@@ -50,7 +52,7 @@ treasury's `total_tokens` by the dead amount.
 | `wallet.fc` | basechain | 1 per user | TEP-74-style jetton wallet with extra fields for staking/unstaking in progress |
 | `loan.fc` | masterchain | 1 per borrower per round | Holds a loan; can only send stakes to the Elector, so borrowers cannot withdraw loans |
 | `collection.fc` | basechain | 1 per round | NFT collection of that round's bills; fans out `burn_all` at round end |
-| `bill.fc` | basechain | 1 per deferred operation | SBT (non-transferable NFT) recording a pending deposit or unstake: amount, owner, and direction |
+| `bill.fc` | basechain | 1 per deferred operation | SBT (non-transferable NFT) recording a pending unstake: amount and owner (a bill still carries a direction flag, but deposits no longer mint bills) |
 | `librarian.fc` | masterchain | 1 | Deploys and pays storage for shared library cells used by wallet/loan/bill code |
 
 Code cells for loan, collection, and bill are versioned per round in the treasury
@@ -82,7 +84,7 @@ Each participation moves through these states (`participation::*` in
    `recover_stakes`; each `recover_stake_result` books rewards or punishments.
 7. **ready_to_burn (6)** — the last loan of this round is recovered and its rewards are in
    `total_coins`. The round holds its bills here for as long as any *older* round can still book
-   rewards, so that deferred deposits cannot mint at a rate which excludes them.
+   rewards, so that its deferred unstakes are not paid at a rate which excludes them.
 8. **burning (7)** — no older round owes rewards any more, so `burn_all` is sent to the
    round's collection. This is also where the published rate window is measured — see
    *The rate window* below. Every bill burns back into the treasury (`mint_tokens` /
@@ -221,35 +223,46 @@ Three properties are worth knowing before changing anything near it:
 
 See `graphs/02.*`. The deposit fee is dynamic (`get_treasury_fees`); the deposited amount is
 reserved and the remainder returned as gas excess. A deposit that would mint zero tokens at
-the current exchange rate (dust below one token nano-unit) is rejected with
+the deposit price below (dust below one token nano-unit) is rejected with
 `err::deposit_too_small` before any state change, so it cannot become a silent donation to
 the pool.
 
-- **`instant_mint = true`** (production): tokens are minted immediately through the parent at
-  the current rate.
-- **`instant_mint = false`**: the deposit is recorded as a bill on a round's collection,
-  `total_staking` increases, and tokens are minted only when that round finishes (its
-  `burn_all`). The round is chosen as the **latest non-open participation** (state strictly
-  between `open` and `burning`); if none exists, the mint is instant.
+A deposit always mints at once, through the parent, at the price after the owing rounds settle:
 
-Deferred minting ties a deposit's tokens to a round: they come into existence only once that
-round has finished and its reward is in the exchange rate. The latest non-open participation is
-the latest round with already-committed loans, so minting after it is the minimal delay
-consistent with that — as long as rounds burn in `round_since` order. That ordering is
-**enforced, not assumed**: a round which settles while an older round can still book rewards
-waits in `ready_to_burn`, and `burn_ready_participations` releases settled rounds in ascending
-`round_since`, stopping at the first round that has not settled yet. Without that barrier an
-Elector rejection can finish a later round within seconds, ahead of an older round that is still
-validating, and that later round's deferred deposits would mint at a stale rate.
-Choosing the "currently validating" round instead would be wrong: in
-the window where the next round is already `staked` but not yet begun, it would let a
-depositor capture a full round of rewards their coins never took part in. The conservative
-direction is intentional — a depositor may occasionally wait longer or sit unlent for a
-round, but can never collect unearned rewards.
+    tokens = coins * total_tokens / (total_coins + P_net)
 
-Note that pending deposits sit in the treasury balance and *are* lendable in subsequent
-rounds (only rounds starting after the deposit), which is consistent with the invariant:
-the depositor's tokens exist before any of those rounds' rewards land.
+A round that is `distributing`, `staked`, `validating`, `held` or `recovering` *owes* its reward.
+Each participation stores a `pending_take`, the sum of the `min_payment` of its loans. It is added in
+`decide_loan_requests`, as each loan enters accrued, and removed in `recover_stake_result`, as each
+loan is recovered. `P` is the sum of `pending_take` over the owing participations, and
+`P_net = P - P * governance_fee / 65535`, because `recover_stake_result` takes that fee from the take.
+`get_pending_take` returns `(P_net, deciding)`, computed by the same function the deposit uses, so a
+quote and a mint cannot disagree.
+
+**Why this price.** The coins of a deposit cannot be lent in a round whose lendable amount is already
+fixed, so they take no part in that round's reward. Minting at `total_coins / total_tokens` would let a
+depositor buy in just before the round settles, collect a share of a reward their coins never earned,
+and unstake right after, at the expense of the existing holders. Counting the minimum reward the
+owing rounds are already owed in the pool's value makes the depositor pay for it, so holding through
+the settlement leaves the depositor's value unchanged and the holders whose coins were lent keep all
+of the reward. No margin is added on top.
+
+**The decide window.** While a participation is `distributing`, its loans are still entering accrued,
+so its `pending_take` is not complete. `deposit_coins` then throws `err::deciding_loans` (111). A
+bounceable deposit bounces with its value to the sender; a non-bounceable one (sent to the `UQ…` form
+of the address, or with bounce off) stays in the treasury as surplus, to be returned only by hand
+through `withdraw_surplus`. Deposits should be sent bounceable. The window is the decision of one round's loans, about
+0 to 3 seconds once per round. `get_pending_take` reports it in `deciding`, so an app can wait
+instead of sending. A deposit is not retried by the treasury.
+
+Deposits no longer mint bills: `total_staking` stays 0 and `retry_mint_bill` refuses a deposit bill
+(`unstake? = false`). The `instant_mint` flag and its setter `set_instant_mint` (0x535b09d2,
+retired, never reused) are removed; `get_treasury_state` still returns the `instant_mint` slot,
+always true, so readers keep their shape.
+
+A deposit sits in the treasury balance and *is* lendable in subsequent rounds (only rounds
+starting after the deposit), which is consistent with the invariant: the depositor's tokens exist
+before any of those rounds' rewards land.
 
 ## Unstake flow (`unstake_tokens` → `reserve_tokens`)
 
@@ -283,8 +296,7 @@ operations, each with a graph and a script in `scripts/`:
 
 - Governor handover is two-step with a 24-hour delay (`propose_governor` →
   `accept_governance`).
-- `set_stopped` halts new deposits; `set_instant_mint` toggles deferred minting;
-  `set_governance_fee`, `set_borrower_fee`, `set_reward_share` and `set_rounds_imbalance` tune
+- `set_stopped` halts new deposits; `set_governance_fee`, `set_borrower_fee`, `set_reward_share` and `set_rounds_imbalance` tune
   economics. `set_reward_share` sets the borrower's contractual share of every loan's reward, and
   therefore the pool's floor; borrowers do not bid it.
 - Upgrades: `upgrade_code` for the treasury itself (see `scripts/upgrade_treasury.md` for
@@ -374,16 +386,17 @@ for several blocks. That alert is what turns this from a silent loss into a repa
 
 `burn_ready_participations` releases settled rounds in ascending `round_since` order and
 stops at the first round that still owes a reward (`owes_reward?`, states 1–5). That barrier
-is what deferred minting (`instant_mint = false`) depends on: it stops a later round's
-deferred deposits from minting at a rate that has not yet booked an older round's reward. `retry_burn_all` deliberately steps over that barrier when it is
+is what deferred unstakes depend on: a deferred unstake is paid at the rate when its bill burns, so
+it stops a later round's bills from burning at a rate that has not yet booked an older round's reward,
+which would underpay those unstakers and leave the difference with the remaining holders. It is also
+what keeps the published rate window exact (see *The rate window*). `retry_burn_all` deliberately steps over that barrier when it is
 run on a round in `ready_to_burn`, because its job is to unstick a round that is permanently
 stuck and would otherwise hold every later round's bills forever. Overriding the barrier is
 safe exactly when the older round can no longer book anything; it is unsafe when the older
 round is merely still validating, because bypassing the barrier there reopens the same
 ordering hole it exists to close.
 
-> While `instant_mint` is `false`, do not run `retry_burn_all` on a round in `ready_to_burn`
-> without first confirming that no lower `round_since` is still in states 1–5
+> Do not run `retry_burn_all` on a round in `ready_to_burn` without first confirming that no lower `round_since` is still in states 1–5
 > (`owes_reward?`).
 
 Check this with `scripts/showState.ts` before retrying: every round below the one being
@@ -397,7 +410,7 @@ round's reward and this rule does not apply to it.
 The treasury's persistent state is split three ways to keep gas low on hot paths:
 
 - **The root** (`save_data` / `load_data`): the accounting counters, `parent`, `participations` and the
-  two flags. Every transaction loads and stores it.
+  `stopped` flag. Every transaction loads and stores it.
 - **The loan config** (`unpack_loan_config` / `pack_loan_config`), a ref in the root: the settings
   only the loan side reads — `governance_fee`, `borrower_fee`, `reward_share`, `rounds_imbalance`, the
   three auction floors — and `loan_codes`. Only the lending handlers open it (`request_loan`, the

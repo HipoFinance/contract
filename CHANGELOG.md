@@ -16,6 +16,57 @@ This file starts at **2026-07-16**. Earlier history is in the git log.
 
 ---
 
+## 2026-11-28 — Deposits priced after the owing rounds settle
+
+**Treasury code** `e968bebeeb1a8e71f5aba0611ec90e00bfc14b67b72d481356d95143326b4d9c`
+· Migrator `upgrade-code-test/AddPendingTake` · The spec is not published.
+
+Deployed 2026-11-28 at 05:36:45 UTC by the governor multisig, with the `AddPendingTake` migrator
+(treasury transaction `e327deb4e4d5e382d8f6e4f315b738aebaeb1110e117dec941ba48f732fdddc4`). Checked
+afterwards: the code hash above is live; `pending_take` is 1,680.348433080 GRAM for round 1795772168
+and 3,553.767515430 GRAM for round 1795837704; `get_pending_take` answers 5,234.115948510 GRAM with
+`deciding` false (the governance fee is 0, so net equals gross); `get_participation` parses for both
+rounds and `total_staking` is 0. The first deposit after it (05:51:39 UTC, transaction
+`745b273e6dfa227a1e881a93267556cd39c449fb1af38bf8facbc1b3ef47b2d4`) minted 0.828816143 hGRAM for
+1 GRAM, exactly the new formula; the old rule would have given 0.829298080. `poker` and
+`fleet-borrower` read the new state cleanly.
+
+A deposit made just before a round settled minted at the rate before that round's reward, so it
+collected the reward without its coins ever being lent, and unstaking right after locked in the gain
+at the expense of the other holders. That is fixed. No one used it: a chain scan of every deposit
+through 2026-11-27 found no such round trip.
+
+Now a deposit always mints at once, at the price after the owing rounds settle:
+`tokens = coins × total_tokens / (total_coins + P_net)`. `P` is the sum of the `pending_take` stored
+in every participation from `distributing` to `recovering`, and `P_net` is `P` less the governance
+fee. A participation gets its `pending_take` in `decide_loan_requests` and loses it in
+`recover_stake_result`. A deposit is refused with exit code 111 (`deciding_loans`) while any
+participation is `distributing`, the 0 to 3 seconds in which a round's loans are decided, once per
+round; sent bounceable, it bounces with its value. Of 3,374 historic deposits, none would have landed in that window.
+
+- New getter `get_pending_take`: `(P_net, deciding)`. `get_participation` keeps its shape; the stored
+  participation record gains a trailing `pending_take`.
+- The `instant_mint` flag, its setter `set_instant_mint` (0x535b09d2, retired for good) and the
+  deferred deposit path are removed. `get_treasury_state` still returns 31 values; its
+  `instant_mint` slot is now always true. Deferred unstakes are unchanged, and
+  `retry_mint_bill` now refuses a deposit bill.
+- `gas::deposit_coins` is 30000, sized for the comment ("d") route with a deep dictionary.
+- One flaw in the upgrade itself: its return address was `addr_none`, because the script defaulted to
+  the sender's own address and a multisig has none. So `upgrade_data`'s gas excess was dropped and
+  about 0.998 GRAM stayed in the treasury as surplus. It is not in `total_coins` and can be withdrawn
+  as surplus. `scripts/upgradeCode.ts` now names the governor as the return address, and refuses to
+  send while a governor handover is pending or when a signer with a known address is not the governor,
+  so the excess cannot go to a governor that was replaced in between.
+
+Declined:
+- a safety margin on top of the price, because honest depositors would pay it and it adds a setting
+  to tune;
+- retrying a refused deposit instead of rejecting it, because the window is 0 to 3 seconds, no deposit
+  has ever landed in it, and a retry adds a self-sent deposit path to the audited money flow;
+- keeping the `instant_mint` flag, since deferred deposits are what the fix removes.
+
+---
+
 ## 2026-11-22 — Soft close of the loan auction
 
 **Treasury code** `5f22ab654edd76d8e96cbf1740d981fe1e78c9493f008b613d839d219f520b8a`

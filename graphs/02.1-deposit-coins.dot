@@ -1,5 +1,5 @@
 digraph {
-    label="staker deposits 10 GRAM to receive ~10 hGRAM, when there is no active round"
+    label="staker deposits 10 GRAM to receive ~10 hGRAM at the deposit price; refused with exit 111 while loans are being decided"
     node [ colorscheme=pastel19 style=filled ]
 
     /* Entities */

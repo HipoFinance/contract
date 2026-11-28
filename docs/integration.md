@@ -58,13 +58,21 @@ This message must be sent to the **treasury** contract.
 
 - `coins`: The GRAM amount to deposit. If it's set to zero, the stake fee is automatically deducted from the incoming value and the rest will be used for deposit. Wallets can set this amount to the entered value in the interface to be more precise and return the excess gas to the user.
 
-- `ownership_assigned_amount`: Currently deposit and stake operation is done instantly and no SBT is generated, so this field is not used and can be set to zero.
+- `ownership_assigned_amount`: A deposit always mints hGRAM at once and no SBT is generated, so this field is not used and can be set to zero.
 
 - `referrer`: An address that may receive referral rewards at some future date. Can be set to `addr_none$00`.
 
 So, the simplest message to deposit and stake is 0x3d3761a6 followed by 64+2+4+4+2 zeros. Attach some GRAM coins and as long as the attached value is enough to cover fees, the operation will succeed.
 
-Note that a deposit too small to mint at least one token nano-unit at the current exchange rate (i.e. `coins * total_tokens / total_coins` rounding down to zero) is rejected with exit code `110` (`deposit_too_small`); the message bounces and the attached value returns to the sender.
+A deposit always mints at once, at the price after the rounds that still owe their reward settle:
+
+    tokens = coins * total_tokens / (total_coins + pending_take)
+
+where `pending_take` is the value `get_pending_take` returns (see *Reading the Pending Take* below). It is not the plain rate `total_coins / total_tokens`. A depositor who holds through the settlement keeps the value of the deposit, and the reward of the rounds already lent stays with the holders whose coins earned it.
+
+Note that a deposit too small to mint at least one token nano-unit at this price (i.e. `coins * total_tokens / (total_coins + pending_take)` rounding down to zero) is rejected with exit code `110` (`deposit_too_small`); if the message was sent bounceable, it bounces and the attached value returns to the sender.
+
+A deposit is also rejected with exit code `111` (`deciding_loans`) while any participation is `distributing`, that is, while the treasury decides a round's loans. That takes about 0 to 3 seconds once per round. As with `110`, a bounceable message bounces and the attached value returns to the sender. **Send deposits bounceable** (the `EQ…` form of the treasury address, bounce on): a non-bounceable deposit that is refused stays in the treasury as surplus, and only governance can return it by hand. Contracts that deposit must handle the bounce. A wallet or app can read `deciding` from `get_pending_take` and wait instead of sending.
 
 ## Unstake and Withdraw
 
@@ -142,7 +150,7 @@ Use the get method `get_treasury_state` of **treasury** with no parameters, whic
 
 1. `total_tokens`: Total hGRAM tokens issued in the protocol. Includes the dead shares: tokens worth 10 GRAM (at the rate they were minted) owned by no wallet and never burnable, so it is always positive and permanently exceeds the jetton total supply reported by **parent**'s `get_jetton_data` (which counts only wallet-held tokens).
 
-1. `total_staking`: Total GRAM coins that are in the process of being staked. Currently, because of instant staking, it is always zero.
+1. `total_staking`: Total GRAM coins that are in the process of being staked. Deposits always mint at once, so it is always zero.
 
 1. `total_unstaking`: Total hGRAM tokens that are in the process of being unstaked. These will be processed after the current round of validation is finished.
 
@@ -158,7 +166,7 @@ Use the get method `get_treasury_state` of **treasury** with no parameters, whic
 
 1. `stopped`: Whether the protocol is stopped or not. When stopped, no new loans or deposits will be accepted, however, unstakes and finalizing of rounds will happen as always.
 
-1. `instant_mint`: Whether deposits are immediately staked and hGRAM tokens issued or postponed to the end of the validation round.
+1. `instant_mint`: Always true. The flag is removed and deposits always mint at once; the slot is kept so the tuple keeps its shape and readers do not break.
 
 1. `loan_codes`: The codes of loan smart contracts. It's a dictionary to gradually upgrade the codes while already participating in previous rounds.
 
@@ -264,6 +272,16 @@ A lowered max_validators does not: a shrink never evicts.
 
 See `docs/specs/2026-11-17-soft-close-four-hours.md`.
 
+## Reading the Pending Take
+
+Call `get_pending_take` of **treasury** with no parameters. It returns two values:
+
+1. `pending_take`: The agreed take (the sum of the loans' minimum payments) of every participation from `distributing` to `recovering`, less the governance fee that will be taken from it. It is in GRAM nano-units and is zero when no round owes a reward.
+
+1. `deciding`: True while a participation is `distributing`. Deposits are refused (exit code `111`) while it is true.
+
+To quote a deposit of `coins` GRAM (after fees), read `get_treasury_state` and `get_pending_take` in the same block and compute `coins * total_tokens / (total_coins + pending_take)`, rounding down. Quoting with `total_coins` alone overstates the hGRAM received. If `deciding` is true, wait a few seconds and read again instead of sending. The treasury computes the quote and the mint with the same function.
+
 ## Reading Participation Data
 
 To read data related to a specific participation, use get method `get_participation` of **treasury** which takes the round start time (in UNIX seconds) as a parameter, and returns these fields:
@@ -282,7 +300,7 @@ To read data related to a specific participation, use get method `get_participat
 
     - `recovering` (5): In the process of recovering funds from given loans.
 
-    - `ready_to_burn` (6): Settled and its reward is booked, but it keeps holding its bills until every older round has booked its reward too, so deferred deposits cannot mint at a rate that excludes those rewards.
+    - `ready_to_burn` (6): Settled and its reward is booked, but it keeps holding its bills until every older round has booked its reward too, so deferred unstakes are not paid at a rate that excludes those rewards.
 
     - `burning` (7): In the process of burning SBTs and sending the relevant GRAM coins to owners.
 
@@ -386,17 +404,13 @@ Four rules that a classifier gets wrong easily, each learned from a real defect:
   misses them and shows a bare GRAM transfer. Everything below the treasury is identical
   to the corresponding flow.
 
-- **Stake (instant)**: `deposit_coins#3d3761a6` → treasury → `proxy_tokens_minted#5be57626`
+- **Stake**: `deposit_coins#3d3761a6` → treasury → `proxy_tokens_minted#5be57626`
   → parent → `tokens_minted#5445efee` → wallet → `transfer_notification#7362d09c` → owner.
   Display the deposited GRAM and the minted hGRAM amount from `tokens_minted`.
 
-- **Stake (deferred)**: `deposit_coins` → treasury, which sends both
-  `proxy_save_coins#47daa10f` → parent → `save_coins#4cce0e74` → wallet, and
-  `mint_bill#4b2d7871` → collection → `assign_bill#3275dfc2` → bill →
-  `ownership_assigned#05138d91` → owner. Display as a pending stake; tokens arrive when
-  the round is finalized: collection → `burn_bill#6f89f5e3` → bill → `bill_burned#840f6369`
-  → collection → `mint_tokens#42684479` → treasury → `proxy_tokens_minted` →
-  `tokens_minted` → `transfer_notification`.
+- **Stake (refused)**: while a round's loans are being decided, `deposit_coins` throws exit
+  code 111 and, when sent bounceable, bounces with its value to the sender. No tokens are minted. A bounced deposit is
+  not a stake.
 
 - **Unstake (instant)**: `unstake_tokens#595f07bc` (the TEP-74 `burn` op-code) → wallet →
   `proxy_reserve_tokens#688b0213` → parent → `reserve_tokens#386a358b` → treasury →
@@ -508,7 +522,7 @@ Four rules that a classifier gets wrong easily, each learned from a real defect:
     treasury burns the round's bills: `burn_all#639d400a` → collection → one `burn_bill` (which
     tongo decodes as the TEP-85 `sbt_revoke`) → bill → `bill_burned` per bill, then
     `last_bill_burned#c6d8b51f` → treasury. The bills'
-    settlements hang off those messages as described in *Stake (deferred)* and *Unstake (deferred)*.
+    settlements hang off those messages as described in *Unstake (deferred)*.
 
 - **Logs**: the amounts of the loan and round flows are not in their messages: `loan_result`,
   `take_borrower_fee` and `take_profit` carry only a query id. They are in external-out messages

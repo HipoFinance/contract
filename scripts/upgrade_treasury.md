@@ -1318,3 +1318,84 @@ Leave `migratorName` null. The dry run should show only a code-hash change.
    `participate_since`.
 2. Watch the first round's bids: each extension shows as a later `close`. Afterwards, check that
    `stake_held_until` of the staked round holds the real hold time.
+
+## Deposits Priced After the Owing Rounds
+
+> **Already performed on mainnet, 2026-11-28 05:36:45 UTC** (treasury transaction
+> `e327deb4e4d5e382d8f6e4f315b738aebaeb1110e117dec941ba48f732fdddc4`, code hash `e968bebe…`,
+> migrator `upgrade-code-test/AddPendingTake`). Kept as the record of what was run. The spec is not
+> published.
+
+A deposit mints at the price after the rounds that still owe their reward settle:
+`tokens = coins × total_tokens / (total_coins + P_net)`. `P` is the sum of the `pending_take` stored in
+each participation from `distributing` to `recovering`. A deposit is refused with exit code 111 while a
+participation is `distributing`. The `instant_mint` flag and `set_instant_mint` are gone, and so are
+deposit bills. Deferred unstakes are unchanged.
+
+**The layout changes, so a migrator is needed.** `AddPendingTake` (`wrappers/upgrade-code-test/add_pending_take.fc`)
+does two things in one rewrite:
+
+1. It appends `pending_take:Coins` to every participation record, in every state. A round that owes its
+   reward (`distributing` to `recovering`) gets the sum of `min_payment` over its accrued, staked and
+   recovering requests, as stored with the loan. Every other round gets 0. A request still in
+   `accepted` is not counted: the new `decide_loan_requests` adds it when it enters accrued.
+2. It drops the `instant_mint` bit from the root.
+
+It **throws, and the upgrade reverts whole, unless `total_staking` is 0**: no deposit bill may still be
+waiting for `mint_tokens`. It has been 0 since `instant_mint` was turned on on 2026-08-15. Its `end_parse`
+calls are the re-run guard: against storage that already has the new layout it throws. Its reverse,
+`remove_pending_take.fc`, goes back to the Soft Close layout (`5f22ab65…`) if a rollback is ever needed.
+
+The live treasury ran the Soft Close code, `5f22ab65…`. If the live hash is not that when you send, stop:
+the starting point is different.
+
+### Before sending
+
+1. **`poker` first.** It must run `c164cf8` or later, which accepts the trailing `pending_take` field of a
+   participation record. It was deployed on 2026-11-28 at 05:00 UTC, before the upgrade. Roll it out before the
+   layout changes, so it never reads a record it cannot parse.
+2. **Time it away from a settlement and away from the decide window.** The migrator counts what is stored
+   when it lands, and a round in `distributing` is still deciding its loans, so do not send around
+   `participate_in_election`. Gas grows with the requests in the owing rounds, so check the dry run's
+   gas.
+3. **Set `migratorName`** in `scripts/upgradeCode.ts` to `AddPendingTake`.
+4. **Other readers.**
+   - The sdk (8.1.0) parses participations without `endParse`, so it is unaffected. It has no
+     `getPendingTake` yet.
+   - `get_treasury_state` still returns 31 values; the `instant_mint` slot is always true.
+   - The website should quote deposits with `get_pending_take` (see `docs/integration.md`).
+   - Nothing may send `set_instant_mint` (0x535b09d2) any more. It is retired and never reused.
+
+### Sending
+
+The dry run must show:
+
+- the code hash changing from `5f22ab65…` to `e968bebe…`;
+- `pending_take` lines for the owing rounds, absent before and present after: 1,680.348433080 GRAM for
+  round 1795772168 and 3,553.767515430 GRAM for round 1795837704;
+- `total_staking` 0.
+
+**Name the return address.** The upgrade message's return address must be the governor. `upgrade_data`
+sends its gas excess there with `ignore_errors`. The script used to default it to the sender's own address,
+and a multisig sender has none, so the 2026-11-28 upgrade stored `addr_none`, the excess was dropped and
+about 0.998 GRAM stayed in the treasury as surplus. It is not in `total_coins` and can be withdrawn as
+surplus. `scripts/upgradeCode.ts` now passes the governor as `returnExcess`. It aborts while a governor
+handover is pending, since an accept landing just before the upgrade would send the excess to the old
+governor, and when a signer with a known address is not the governor.
+
+Do not propose a new governor while an upgrade order is open in a multisig: let the order execute or
+expire first. A multisig signer has no address the script can check, so a handover completed while the
+order waits would send its excess to the governor it replaced.
+
+### After it lands
+
+1. The code hash is `e968bebe…`.
+2. `get_participation` parses for every round, and `get_treasury_state` returns 31 values with
+   `total_staking` 0.
+3. `get_pending_take` answers `(P_net, deciding)`. `P_net` equals the sum of the stored `pending_take`
+   of the owing rounds, less the governance fee; on 2026-11-28 that was 5,234.115948510 GRAM, `deciding`
+   false, governance fee 0.
+4. The first deposit afterwards mints exactly `muldiv(coins, total_tokens, total_coins + P_net)`: 1 GRAM
+   gave 0.828816143 hGRAM (the old rule would have given 0.829298080).
+5. `poker` and `fleet-borrower` read the new state without errors.
+6. The surplus left by the missing return address can be withdrawn with `withdraw_surplus`.
