@@ -38,6 +38,13 @@ a field-level diff of what would change:
 So the operator approves observed behaviour on real state, not a description of intent. An
 unintended change is a visible line rather than a discovery after the fact.
 
+The dry run sends the same upgrade message the script will send, return address included, and judges
+only the treasury's own transaction for it. It fails unless that transaction has no skipped action and
+exactly one outgoing message, the gas excess (op `gas_excess`) to the governor, carrying at most the
+value the upgrade message brought, and unless the treasury's balance does not fall (beyond 0.01 GRAM of
+storage fees). An upgrade whose refund would be silently dropped (as with `addr_none` on 2026-11-28),
+or whose new code would send the treasury's own balance to the governor, is refused.
+
 If the dry run fails, the script aborts without offering to send. That also catches the mistake
 most likely to actually happen — **forgetting the migrator**, which leaves the new code reading a
 layout one field short:
@@ -1383,9 +1390,11 @@ surplus. `scripts/upgradeCode.ts` now passes the governor as `returnExcess`. It 
 handover is pending, since an accept landing just before the upgrade would send the excess to the old
 governor, and when a signer with a known address is not the governor.
 
-Do not propose a new governor while an upgrade order is open in a multisig: let the order execute or
-expire first. A multisig signer has no address the script can check, so a handover completed while the
-order waits would send its excess to the governor it replaced.
+Do not start a governor handover while an upgrade order is being prepared or is open. An order sent
+from the old governor's multisig after the handover is refused (`access_denied`) and changes nothing.
+The case that misroutes is an order prepared while the old governor was governor but sent from the new
+governor's multisig after the handover: its return address names the old governor, so the excess goes
+there.
 
 ### After it lands
 

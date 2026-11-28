@@ -1,4 +1,5 @@
 import { compile } from '@ton/blueprint'
+import { compileFunc } from '@ton-community/func-js'
 import { Blockchain, SendMessageResult, createShardAccount, internal } from '@ton/sandbox'
 import '@ton/test-utils'
 import { Address, Builder, Cell, Dictionary, DictionaryValue, Slice, beginCell, toNano } from '@ton/core'
@@ -711,6 +712,7 @@ describe('Treasury Migration', () => {
             newCode: treasuryCode,
             migrateCode: migratorCode,
             governor,
+            returnExcess: governor,
         })
 
         expect(result.ok).toBe(true)
@@ -754,6 +756,7 @@ describe('Treasury Migration', () => {
             currentData: await readStorage(blockchain, treasuryAddress),
             newCode: treasuryCode,
             governor,
+            returnExcess: governor,
         })
 
         expect(result.ok).toBe(true)
@@ -773,11 +776,46 @@ describe('Treasury Migration', () => {
             currentData: mainnetData,
             newCode: treasuryCode,
             governor,
+            returnExcess: governor,
         })
 
         expect(result.ok).toBe(false)
-        expect(result.failure).toMatch(/FAIL|skipped/)
+        expect(result.failure).toMatch(/upgrade would FAIL|compute phase skipped/)
         expect(formatDryRun(result, makePalette(false))).toContain('Do not send this upgrade')
+    })
+
+    it('should fail the dry run when the new code sends the treasury balance to the governor', async () => {
+        // A test-only copy of the released treasury whose upgrade_data returns the excess with mode 128
+        // (send::unreserved_balance) instead of remaining_value: the message still goes to the governor
+        // with the right op, but carries the whole treasury.
+        const original = 'null(), excess, 0, send::remaining_value + send::ignore_errors);\n\n    throw(0);'
+        const draining = original.replace('send::remaining_value', 'send::unreserved_balance')
+        const compiled = await compileFunc({
+            targets: ['contracts/treasury.fc'],
+            sources: (path: string) => {
+                const text = readFileSync(__dirname + '/../' + path, 'utf8')
+                if (path !== 'contracts/treasury.fc') return text
+                expect(text.split(original)).toHaveLength(2)
+                return text.replace(original, draining)
+            },
+        })
+        if (compiled.status === 'error') throw new Error(compiled.message)
+        const drainingCode = Cell.fromBase64(compiled.codeBoc)
+
+        const { governor } = await stand()
+        const result = await dryRunUpgrade({
+            address: treasuryAddress,
+            currentCode: mainnetCode,
+            currentData: mainnetData,
+            newCode: drainingCode,
+            migrateCode: migratorCode,
+            governor,
+            returnExcess: governor,
+        })
+        expect(result.ok).toBe(false)
+        expect(result.failure).toMatch(
+            /upgrade would send [\d.]+ GRAM to the governor, more than the 1 GRAM it received/,
+        )
     })
 
     it('should fail the dry run for a migrator that rewrites the root but leaves the records', async () => {
@@ -794,12 +832,41 @@ describe('Treasury Migration', () => {
             newCode: treasuryCode,
             migrateCode: rootOnlyCode,
             governor,
+            returnExcess: governor,
         })
         expect(result.ok).toBe(false)
         expect(result.failure).toMatch(/get_pending_take fails with exit code/)
         expect(result.failure).toMatch(/get_participation\(\d+\) fails with exit code/)
         expect(new Map(result.after?.fields ?? []).get('pending_take')).toMatch(/^FAILED/)
         expect(formatDryRun(result, makePalette(false))).toContain('Do not send this upgrade')
+    })
+
+    it('should pass the dry run when the excess returns to the governor, and fail it otherwise', async () => {
+        const { governor } = await stand()
+        const run = (returnExcess: Address | null) =>
+            dryRunUpgrade({
+                address: treasuryAddress,
+                currentCode: mainnetCode,
+                currentData: mainnetData,
+                newCode: treasuryCode,
+                migrateCode: migratorCode,
+                governor,
+                returnExcess,
+            })
+
+        expect((await run(governor)).ok).toBe(true)
+
+        // null is addr_none: the treasury's send is skipped and the excess stays in it
+        const none = await run(null)
+        expect(none.ok).toBe(false)
+        expect(none.failure).toMatch(/gas excess would not reach the governor \(skipped actions: 1, out messages: 0/)
+        expect(formatDryRun(none, makePalette(false))).toContain('Do not send this upgrade')
+
+        const other = await run(Address.parse('EQBvW8Z5huBkMJYdnfAEM5JqTNkuWX3diqYENkWsIL0XggGG'))
+        expect(other.ok).toBe(false)
+        expect(other.failure).toMatch(
+            /gas excess would not reach the governor \(skipped actions: 0, out messages: 1 to /,
+        )
     })
 
     it('should count every loan once when the upgrade lands inside a decision', async () => {
@@ -915,6 +982,7 @@ describe('Treasury Migration', () => {
             newCode: treasuryCode,
             migrateCode: migratorCode,
             governor,
+            returnExcess: governor,
         })
 
         const plain = formatDryRun(result, makePalette(false))
@@ -937,6 +1005,7 @@ describe('Treasury Migration', () => {
             currentData: mainnetData,
             newCode: treasuryCode,
             governor,
+            returnExcess: governor,
         })
         expect(result.ok).toBe(false)
         expect(formatDryRun(result, makePalette(true))).toContain('\u001b[1;31m')
@@ -952,6 +1021,7 @@ describe('Treasury Migration', () => {
             newCode: treasuryCode,
             migrateCode: beginCell().storeUint(0xdeadbeef, 32).endCell(),
             governor,
+            returnExcess: governor,
         })
 
         expect(result.ok).toBe(false)

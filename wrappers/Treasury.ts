@@ -1021,7 +1021,7 @@ export class Treasury implements Contract {
             queryId?: bigint
             newCode: Cell
             migrateCode?: Cell
-            returnExcess?: Address
+            returnExcess?: Address | null
         },
     ) {
         await this.sendMessage(provider, via, {
@@ -1033,7 +1033,7 @@ export class Treasury implements Contract {
                 .storeUint(opts.queryId ?? 0, 64)
                 .storeRef(opts.newCode)
                 .storeMaybeRef(opts.migrateCode)
-                .storeAddress(opts.returnExcess ?? via.address)
+                .storeAddress(opts.returnExcess === undefined ? via.address : opts.returnExcess)
                 .endCell(),
         })
     }

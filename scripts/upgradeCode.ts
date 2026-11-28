@@ -100,6 +100,8 @@ export async function run(provider: NetworkProvider) {
         console.info(c.redBold('Aborted: the signer is not the governor (%s).'), liveState.governor.toString())
         return
     }
+    // Where the excess is asked to go, for the dry run and for the real message alike.
+    const returnExcess = liveState.governor
 
     console.info()
     console.info(c.grey('Replaying the upgrade against live state...'))
@@ -110,6 +112,7 @@ export async function run(provider: NetworkProvider) {
         newCode,
         migrateCode,
         governor: liveState.governor,
+        returnExcess,
     })
     console.info()
     console.info(formatDryRun(dryRun, c))
@@ -154,7 +157,7 @@ export async function run(provider: NetworkProvider) {
         value: '1',
         newCode,
         migrateCode,
-        returnExcess: liveState.governor,
+        returnExcess,
     })
 
     ui.write('Done')

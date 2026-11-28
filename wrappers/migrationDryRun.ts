@@ -1,6 +1,7 @@
-import { Address, Cell, Dictionary, toNano } from '@ton/core'
+import { Address, Cell, Dictionary, fromNano, toNano } from '@ton/core'
 import { Blockchain, GetMethodError, SandboxContract, createShardAccount } from '@ton/sandbox'
 import { Treasury } from './Treasury'
+import { op } from './common'
 import { Palette, makePalette } from './colors'
 
 // Rehearses an upgrade against a real treasury account inside a local sandbox, so an operator can see
@@ -173,6 +174,11 @@ async function accountCells(blockchain: Blockchain, address: Address): Promise<{
     return { code: state.state.code, data: state.state.data }
 }
 
+// How far the treasury balance may move across the upgrade. A correct upgrade sends the inbound value
+// back less its own fees (send::remaining_value), so the balance is unchanged but for fees; the
+// sandbox account starts with nothing stored to pay for, so storage costs about nothing here.
+const balanceTolerance = 10_000_000n // 0.01 GRAM
+
 export async function dryRunUpgrade(opts: {
     address: Address
     currentCode: Cell
@@ -180,6 +186,9 @@ export async function dryRunUpgrade(opts: {
     newCode: Cell
     migrateCode?: Cell
     governor: Address
+    // Where the upgrade message asks for the gas excess; null is addr_none. The script passes what it
+    // will send, so the dry run sends the same message.
+    returnExcess: Address | null
 }): Promise<DryRunResult> {
     const blockchain = await Blockchain.create()
     await blockchain.setShardAccount(
@@ -195,18 +204,35 @@ export async function dryRunUpgrade(opts: {
     const treasury = blockchain.openContract(Treasury.createFromAddress(opts.address))
 
     const before = await snapshot(treasury, opts.currentCode, opts.currentData)
+    const balanceBefore = (await blockchain.getContract(opts.address)).balance
 
     const result = await treasury.sendUpgradeCode(blockchain.sender(opts.governor), {
         value: toNano('1'),
         newCode: opts.newCode,
         migrateCode: opts.migrateCode,
+        returnExcess: opts.returnExcess,
     })
 
     // Only the treasury's own transaction is judged. The gas_excess refund is addressed to the real
     // governor, which does not exist as an account in this sandbox, so it lands uninitialized and
     // reports as aborted — an artifact of replaying mainnet state locally, not a real failure.
     const own = result.transactions.filter((t) => t.inMessage?.info.dest?.toString() === opts.address.toString())
-    for (const tx of own) {
+    // Judge the upgrade's own transaction only: the one whose inbound message came from the governor.
+    // Later treasury transactions, such as the bounce of an excess to the sandbox's missing governor,
+    // are artifacts of the sandbox.
+    const upgradeTx = own.find((t) => {
+        const info = t.inMessage?.info
+        return info?.type === 'internal' && info.src.equals(opts.governor)
+    })
+    if (upgradeTx === undefined) {
+        return {
+            ok: false,
+            failure: 'no treasury transaction from the governor found in the dry run',
+            before,
+            changes: [],
+        }
+    }
+    for (const tx of [upgradeTx]) {
         if (tx.description.type !== 'generic') continue
         const compute = tx.description.computePhase
         if (compute.type === 'skipped') {
@@ -228,6 +254,69 @@ export async function dryRunUpgrade(opts: {
                 before,
                 changes: [],
             }
+        }
+        // ignore_errors lets a send fail silently, as it did on 2026-11-28 with addr_none as the return
+        // address: the upgrade succeeds and the excess stays in the treasury. So check the one message
+        // the treasury created, not the governor's transaction.
+        if (tx.description.actionPhase != null) {
+            const skipped = tx.description.actionPhase.skippedActions
+            const out = [...tx.outMessages.values()]
+            const only = out.length === 1 ? out[0] : undefined
+            const reaches =
+                skipped === 0 &&
+                only?.info.type === 'internal' &&
+                only.info.dest.equals(opts.governor) &&
+                only.body.beginParse().remainingBits >= 32 &&
+                only.body.beginParse().preloadUint(32) === op.gasExcess
+            if (!reaches) {
+                const dests = out.map((m) => (m.info.type === 'internal' ? m.info.dest.toString() : m.info.type))
+                return {
+                    ok: false,
+                    failure:
+                        'upgrade would succeed but its gas excess would not reach the governor (skipped actions: ' +
+                        `${String(skipped)}, out messages: ${String(out.length)}${dests.length > 0 ? ' to ' + dests.join(', ') : ''})`,
+                    before,
+                    changes: [],
+                }
+            }
+            // The amount: a new upgrade_data that sent its whole balance, or a fixed large sum, reaches
+            // the governor too. It may return at most what the upgrade message carried.
+            const inbound = tx.inMessage?.info.type === 'internal' ? tx.inMessage.info.value.coins : 0n
+            const sent = only.info.type === 'internal' ? only.info.value.coins : 0n
+            if (sent > inbound) {
+                return {
+                    ok: false,
+                    failure: `upgrade would send ${fromNano(sent)} GRAM to the governor, more than the ${fromNano(inbound)} GRAM it received`,
+                    before,
+                    changes: [],
+                }
+            }
+        }
+    }
+
+    // The treasury must be neither poorer nor richer after the upgrade: poorer is a drain, richer is
+    // an excess the treasury kept (sent too small, or not at all). A bounce of the excess from the
+    // sandbox's missing governor comes back to the treasury and would hide a drain, so it is taken out.
+    let bounced = 0n
+    for (const t of own) {
+        const info = t.inMessage?.info
+        if (t !== upgradeTx && info?.type === 'internal' && info.bounced) bounced += info.value.coins
+    }
+    const balanceAfter = (await blockchain.getContract(opts.address)).balance - bounced
+    if (balanceAfter < balanceBefore - balanceTolerance) {
+        return {
+            ok: false,
+            failure: `treasury balance would fall by ${fromNano(balanceBefore - balanceAfter)} GRAM`,
+            before,
+            changes: [],
+        }
+    }
+    if (balanceAfter > balanceBefore + balanceTolerance) {
+        return {
+            ok: false,
+            failure: `treasury would keep ${fromNano(balanceAfter - balanceBefore)} GRAM of the upgrade's value instead of returning it`,
+            before,
+            changes: [],
         }
     }
 
