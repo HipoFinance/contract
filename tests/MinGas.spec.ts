@@ -98,6 +98,12 @@ describe('Min Gas', () => {
                     governanceFee: 4096n,
                     borrowerFee: 0n,
                     rewardShare: 1799n,
+                    // The seat fee fields are present (fee 0), so every handler that opens loan_config pays
+                    // for reading them, as on mainnet after the first setter call. The fee itself stays 0 so
+                    // that no take_seat_fee transaction changes the counts these tests assert; the send's own
+                    // gas is checked against the declared constants in SeatFee.spec.ts.
+                    seatFee: 0n,
+                    seatFeeRecipient: governor.address,
                     collectionCodes: Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell()).set(
                         0n,
                         collectionCode,

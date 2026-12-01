@@ -212,7 +212,11 @@ Use the get method `get_treasury_state` of **treasury** with no parameters, whic
 
 1. `stake_cap_floor`: The lowest `max_stake` the treasury honours, in **whole GRAM**. A non-zero `max_stake` below it is raised to it when the request is made. 0 is off.
 
-> **This list is append-only.** A field is never inserted into it and never moved, so an index that means something today means the same thing forever. That rule is newer than the list: `deficit`, `round_duration` and `last_settled_round` were once *inserted* at their positions above so the list would mirror the treasury's storage layout, which shifted every reader indexing by position and broke several. `mid_rate` and `mid_round` were therefore **appended** — the list went from 24 values to 26, positions 0–23 are exactly what they were, and a reader that divides by the interval field keeps working with no change and simply sees a steadier number. `reward_share`, `total_request_fees` and the three auction floors were appended the same way, one release at a time. The list is also complete: everything the treasury stores is here, which is why the `get_deficit` method was removed when `deficit` joined it.
+1. `seat_fee`: The flat fee, in nanoGRAM, a borrower pays per staked loan. Collateral must cover it; it is snapshotted into each request. 0 is off.
+
+1. `seat_fee_recipient`: The address the seat fee is sent to, `addr_none` (read as null) until the governor first sets the fee.
+
+> **This list is append-only.** A field is never inserted into it and never moved, so an index that means something today means the same thing forever. That rule is newer than the list: `deficit`, `round_duration` and `last_settled_round` were once *inserted* at their positions above so the list would mirror the treasury's storage layout, which shifted every reader indexing by position and broke several. `mid_rate` and `mid_round` were therefore **appended** — the list went from 24 values to 26, positions 0–23 are exactly what they were, and a reader that divides by the interval field keeps working with no change and simply sees a steadier number. `reward_share`, `total_request_fees`, the three auction floors and the two seat fee fields were appended the same way, one release at a time. The list is also complete: everything the treasury stores is here, which is why the `get_deficit` method was removed when `deficit` joined it.
 
 ## Reading Times
 
@@ -444,8 +448,18 @@ Four rules that a classifier gets wrong easily, each learned from a real defect:
 
 - **Borrower flows**: `request_loan#36335da9` (borrower → treasury), and at round end
   `recover_stake_result#0fca4c86` → treasury → `loan_result#faaa8366` (borrower's stake
-  plus reward share), `take_borrower_fee#5e2d81f4` (the borrower fee, to the burner) and
-  `take_profit` (governance fee).
+  plus reward share), `take_borrower_fee#5e2d81f4` (the borrower fee, to the burner),
+  `take_seat_fee#6ccb6f09` (the seat fee, to `seat_fee_recipient`) and `take_profit` (governance fee).
+
+  > **Seat fee (from the release that adds `set_seat_fee`).** The message does not change. Once the
+  > governor sets `seat_fee` above 0, a bid's collateral must also cover it: `request_loan` requires
+  > `min_payment + burn floor + seat_fee + max punishment` and otherwise refuses the bid and bounces
+  > the collateral (exit code 102). Read `seat_fee` from `get_treasury_state` (index 31) before
+  > sending. It is charged once per staked loan at recovery, after the pool's take and the burn, out of
+  > what would be returned to you, and also when the elector rejects your stake. A losing bid pays
+  > nothing. `loan_result` is smaller by the fee; the repayment log's borrower share is the amount
+  > after it, so a decoder that rebuilds `incoming_ton` from the log alone must add the
+  > `take_seat_fee` value. See `docs/specs/2026-12-01-seat-fee.md`.
 
   > **Breaking change for borrowers.** `borrower_reward_share` has been **removed from
   > `request_loan`**. It is set by the protocol for every loan — read it from
@@ -525,7 +539,8 @@ Four rules that a classifier gets wrong easily, each learned from a real defect:
     settlements hang off those messages as described in *Unstake (deferred)*.
 
 - **Logs**: the amounts of the loan and round flows are not in their messages: `loan_result`,
-  `take_borrower_fee` and `take_profit` carry only a query id. They are in external-out messages
+  `take_borrower_fee`, `take_seat_fee` and `take_profit` carry only a query id (the seat fee's amount is
+  the message value). They are in external-out messages
   the treasury writes with `emit_log` (`contracts/imports/utils.fc`). The **topic is the 256-bit
   external destination address**, and the body starts at `round_since` with no op-code, so a
   decoder that keys external-out messages on a body op-code reads `round_since` as one. Read the

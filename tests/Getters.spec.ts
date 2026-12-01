@@ -388,6 +388,8 @@ describe('Getters', () => {
             'min_efficiency',
             'min_request_stake',
             'stake_cap_floor',
+            'seat_fee',
+            'seat_fee_recipient',
         ]
         expect(stack.remaining).toEqual(positions.length)
 
@@ -424,6 +426,8 @@ describe('Getters', () => {
         expect(stack.readBigNumber()).toEqual(640n) // min_efficiency
         expect(stack.readBigNumber()).toEqual(800000n) // min_request_stake, whole GRAM
         expect(stack.readBigNumber()).toEqual(2760000n) // stake_cap_floor, whole GRAM
+        expect(stack.readBigNumber()).toEqual(0n) // seat_fee, none until set_seat_fee
+        expect(stack.readAddressOpt()).toEqual(null) // seat_fee_recipient, addr_none until set_seat_fee
         expect(stack.remaining).toEqual(0)
     })
 

@@ -105,16 +105,31 @@ global cell old_parents;
 ;;
 ;; 144 bits and one ref, which leaves the cell room to grow. See
 ;; docs/specs/2026-09-29-loan-config-cell.md.
-(int, int, int, int, int, cell) unpack_loan_config() inline {
+(int, int, int, int, int, int, slice, cell) unpack_loan_config() inline {
     slice s = loan_config.begin_parse();
     int governance_fee = s~load_uint(16);
     int borrower_fee = s~load_uint(16);
     int reward_share = s~load_uint(16);
     int rounds_imbalance = s~load_uint(8);
     int auction_floors = s~load_uint(24 + 32 + 32);
+    ;; The seat fee and its recipient are read together, and only when bits remain: a config packed
+    ;; before the seat fee existed ends at auction_floors and reads as no fee, recipient addr_none.
+    ;; pack_loan_config always writes both, so the first setter call after the upgrade fills them in
+    ;; and no migrator is needed -- which matters, because recover_stake_result opens this cell and is
+    ;; non-bounceable: a config it could not parse would leave every round stuck in recovering.
+    ;; See docs/specs/2026-12-01-seat-fee.md.
+    int seat_fee = 0;
+    slice seat_fee_recipient = addr_none();
+    if s.slice_bits() {
+        seat_fee = s~load_coins();
+        seat_fee_recipient = s~load_msg_addr();
+    }
     cell loan_codes = s~load_ref();
     s.end_parse();
-    return (governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, loan_codes);
+    return (
+        governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, seat_fee,
+        seat_fee_recipient, loan_codes
+    );
 }
 
 cell pack_loan_config
@@ -123,6 +138,8 @@ cell pack_loan_config
     , int reward_share
     , int rounds_imbalance
     , int auction_floors
+    , int seat_fee
+    , slice seat_fee_recipient
     , cell loan_codes
     ) inline {
     return begin_cell()
@@ -131,6 +148,8 @@ cell pack_loan_config
         .store_uint(reward_share, 16)
         .store_uint(rounds_imbalance, 8)
         .store_uint(auction_floors, 24 + 32 + 32)
+        .store_coins(seat_fee)
+        .store_slice(seat_fee_recipient)
         .store_ref(loan_codes)
         .end_cell();
 }
@@ -373,7 +392,10 @@ int participation_pending_take(slice v) inline {
 ;; change it in, because with interleaved round chains some participation is always mid-flight.
 ;; max_stake is the borrower's cap on loan + accrue + collateral, 0 for none. It is the last field and
 ;; is read only when bits remain, because requests packed before it existed end at request_fee and are
-;; still standing, staked or recovering across the upgrade; they read as uncapped.
+;; still standing, staked or recovering across the upgrade; they read as uncapped. seat_fee, the flat
+;; fee snapshotted from loan_config like request_fee, follows it on the same terms: requests packed
+;; before it existed end at max_stake (or request_fee) and read as no fee. pack_request always writes
+;; both, so a new request is never ambiguous. See docs/specs/2026-12-01-seat-fee.md.
 builder pack_request
     ( int min_payment
     , int borrower_reward_share
@@ -382,6 +404,7 @@ builder pack_request
     , int stake_amount
     , int request_fee
     , int max_stake
+    , int seat_fee
     , cell new_stake_msg
     ) inline_ref {
     return begin_cell()
@@ -392,10 +415,11 @@ builder pack_request
         .store_coins(stake_amount)
         .store_uint(request_fee, 16)
         .store_coins(max_stake)
+        .store_coins(seat_fee)
         .store_ref(new_stake_msg);
 }
 
-(int, int, int, int, int, int, int, cell) unpack_request(slice s) inline_ref {
+(int, int, int, int, int, int, int, int, cell) unpack_request(slice s) inline_ref {
     int min_payment = s~load_coins();
     int borrower_reward_share = s~load_uint(16);
     int loan_amount = s~load_coins();
@@ -403,11 +427,12 @@ builder pack_request
     int stake_amount = s~load_coins();
     int request_fee = s~load_uint(16);
     int max_stake = s.slice_bits() ? s~load_coins() : 0;
+    int seat_fee = s.slice_bits() ? s~load_coins() : 0;
     cell new_stake_msg = s~load_ref();
     s.end_parse();
     return (
         min_payment, borrower_reward_share, loan_amount, accrue_amount, stake_amount, request_fee, max_stake,
-        new_stake_msg
+        seat_fee, new_stake_msg
     );
 }
 
@@ -795,7 +820,7 @@ cell find_code(cell dict, int round_since) inline {
     ;; checked, all from loan_config -- the one cell load this handler adds to the root. It reads
     ;; nothing from the extension. That cost is in gas::request_loan and therefore in request_loan_fee,
     ;; which borrowers read before attaching gas rather than hard-coding.
-    ( _, int borrower_fee, int reward_share, _, int auction_floors, _ ) = unpack_loan_config();
+    ( _, int borrower_fee, int reward_share, _, int auction_floors, int seat_fee, _, _ ) = unpack_loan_config();
 
     int query_id = s~load_uint(64);
     int round_since = s~load_uint(32);
@@ -843,6 +868,7 @@ cell find_code(cell dict, int round_since) inline {
     int old_loan_amount = 0;
     int old_request_fee = 0;
     int old_max_stake = 0;
+    int old_seat_fee = 0;
     int old_sort_key = 0;
     int lower_peer? = false;
     ( slice ps, int f? ) = participations.udict_get?(32, next_round_since);
@@ -860,6 +886,7 @@ cell find_code(cell dict, int round_since) inline {
             , old_stake_amount
             , old_request_fee
             , old_max_stake
+            , old_seat_fee
             , _
             ) = unpack_request(old_request);
 
@@ -903,6 +930,8 @@ cell find_code(cell dict, int round_since) inline {
         throw_if(err::not_accepting_loan_requests, new_request?);
         borrower_reward_share = old_borrower_reward_share;
         borrower_fee = old_request_fee;
+        ;; set here, before the collateral check below, so the check and the stored request agree
+        seat_fee = old_seat_fee;
     }
     ( int total_fee, _, _ ) = request_loan_fee();
     int incoming_ton = get_incoming_value().pair_first();
@@ -927,7 +956,10 @@ cell find_code(cell dict, int round_since) inline {
     ;; here, but it is charged out of the borrower's own reward, so nothing but the floor can reach
     ;; collateral.
     int min_burn = borrower_fee > 0 ? fee::min_burn : 0;
-    throw_unless(err::insufficient_funds, stake_amount >= min_payment + min_burn + max_punishment);
+    ;; The seat fee is committed at request time like the burn floor, so collateral covers it too. It
+    ;; is charged last at recovery, after the pool and the burner, so this term only ever protects
+    ;; the fee itself. See docs/specs/2026-12-01-seat-fee.md.
+    throw_unless(err::insufficient_funds, stake_amount >= min_payment + min_burn + seat_fee + max_punishment);
     ;; The auction floors. A bid below min_efficiency is refused: a loan the elector returns unelected
     ;; earns the pool nothing but its min_payment, so the rate floor is what makes holding capacity
     ;; the loan cannot use cost about what that capacity would have earned. A loan + collateral below
@@ -955,7 +987,7 @@ cell find_code(cell dict, int round_since) inline {
     }
 
     builder request = pack_request(
-        min_payment, borrower_reward_share, loan_amount, 0, stake_amount, borrower_fee, max_stake,
+        min_payment, borrower_reward_share, loan_amount, 0, stake_amount, borrower_fee, max_stake, seat_fee,
         new_stake_msg
     );
     requests~udict_set_builder(256, borrower_addr, request);
@@ -998,7 +1030,7 @@ cell find_code(cell dict, int round_since) inline {
             sorted~udict_set_ref(120, last_sort_key, last_bucket);
         }
         builder last_borrower = create_address(chain::base, last_borrower_addr);
-        ( _, _, _, _, int last_stake_amount, _, _, _ ) = unpack_request(last_request);
+        ( _, _, _, _, int last_stake_amount, _, _, _, _ ) = unpack_request(last_request);
         total_borrowers_stake -= last_stake_amount;
         total_request_fees -= min(total_request_fees, total_fee);
 
@@ -1076,7 +1108,7 @@ cell find_code(cell dict, int round_since) inline {
     if f? {
         ( _, _, _, _, _, _, _, _, _, last_total_staked, _, _, _, _, _ ) = unpack_participation(ps);
     }
-    ( _, _, _, int rounds_imbalance, _, _ ) = unpack_loan_config();
+    ( _, _, _, int rounds_imbalance, _, _, _, _ ) = unpack_loan_config();
     int available_max = muldiv(available_now + last_total_staked, rounds_imbalance + 1 + 256, 512);
     int available = min(available_now, available_max);
     int amount = max(size * total_fee, available);
@@ -1209,7 +1241,7 @@ cell find_code(cell dict, int round_since) inline {
                 sorted~udict_set_ref(120, k, bucket);
             }
             ( slice request, _ ) = requests~udict_delete_get?(256, borrower_addr);
-            ( _, _, int loan_amount, _, int stake_amount, _, int max_stake, _ ) = unpack_request(request);
+            ( _, _, int loan_amount, _, int stake_amount, _, int max_stake, _, _ ) = unpack_request(request);
             if available >= loan_amount {
                 available -= loan_amount;
                 allocated += loan_amount;
@@ -1242,6 +1274,7 @@ cell find_code(cell dict, int round_since) inline {
         , int stake_amount
         , int request_fee
         , int max_stake
+        , int seat_fee
         , cell new_stake_msg
         ) = unpack_request(request);
         int accrue_amount = muldiv(available, loan_amount, allocated);
@@ -1268,7 +1301,7 @@ cell find_code(cell dict, int round_since) inline {
             int accrued_min_payment = muldiv(min_payment, loan_amount + accrue_amount, loan_amount);
             builder accrued_request = pack_request(
                 accrued_min_payment, borrower_reward_share, loan_amount, accrue_amount, stake_amount,
-                request_fee, max_stake, new_stake_msg
+                request_fee, max_stake, seat_fee, new_stake_msg
             );
             accrued~udict_set_builder(256, borrower_addr, accrued_request);
             pending_take += accrued_min_payment;
@@ -1465,6 +1498,7 @@ cell find_code(cell dict, int round_since) inline {
         , int stake_amount
         , int request_fee
         , _
+        , _
         , cell new_stake_msg
         ) = unpack_request(request);
         builder borrower = create_address(chain::base, borrower_addr);
@@ -1495,7 +1529,7 @@ cell find_code(cell dict, int round_since) inline {
         size = max(0, size - 1);
         total_request_fees -= min(total_request_fees, total_fee);
         ( int borrower_addr, slice request, _ ) = rejected~udict_delete_get_min?(256);
-        ( _, _, _, _, int stake_amount, _, _, _ ) = unpack_request(request);
+        ( _, _, _, _, int stake_amount, _, _, _, _ ) = unpack_request(request);
         builder borrower = create_address(chain::base, borrower_addr);
         total_borrowers_stake -= stake_amount;
 
@@ -1736,7 +1770,7 @@ cell find_code(cell dict, int round_since) inline {
     s.end_parse();
 
     ;; governance_fee is taken below, out of the pool's part of the reward
-    ( int governance_fee, _, _, _, _, cell loan_codes ) = unpack_loan_config();
+    ( int governance_fee, _, _, _, _, _, slice seat_fee_recipient, cell loan_codes ) = unpack_loan_config();
     cell loan_code = loan_codes.find_code(round_since);
 
     ( _, _, int loan_addr ) = create_loan_address(my_address(), borrower.to_builder(), round_since, loan_code);
@@ -1748,6 +1782,8 @@ cell find_code(cell dict, int round_since) inline {
     int stake_amount = 0;
     ;; declared out here with stake_amount because both are read by the sends after this block
     int burn_share = 0;
+    ;; the seat fee actually charged, min(collateral left, the request's seat_fee); read by its send
+    int seat_share = 0;
     int settled? = false;
     ( _, int borrower_addr ) = parse_std_addr(borrower);
     ( slice ps, int f? ) = participations.udict_get?(32, round_since);
@@ -1784,6 +1820,7 @@ cell find_code(cell dict, int round_since) inline {
             , stake_amount
             , int request_fee
             , _
+            , int seat_fee
             , _
             ) = unpack_request(request);
             ;; This loan's agreed take leaves the round's pending take, whatever the loan pays: what it
@@ -1829,6 +1866,12 @@ cell find_code(cell dict, int round_since) inline {
                     );
                     stake_amount -= burn_share;
                 }
+                ;; The seat fee comes last, after the pool's take and the burn, out of what the
+                ;; borrower would otherwise get back -- so neither of those can move because of it,
+                ;; and it is clamped to what is left, so stake_amount never goes negative. It is not
+                ;; reserved below and leaves in take_seat_fee. See docs/specs/2026-12-01-seat-fee.md.
+                seat_share = min(stake_amount, seat_fee);
+                stake_amount -= seat_share;
                 fee = muldiv(treasury_reward, governance_fee, 65535);
                 new_coins = treasury_reward - fee;
                 total_coins += new_coins;
@@ -1860,6 +1903,10 @@ cell find_code(cell dict, int round_since) inline {
                     burn_share = min(stake_amount, fee::min_burn);
                     stake_amount -= burn_share;
                 }
+                ;; last again, after punishment, the pool's take and the burn floor; charged on every
+                ;; staked loan, an elector-rejected stake included (see the spec's Decisions taken)
+                seat_share = min(stake_amount, seat_fee);
+                stake_amount -= seat_share;
                 fee = muldiv(treasury_reward, governance_fee, 65535);
                 new_coins = treasury_reward - fee;
                 total_coins += new_coins;
@@ -1877,7 +1924,9 @@ cell find_code(cell dict, int round_since) inline {
                 ;; burn_share is subtracted alongside stake_amount: it has already left stake_amount
                 ;; above, and reserving it would keep it in the treasury instead of sending it on to
                 ;; the burner, with nothing recording that it was owed.
-                reserve_amount = max(0, incoming_ton - stake_amount - burn_share - fee - recover_stake_fee);
+                reserve_amount = max(
+                    0, incoming_ton - stake_amount - burn_share - seat_share - fee - recover_stake_fee
+                );
                 total_recovered += reserve_amount;
             }
 
@@ -1949,6 +1998,23 @@ cell find_code(cell dict, int round_since) inline {
             .store_uint(query_id, 64);
         send_msg(
             false, create_address(burner::wc, burner::addr), null(), burn, burn_share,
+            send::pay_gas_separately + send::ignore_errors
+        );
+    }
+
+    ;; The seat fee, after loan_result and the burn so a short balance drops this send first, and before
+    ;; take_profit so its value reaches the governor there whenever this send fails or is skipped.
+    ;; ignore_errors for the reason the burn has it. The recipient is checked against addr_none by
+    ;; comparison only -- never parse_std_addr, which throws in the compute phase and would strand the
+    ;; round -- and set_seat_fee has already refused anything but a basechain address that is not
+    ;; this treasury. Its forward fee comes out of the unreserved balance, i.e. out of take_profit:
+    ;; Hipo pays to deliver its own fee, and neither reward nor recover_stake_fee moves.
+    if (seat_share > 0) & (~ addr_none?(seat_fee_recipient)) {
+        builder seat = begin_cell()
+            .store_uint(op::take_seat_fee, 32)
+            .store_uint(query_id, 64);
+        send_msg(
+            false, seat_fee_recipient.to_builder(), null(), seat, seat_share,
             send::pay_gas_separately + send::ignore_errors
         );
     }
@@ -2091,8 +2157,9 @@ cell find_code(cell dict, int round_since) inline {
 ;; Zero disables the mechanism completely, floor included.
 () set_borrower_fee(slice src, slice s) impure inline {
     unpack_extension();
-    ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors, cell loan_codes )
-        = unpack_loan_config();
+    ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors
+    , int seat_fee, slice seat_fee_recipient, cell loan_codes
+    ) = unpack_loan_config();
 
     int query_id = s~load_uint(64);
     borrower_fee = s~load_uint(16);
@@ -2106,7 +2173,47 @@ cell find_code(cell dict, int round_since) inline {
     send_msg(false, src.to_builder(), null(), excess, 0, send::remaining_value + send::ignore_errors);
 
     loan_config = pack_loan_config(
-        governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, loan_codes
+        governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, seat_fee,
+        seat_fee_recipient, loan_codes
+    );
+}
+
+;; The flat fee a borrower pays per staked loan, and where it goes. Like borrower_fee it is
+;; snapshotted into each request, so a change here never reprices a loan already committed; the
+;; recipient is read at recovery. Refused: a recipient that is not a standard basechain address, or
+;; is this treasury (its router throws err::invalid_op, so the non-bounceable fee would sit as
+;; unrecorded surplus); and a fee above fee::max_seat_fee, which would refuse every bid. The
+;; recipient is stored rebuilt from its parsed parts, so no anycast or other form is kept. One op sets
+;; both, so the fee can never be non-zero with no recipient. See docs/specs/2026-12-01-seat-fee.md.
+() set_seat_fee(slice src, slice s) impure inline {
+    unpack_extension();
+    ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors
+    , int seat_fee, slice seat_fee_recipient, cell loan_codes
+    ) = unpack_loan_config();
+
+    int query_id = s~load_uint(64);
+    seat_fee = s~load_coins();
+    slice recipient = s~load_msg_addr();
+    s.end_parse();
+
+    throw_unless(err::access_denied, equal_slice_bits(src, governor));
+    throw_unless(err::invalid_parameters, seat_fee <= fee::max_seat_fee);
+    ;; addr_std$10; checked before parse_std_addr, which would throw a less useful error on anything else
+    throw_unless(err::invalid_parameters, recipient.preload_uint(2) == 2);
+    ( int recipient_wc, int recipient_addr ) = parse_std_addr(recipient);
+    ( _, int self_addr ) = parse_std_addr(my_address());
+    throw_unless(err::invalid_parameters, recipient_wc == chain::base);
+    throw_if(err::invalid_parameters, recipient_addr == self_addr);
+    seat_fee_recipient = begin_cell().store_builder(create_address(chain::base, recipient_addr)).end_cell().begin_parse();
+
+    builder excess = begin_cell()
+        .store_uint(op::gas_excess, 32)
+        .store_uint(query_id, 64);
+    send_msg(false, src.to_builder(), null(), excess, 0, send::remaining_value + send::ignore_errors);
+
+    loan_config = pack_loan_config(
+        governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, seat_fee,
+        seat_fee_recipient, loan_codes
     );
 }
 
@@ -2121,8 +2228,9 @@ cell find_code(cell dict, int round_since) inline {
 ;; to cover a validator's costs is a pool that goes unlent.
 () set_reward_share(slice src, slice s) impure inline {
     unpack_extension();
-    ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors, cell loan_codes )
-        = unpack_loan_config();
+    ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors
+    , int seat_fee, slice seat_fee_recipient, cell loan_codes
+    ) = unpack_loan_config();
 
     int query_id = s~load_uint(64);
     reward_share = s~load_uint(16);
@@ -2137,14 +2245,16 @@ cell find_code(cell dict, int round_since) inline {
     send_msg(false, src.to_builder(), null(), excess, 0, send::remaining_value + send::ignore_errors);
 
     loan_config = pack_loan_config(
-        governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, loan_codes
+        governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, seat_fee,
+        seat_fee_recipient, loan_codes
     );
 }
 
 () set_auction_floors(slice src, slice s) impure inline {
     unpack_extension();
-    ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors, cell loan_codes )
-        = unpack_loan_config();
+    ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors
+    , int seat_fee, slice seat_fee_recipient, cell loan_codes
+    ) = unpack_loan_config();
 
     int query_id = s~load_uint(64);
     int new_min_efficiency = s~load_uint(24);
@@ -2165,14 +2275,16 @@ cell find_code(cell dict, int round_since) inline {
     send_msg(false, src.to_builder(), null(), excess, 0, send::remaining_value + send::ignore_errors);
 
     loan_config = pack_loan_config(
-        governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, loan_codes
+        governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, seat_fee,
+        seat_fee_recipient, loan_codes
     );
 }
 
 () set_governance_fee(slice src, slice s) impure inline {
     unpack_extension();
-    ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors, cell loan_codes )
-        = unpack_loan_config();
+    ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors
+    , int seat_fee, slice seat_fee_recipient, cell loan_codes
+    ) = unpack_loan_config();
 
     int query_id = s~load_uint(64);
     governance_fee = s~load_uint(16);
@@ -2186,7 +2298,8 @@ cell find_code(cell dict, int round_since) inline {
     send_msg(false, src.to_builder(), null(), excess, 0, send::remaining_value + send::ignore_errors);
 
     loan_config = pack_loan_config(
-        governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, loan_codes
+        governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, seat_fee,
+        seat_fee_recipient, loan_codes
     );
 }
 
@@ -2215,8 +2328,9 @@ cell find_code(cell dict, int round_since) inline {
 
 () set_rounds_imbalance(slice src, slice s) impure inline {
     unpack_extension();
-    ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors, cell loan_codes )
-        = unpack_loan_config();
+    ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors
+    , int seat_fee, slice seat_fee_recipient, cell loan_codes
+    ) = unpack_loan_config();
 
     int query_id = s~load_uint(64);
     rounds_imbalance = s~load_uint(8);
@@ -2230,7 +2344,8 @@ cell find_code(cell dict, int round_since) inline {
     send_msg(false, src.to_builder(), null(), excess, 0, send::remaining_value + send::ignore_errors);
 
     loan_config = pack_loan_config(
-        governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, loan_codes
+        governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, seat_fee,
+        seat_fee_recipient, loan_codes
     );
 }
 
@@ -2858,6 +2973,10 @@ int calculate_min_coins() inline_ref {
         return set_borrower_fee(src, s);
     }
 
+    if op == op::set_seat_fee {
+        return set_seat_fee(src, s);
+    }
+
     if op == op::set_reward_share {
         return set_reward_share(src, s);
     }
@@ -3005,8 +3124,9 @@ int calculate_min_coins() inline_ref {
 var get_treasury_state() method_id {
     load_data();
     unpack_extension();
-    ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors, cell loan_codes )
-        = unpack_loan_config();
+    ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors
+    , int seat_fee, slice seat_fee_recipient, cell loan_codes
+    ) = unpack_loan_config();
 
     ;; Two rules govern this tuple, and only the first is about ordering:
     ;;
@@ -3064,6 +3184,8 @@ var get_treasury_state() method_id {
         , min_efficiency(auction_floors)
         , min_request_stake(auction_floors)
         , stake_cap_floor(auction_floors)
+        , seat_fee
+        , seat_fee_recipient
         );
 }
 
@@ -3135,6 +3257,7 @@ var get_treasury_state() method_id {
     , int stake_amount
     , int request_fee
     , int max_stake
+    , _
     , _
     ) = unpack_request(request);
 

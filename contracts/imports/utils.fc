@@ -561,6 +561,9 @@ int unstake_all_fee() {
     return compute_fee + forward_fee;
 }
 
+;; The two-bit empty address, as a constant slice (no cell is built). Pairs with stdlib's addr_none?.
+slice addr_none() asm "b{00} PUSHSLICE";
+
 (int, int, int) request_loan_fee() {
     ( int mc_storage_fee, int storage_fee ) = loan_storage_fee();
 

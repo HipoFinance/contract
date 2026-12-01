@@ -361,6 +361,15 @@ set_borrower_fee#3b9a4c17
     new_borrower_fee:uint16
         = InternalMsgBody;
 
+// The flat fee per staked loan (at most 1,000 GRAM) and the address it is paid to, set together.
+// The recipient must be a basechain address other than the treasury. Snapshotted into each request
+// like borrower_fee. See docs/specs/2026-12-01-seat-fee.md.
+set_seat_fee#13d0fae9
+    query_id:uint64
+    seat_fee:Coins
+    recipient:MsgAddressInt
+        = InternalMsgBody;
+
 set_rounds_imbalance#1b4463b6
     query_id:uint64
     new_rounds_imbalance:uint8
@@ -665,6 +674,12 @@ take_borrower_fee#5e2d81f4
     query_id:uint64
         = InternalMsgBody;
 
+// Carries a loan's seat fee, in GRAM, to the seat fee recipient at loan recovery. Sent only when the
+// fee charged is non-zero, with ignore_errors; if it fails its value goes to the governor in take_profit.
+take_seat_fee#6ccb6f09
+    query_id:uint64
+        = InternalMsgBody;
+
 //
 // Staker Ops
 //
@@ -764,6 +779,7 @@ request#_
     stake_amount:Coins
     borrower_fee:uint16
     max_stake:Coins // absent on older requests, see above
+    seat_fee:Coins // absent on requests packed before the seat fee, which read as 0
     new_stake_msg:^NewStakeMsg
         = Request;
 
@@ -821,6 +837,10 @@ loan_config#_
     min_efficiency:uint24
     min_request_stake:uint32
     stake_cap_floor:uint32
+    // both absent on a config packed before the seat fee, which reads as no fee and recipient addr_none;
+    // every pack writes both. See docs/specs/2026-12-01-seat-fee.md.
+    seat_fee:Coins
+    seat_fee_recipient:MsgAddress
     loan_codes:^(Hashmap 32 ^Cell)
         = LoanConfig;
 

@@ -219,6 +219,31 @@ Three properties are worth knowing before changing anything near it:
   is no window in which no participation is mid-flight, so this had to be structural rather
   than a matter of timing the governance call.
 
+### The seat fee
+
+`seat_fee` is a flat amount in GRAM that a borrower pays once per staked loan, sent at recovery in a
+`take_seat_fee` message to `seat_fee_recipient`, a basechain address the governor sets together with
+the fee (`set_seat_fee`, at most `fee::max_seat_fee`, 1,000 GRAM). See
+`docs/specs/2026-12-01-seat-fee.md`.
+
+- **It is charged last.** At recovery the order is punishment, the pool, the burner, the seat fee,
+  then the borrower, and the fee is `min(collateral left, seat_fee)`. So `treasury_reward`,
+  `new_coins`, the exchange rate, the deposit price and the burn are exactly what they would be with
+  no fee, and the fee only ever takes what the borrower would otherwise get back.
+- **It is committed at request time and snapshotted.** `request_loan` requires collateral covering
+  `min_payment + burn floor + seat_fee + max punishment`, and copies the fee into the request, so
+  `set_seat_fee` never reprices a committed loan; a shrink after the soft close keeps the fee it
+  replaces. The decide-time accrual check does not include it: the pool needs no protection from a fee
+  charged after it.
+- **Every staked loan pays it**, including one whose stake the elector rejects, so that winning loans
+  with stakes the elector will refuse — blocking the pool from lending to others for a round — costs
+  the fee each time.
+- **Its delivery is Hipo's cost.** The send's forward fee comes out of the unreserved balance, i.e.
+  out of `take_profit`, not out of `reward` or the request fee. If the send fails (`ignore_errors`) or
+  the recipient is `addr_none`, the fee reaches the governor in `take_profit`.
+- **No migrator.** The two fields trail `loan_config` and are read only when present; a config packed
+  before them reads as no fee and recipient `addr_none`, and every setter writes them back.
+
 ## Deposit flow (`deposit_coins`)
 
 See `graphs/02.*`. The deposit fee is dynamic (`get_treasury_fees`); the deposited amount is
@@ -296,7 +321,7 @@ operations, each with a graph and a script in `scripts/`:
 
 - Governor handover is two-step with a 24-hour delay (`propose_governor` →
   `accept_governance`).
-- `set_stopped` halts new deposits; `set_governance_fee`, `set_borrower_fee`, `set_reward_share` and `set_rounds_imbalance` tune
+- `set_stopped` halts new deposits; `set_governance_fee`, `set_borrower_fee`, `set_seat_fee`, `set_reward_share` and `set_rounds_imbalance` tune
   economics. `set_reward_share` sets the borrower's contractual share of every loan's reward, and
   therefore the pool's floor; borrowers do not bid it.
 - Upgrades: `upgrade_code` for the treasury itself (see `scripts/upgrade_treasury.md` for
@@ -413,7 +438,7 @@ The treasury's persistent state is split three ways to keep gas low on hot paths
   `stopped` flag. Every transaction loads and stores it.
 - **The loan config** (`unpack_loan_config` / `pack_loan_config`), a ref in the root: the settings
   only the loan side reads — `governance_fee`, `borrower_fee`, `reward_share`, `rounds_imbalance`, the
-  three auction floors — and `loan_codes`. Only the lending handlers open it (`request_loan`, the
+  three auction floors, `seat_fee` and `seat_fee_recipient` — and `loan_codes`. Only the lending handlers open it (`request_loan`, the
   decide chain, `process_loan_requests`, stake recovery, `send_message_to_loan`), for one cell load
   each. Being a root field, it is written back by `recv_internal`'s trailing `save_data()`, so a setter
   cannot forget to persist it. A new loan-side field belongs here; the cell has about 880 bits and

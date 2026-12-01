@@ -97,6 +97,7 @@ const int op::set_governance_fee = 0x470fe5f6;
 const int op::set_borrower_fee = 0x3b9a4c17;
 const int op::set_reward_share = 0x5e2c7a08;
 const int op::set_auction_floors = 0x499d2e25;
+const int op::set_seat_fee = 0x13d0fae9;
 const int op::set_rounds_imbalance = 0x1b4463b6;
 const int op::set_deficit = 0x75be0d1a;
 const int op::send_message_to_loan = 0x0e93f65b;
@@ -150,6 +151,7 @@ const int op::request_rejected = 0xcd0f2116;
 const int op::loan_result = 0xfaaa8366;
 const int op::take_profit = 0x8b556813;
 const int op::take_borrower_fee = 0x5e2d81f4;
+const int op::take_seat_fee = 0x6ccb6f09;
 
 const int op::withdrawal_notification = 0xf0fa223b;
 
@@ -236,6 +238,10 @@ const int fee::new_stake_confirmation = 1000000000; ;; 1 GRAM
 ;; punished. Only ever charged while borrower_fee > 0, and always clamped to the funds the
 ;; borrower actually has left, so it can never drive the loan_result payout negative.
 const int fee::min_burn = 1000000000; ;; 1 GRAM
+;; The most set_seat_fee accepts. Far above any price a seat could fetch; its job is to catch a value
+;; sent in GRAM where nanoGRAM was meant (or the reverse), which would otherwise refuse every bid and
+;; leave the pool unlent for a round. See docs/specs/2026-12-01-seat-fee.md.
+const int fee::max_seat_fee = 1000000000000; ;; 1,000 GRAM
 
 ;; The auction floors' stakes are stored in whole GRAM; this turns them into nanoGRAM.
 const int one_gram = 1000000000;

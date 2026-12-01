@@ -329,7 +329,9 @@ describe('Stake Cap', () => {
         const participation = must(state.participations.get(roundSince))
         for (const dict of [participation.requests, participation.staked]) {
             for (const [key, request] of dict ?? []) {
+                // a request packed by the previous code has neither trailing field
                 delete request.maxStake
+                delete request.seatFee
                 dict?.set(key, request)
             }
         }

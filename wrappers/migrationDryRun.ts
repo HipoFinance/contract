@@ -115,6 +115,16 @@ async function snapshot(treasury: SandboxContract<Treasury>, code: Cell, data: C
         ['min_efficiency', floor(s.minEfficiency)],
         ['min_request_stake', floor(s.minRequestStake)],
         ['stake_cap_floor', floor(s.stakeCapFloor)],
+        // -1 / null from a treasury that predates the seat fee; 0 / none once upgraded, until set_seat_fee
+        ['seat_fee', s.seatFee === undefined || s.seatFee < 0n ? 'absent' : String(s.seatFee)],
+        [
+            'seat_fee_recipient',
+            s.seatFeeRecipient != null
+                ? s.seatFeeRecipient.toString()
+                : s.seatFee === undefined || s.seatFee < 0n
+                  ? 'absent'
+                  : 'none',
+        ],
         ['collection_codes', dictSize(s.collectionCodes)],
         ['bill_codes', dictSize(s.billCodes)],
         ['old_parents', dictSize(s.oldParents)],
@@ -136,6 +146,21 @@ async function snapshot(treasury: SandboxContract<Treasury>, code: Cell, data: C
             await treasury.getParticipation(round)
         } catch (e) {
             failures.push(`get_participation(${String(round)}) ${describeFailure(e)}`)
+        }
+        // And each stored request through the code's own unpack_request: get_participation returns the
+        // dicts raw, so a request layout the code cannot read would otherwise pass this rehearsal and
+        // throw later in a non-bounceable handler. get_loan_request finds the borrower in whichever
+        // dict holds it and unpacks the request to its end.
+        const borrowers = new Set<bigint>()
+        for (const dict of [participation.requests, participation.staked, participation.recovering]) {
+            for (const key of dict?.keys() ?? []) borrowers.add(key)
+        }
+        for (const borrower of borrowers) {
+            try {
+                await treasury.getLoanRequest(round, Address.parseRaw('0:' + borrower.toString(16).padStart(64, '0')))
+            } catch (e) {
+                failures.push(`get_loan_request(${String(round)}, ${borrower.toString(16).slice(0, 8)}…) ${describeFailure(e)}`)
+            }
         }
     }
 

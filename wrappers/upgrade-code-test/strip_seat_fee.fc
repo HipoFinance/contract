@@ -1,0 +1,186 @@
+#include "../../contracts/imports/stdlib.fc";
+
+;; The reverse of the seat fee release, kept ready for a rollback: an upgrade back to the code before it
+;; (e968bebe..., the release that prices deposits after the owing rounds settle) needs its storage layout,
+;; because that code reads both of these strictly, ending in end_parse():
+;;
+;;   1. loan_config: drops the trailing seat_fee:Coins and seat_fee_recipient:MsgAddress. The seat fee
+;;      release writes them on the first loan_config setter call after the upgrade (set_seat_fee or any
+;;      other), so a config may or may not carry them. recover_stake_result opens this cell and is
+;;      non-bounceable, so the old code meeting the new layout would leave every round in recovering.
+;;   2. Every stored request, in requests, rejected, accepted, accrued, staked and recovering of every
+;;      participation: drops the trailing seat_fee:Coins after max_stake. A request packed before the
+;;      seat fee release has none and is copied as it is; one packed before the stake cap release has no
+;;      max_stake either and is copied as it is.
+;;
+;; The root and the participation records keep their layout, pending_take included: the code this rolls
+;; back to has it. Seat fees owed by loans still in flight are forgiven by the rollback -- the old code
+;; has no seat fee -- and those borrowers get that part of their collateral back with their loan_result.
+;;
+;; The same three rules as every migrator, enforced by tests/TreasuryMigration.spec.ts: no COMMIT, no
+;; SETCODE, everything inlined so the compiled cell holds exactly method ids 0 and 0x6d67. It parses the
+;; layout by hand, since by the time it runs the treasury's load_data() is the old code's parser.
+;;
+;; Unlike the forward migrators it has no re-run guard that throws: storage in the old layout simply has
+;; no trailing fields to drop, so a second run, or a run against a treasury on which nothing ever wrote
+;; the seat fee fields, rewrites the same bytes. A strict guard would make the rollback impossible in
+;; exactly the case where no setter ran after the upgrade.
+
+slice strip_request(slice v) inline {
+    int min_payment = v~load_coins();
+    int borrower_reward_share = v~load_uint(16);
+    int loan_amount = v~load_coins();
+    int accrue_amount = v~load_coins();
+    int stake_amount = v~load_coins();
+    int request_fee = v~load_uint(16);
+    int capped? = v.slice_bits() > 0;
+    int max_stake = capped? ? v~load_coins() : 0;
+    if v.slice_bits() {
+        v~load_coins(); ;; seat_fee, dropped
+    }
+    cell new_stake_msg = v~load_ref();
+    v.end_parse();
+    builder b = begin_cell()
+        .store_coins(min_payment)
+        .store_uint(borrower_reward_share, 16)
+        .store_coins(loan_amount)
+        .store_coins(accrue_amount)
+        .store_coins(stake_amount)
+        .store_uint(request_fee, 16);
+    if capped? {
+        b = b.store_coins(max_stake);
+    }
+    return b.store_ref(new_stake_msg).end_cell().begin_parse();
+}
+
+cell strip_requests_256(cell dict) inline {
+    cell out = new_dict();
+    int k = -1;
+    do {
+        ( k, slice v, int f? ) = dict.udict_get_next?(256, k);
+        if f? {
+            out~udict_set(256, k, strip_request(v));
+        }
+    } until ~ f?;
+    return out;
+}
+
+;; accepted is keyed by room per GRAM of loan (uint160) then the borrower's address (uint256): 416 bits,
+;; past the 256 the integer-key dictionary instructions allow, so it is walked with slice keys, taking the
+;; smallest entry out until none is left, the way decide_loan_requests consumes it.
+cell strip_requests_416(cell dict) inline {
+    cell out = new_dict();
+    int f? = true;
+    while f? {
+        ( slice key, slice v, f? ) = dict~dict_delete_get_min?(416);
+        if f? {
+            out~dict_set(416, key, strip_request(v));
+        }
+    }
+    return out;
+}
+
+() migrate() impure method_id(0x6d67) {
+    slice root = get_data().begin_parse();
+    int total_coins = root~load_coins();
+    int total_tokens = root~load_coins();
+    int total_staking = root~load_coins();
+    int total_unstaking = root~load_coins();
+    int total_borrowers_stake = root~load_coins();
+    int total_request_fees = root~load_coins();
+    int deficit = root~load_coins();
+    slice parent = root~load_msg_addr();
+    cell participations = root~load_dict();
+    int stopped? = root~load_int(1);
+    cell loan_config = root~load_ref();
+    cell extension = root~load_ref();
+    root.end_parse();
+
+    slice c = loan_config.begin_parse();
+    int governance_fee = c~load_uint(16);
+    int borrower_fee = c~load_uint(16);
+    int reward_share = c~load_uint(16);
+    int rounds_imbalance = c~load_uint(8);
+    int auction_floors = c~load_uint(24 + 32 + 32);
+    if c.slice_bits() {
+        c~load_coins(); ;; seat_fee, dropped
+        c~load_msg_addr(); ;; seat_fee_recipient, dropped
+    }
+    cell loan_codes = c~load_ref();
+    c.end_parse();
+    cell old_loan_config = begin_cell()
+        .store_uint(governance_fee, 16)
+        .store_uint(borrower_fee, 16)
+        .store_uint(reward_share, 16)
+        .store_uint(rounds_imbalance, 8)
+        .store_uint(auction_floors, 24 + 32 + 32)
+        .store_ref(loan_codes)
+        .end_cell();
+
+    cell old_participations = new_dict();
+    int k = -1;
+    do {
+        ( k, slice v, int f? ) = participations.udict_get_next?(32, k);
+        if f? {
+            int state = v~load_uint(4);
+            int size = v~load_uint(16);
+            cell sorted = v~load_dict();
+            cell requests = v~load_dict();
+            cell rejected = v~load_dict();
+            cell accepted = v~load_dict();
+            cell accrued = v~load_dict();
+            cell staked = v~load_dict();
+            cell recovering = v~load_dict();
+            int total_staked = v~load_coins();
+            int total_recovered = v~load_coins();
+            int current_vset_hash = v~load_uint(256);
+            int stake_held_for = v~load_uint(32);
+            int stake_held_until = v~load_uint(32);
+            int pending? = v.slice_bits() > 0;
+            int pending_take = pending? ? v~load_coins() : 0;
+            v.end_parse();
+
+            builder record = begin_cell()
+                .store_uint(state, 4)
+                .store_uint(size, 16)
+                .store_dict(sorted)
+                .store_dict(strip_requests_256(requests))
+                .store_dict(strip_requests_256(rejected))
+                .store_dict(strip_requests_416(accepted))
+                .store_dict(strip_requests_256(accrued))
+                .store_dict(strip_requests_256(staked))
+                .store_dict(strip_requests_256(recovering))
+                .store_coins(total_staked)
+                .store_coins(total_recovered)
+                .store_uint(current_vset_hash, 256)
+                .store_uint(stake_held_for, 32)
+                .store_uint(stake_held_until, 32);
+            if pending? {
+                record = record.store_coins(pending_take);
+            }
+            old_participations~udict_set_builder(32, k, record);
+        }
+    } until ~ f?;
+
+    begin_cell()
+        .store_coins(total_coins)
+        .store_coins(total_tokens)
+        .store_coins(total_staking)
+        .store_coins(total_unstaking)
+        .store_coins(total_borrowers_stake)
+        .store_coins(total_request_fees)
+        .store_coins(deficit)
+        .store_slice(parent)
+        .store_dict(old_participations)
+        .store_int(stopped?, 1)
+        .store_ref(old_loan_config)
+        .store_ref(extension)
+        .end_cell()
+        .set_data();
+}
+
+;; A migrator is never deployed and never receives a message. This exists only because a compiled
+;; contract needs an entry point, and it is the other half of the two-method-id rule above.
+() recv_internal(cell in_msg_full, slice in_msg_body) impure {
+    throw(0xffff);
+}

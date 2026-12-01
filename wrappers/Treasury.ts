@@ -71,6 +71,12 @@ export interface Request {
      * field existed, which the treasury reads as uncapped; leave it out here to build such a request.
      */
     maxStake?: bigint
+    /**
+     * The seat fee snapshotted when the request was made, charged once if the loan is staked. Absent on a
+     * request packed before the field existed, which the treasury reads as no fee; leave it out here to
+     * build such a request. See docs/specs/2026-12-01-seat-fee.md.
+     */
+    seatFee?: bigint
     newStakeMsg: Cell
 }
 
@@ -212,6 +218,14 @@ export interface TreasuryConfig {
     minEfficiency?: bigint
     minRequestStake?: bigint
     stakeCapFloor?: bigint
+    /**
+     * The flat fee per staked loan and the address it is sent to, both set by `set_seat_fee`. Appended to
+     * `get_treasury_state` (indices 31-32); see docs/specs/2026-12-01-seat-fee.md. In a config, leave both
+     * out to build a loan_config packed before the fields existed (it reads as no fee, recipient none).
+     * Read from a treasury that predates them, `seatFee` is -1 and `seatFeeRecipient` null.
+     */
+    seatFee?: bigint
+    seatFeeRecipient?: Address | null
 }
 
 /** `get_treasury_state`'s tuple: the stored fields, and the instant-mint slot it keeps for positional readers. */
@@ -244,7 +258,12 @@ export function treasuryConfigToCell(config: TreasuryConfig): Cell {
         .storeUint(config.minEfficiency ?? 0n, 24)
         .storeUint(config.minRequestStake ?? 0n, 32)
         .storeUint(config.stakeCapFloor ?? 0n, 32)
-        .storeRef(beginCell().storeDictDirect(config.loanCodes))
+    // -1 is what getTreasuryState reads from a treasury that predates the seat fee: write that back in
+    // the old layout, as it was, rather than throw on a negative coins value
+    if (config.seatFee !== undefined && config.seatFee >= 0n) {
+        loanConfig.storeCoins(config.seatFee).storeAddress(config.seatFeeRecipient ?? null)
+    }
+    loanConfig.storeRef(beginCell().storeDictDirect(config.loanCodes))
     return beginCell()
         .storeCoins(config.totalCoins)
         .storeCoins(config.totalTokens)
@@ -288,8 +307,11 @@ export const requestDictionaryValue: DictionaryValue<Request> = {
             .storeCoins(src.accrueAmount)
             .storeCoins(src.stakeAmount)
             .storeUint(src.requestFee, 16)
-        if (src.maxStake !== undefined) {
-            builder.storeCoins(src.maxStake)
+        if (src.maxStake !== undefined || src.seatFee !== undefined) {
+            builder.storeCoins(src.maxStake ?? 0n)
+        }
+        if (src.seatFee !== undefined) {
+            builder.storeCoins(src.seatFee)
         }
         builder.storeRef(src.newStakeMsg)
     },
@@ -305,6 +327,9 @@ export const requestDictionaryValue: DictionaryValue<Request> = {
         }
         if (src.remainingBits > 0) {
             request.maxStake = src.loadCoins()
+        }
+        if (src.remainingBits > 0) {
+            request.seatFee = src.loadCoins()
         }
         request.newStakeMsg = src.loadRef()
         return request
@@ -715,6 +740,35 @@ export class Treasury implements Contract {
                 .storeUint(opts.minEfficiency, 24)
                 .storeUint(opts.minRequestStake, 32)
                 .storeUint(opts.stakeCapFloor, 32)
+                .endCell(),
+        })
+    }
+
+    /**
+     * Sets the flat fee per staked loan (nanoGRAM, at most 1,000 GRAM) and the basechain address it is
+     * sent to, together. Requests snapshot the fee when made, so this never reprices a committed loan.
+     */
+    async sendSetSeatFee(
+        provider: ContractProvider,
+        via: Sender,
+        opts: {
+            value: bigint | string
+            bounce?: boolean
+            sendMode?: SendMode
+            queryId?: bigint
+            seatFee: bigint
+            recipient: Address
+        },
+    ) {
+        await this.sendMessage(provider, via, {
+            value: opts.value,
+            bounce: opts.bounce,
+            sendMode: opts.sendMode,
+            body: beginCell()
+                .storeUint(op.setSeatFee, 32)
+                .storeUint(opts.queryId ?? 0, 64)
+                .storeCoins(opts.seatFee)
+                .storeAddress(opts.recipient)
                 .endCell(),
         })
     }
@@ -1259,6 +1313,12 @@ export class Treasury implements Contract {
             minEfficiency: stack.remaining > 0 ? stack.readBigNumber() : -1n,
             minRequestStake: stack.remaining > 0 ? stack.readBigNumber() : -1n,
             stakeCapFloor: stack.remaining > 0 ? stack.readBigNumber() : -1n,
+            // Appended by 2026-12-01-seat-fee. A treasury that has not been upgraded yet returns 31
+            // values, and these read -1 / null -- ABSENT, which no upgraded treasury returns (it reads
+            // 0 and addr_none until set_seat_fee runs). Delete the branch once mainnet is upgraded:
+            // showState and the dry run both read the OLD contract before it.
+            seatFee: stack.remaining > 0 ? stack.readBigNumber() : -1n,
+            seatFeeRecipient: stack.remaining > 0 ? stack.readAddressOpt() : null,
         }
     }
 

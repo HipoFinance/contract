@@ -68,6 +68,7 @@ export const op = {
     requestLoan: 0x36335da9,
     setRewardShare: 0x5e2c7a08,
     setAuctionFloors: 0x499d2e25,
+    setSeatFee: 0x13d0fae9,
     participateInElection: 0x574a297b,
     decideLoanRequests: 0x6a31d344,
     processLoanRequests: 0x071d07cc,
@@ -136,6 +137,7 @@ export const op = {
     loanResult: 0xfaaa8366,
     takeProfit: 0x8b556813,
     takeBorrowerFee: 0x5e2d81f4,
+    takeSeatFee: 0x6ccb6f09,
 
     withdrawalNotification: 0xf0fa223b,
 
