@@ -512,6 +512,14 @@ export class Treasury implements Contract {
              * or 0 for no cap. Required, as it is on the wire.
              */
             maxStake: bigint | string
+            /**
+             * The seat fee this request agrees to (docs/specs/2026-12-02-explicit-seat-fee.md): it must
+             * equal what the treasury will store -- get_treasury_state index 31 for a new bid or a
+             * revision before the close, the request's own snapshot (getLoanRequest) for a shrink after
+             * it -- or the bid is refused with exit 112. Left out, the body states 0, which is also what
+             * the code before the seat fee release accepts; send it only when the expected fee is not 0.
+             */
+            seatFee?: bigint | string
             newStakeMsg: Cell
         },
     ) {
@@ -522,7 +530,10 @@ export class Treasury implements Contract {
             .storeCoins(tonValue(opts.loanAmount))
             .storeCoins(tonValue(opts.minPayment))
             .storeCoins(tonValue(opts.maxStake))
-            .storeRef(opts.newStakeMsg)
+        if (opts.seatFee !== undefined) {
+            body.storeCoins(tonValue(opts.seatFee))
+        }
+        body.storeRef(opts.newStakeMsg)
         await this.sendMessage(provider, via, {
             value: opts.value,
             bounce: opts.bounce,

@@ -12,6 +12,8 @@ export const err = {
     invalidParameters: 109,
     depositTooSmall: 110,
     decidingLoans: 111,
+    seatFeeMismatch: 112,
+    seatFeeChangeWindow: 113,
 
     notAcceptingLoanRequests: 201,
     unableToParticipate: 202,

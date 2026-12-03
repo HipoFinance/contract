@@ -244,8 +244,9 @@ new_stake_msg#_
 // borrower_reward_share is GONE from this message. It is set by the protocol -- read it from
 // get_treasury_state -- and snapshotted into the request, because a bid that chose it could set it to
 // 65535 and pay stakers nothing. BREAKING: an old-format request carries 16 bits of share before its
-// ref, which end_parse rejects. request_loan is bounceable, so the collateral returns and nothing is
-// lost, but the request does not land. See docs/specs/2026-09-19-protocol-set-reward-share.md.
+// ref, which the parse rejects for all but 512 share values (see seat_fee below). request_loan is
+// bounceable, so the collateral returns and nothing is lost, but the request does not land. See
+// docs/specs/2026-09-19-protocol-set-reward-share.md.
 //
 // max_stake is REQUIRED since the stake-cap release, 0 for no cap. It caps loan + accrue + collateral,
 // where collateral is everything sent less the request fee, own stake included: accrual stops there,
@@ -256,12 +257,20 @@ new_stake_msg#_
 // body without it has no bits left for it and is refused and bounced. The treasury code before this
 // release refuses a body WITH it, so senders switch on the treasury's code hash. See
 // docs/specs/2026-09-26-request-stake-cap.md.
+//
+// seat_fee is OPTIONAL and trailing (the seat fee release): the seat fee the borrower agrees to,
+// absent read as 0. It must equal the fee the request will store -- get_treasury_state index 31 for a
+// new bid or a revision before the close, the request's own snapshot (get_loan_request) for a shrink
+// after it -- or the bid is refused with exit 112 and bounced. Send it only when that fee is not 0: the
+// code before this release refuses a body with it. With this tail, 512 of the 65,536 pre-September
+// 16-bit-share bodies parse (an accepted residual). See docs/specs/2026-12-02-explicit-seat-fee.md.
 request_loan#36335da9
     query_id:uint64
     round_since:uint32
     loan_amount:Coins
     min_payment:Coins
     max_stake:Coins
+    seat_fee:Coins          // optional: may be absent, read as 0
     new_stake_msg:^NewStakeMsg
         = InternalMsgBody;
 

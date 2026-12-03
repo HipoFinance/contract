@@ -126,6 +126,12 @@ describe('Seat Fee Rollback', () => {
     // Under the seat fee code: a 16 GRAM seat fee, and one loan staked with it snapshotted.
     async function stakeWithSeatFee() {
         const recipient = await blockchain.treasury('seat-fee-recipient')
+        // the fee changes only in the fee-change window: for the call, the round get_times names has
+        // reached participate_since with no participation (docs/specs/2026-12-02-explicit-seat-fee.md)
+        const t0 = await treasury.getTimes()
+        const now0 = BigInt(Math.floor(Date.now() / 1000))
+        const gap = t0.nextRoundSince - t0.participateSince
+        setConfig(blockchain, config.currentValidators, createVset(now0 + gap - 65536n, now0 + gap))
         await treasury.sendSetSeatFee(governor.getSender(), {
             value: '0.1',
             seatFee: toNano('16'),
@@ -158,6 +164,7 @@ describe('Seat Fee Rollback', () => {
             loanAmount: '300000',
             minPayment: '50',
             maxStake: '0',
+            seatFee: toNano('16'),
             newStakeMsg: await createNewStakeMsg(loan.address, until1),
         })
         const since2 = BigInt(Math.floor(Date.now() / 1000)) - times.participateSince + times.currentRoundSince

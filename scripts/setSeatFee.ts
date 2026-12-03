@@ -90,9 +90,40 @@ export async function run(provider: NetworkProvider) {
         console.info()
         console.info(
             '  %s',
-            c.yellowBold('This ENABLES the seat fee. Bids that do not cover it are refused from now on.'),
+            c.yellowBold(
+                'This ENABLES the seat fee. Bids that do not state it (exit 112) or cover it are refused from now on.',
+            ),
         )
         console.info('  %s', c.grey('Make sure borrowers were told and fleet-borrower adds the fee to its collateral.'))
+    }
+
+    // The treasury takes a change of the fee only in the fee-change window, while no normal bid can land
+    // for the round open for bids (docs/specs/2026-12-02-explicit-seat-fee.md); outside it, the call
+    // bounces with exit 113. A recipient-only change is taken at any time.
+    if (next !== state.seatFee) {
+        const times = await treasury.getTimes()
+        const auction = await treasury.getAuctionClose(times.nextRoundSince)
+        // status 2: past open; 1: open, window from its close; 0: no bids yet, window from participate_since
+        const opensAt = auction.status === 2n ? 0n : auction.status === 1n ? auction.close : times.participateSince
+        const now = BigInt(Math.floor(Date.now() / 1000))
+        const at = (t: bigint) => new Date(Number(t) * 1000).toISOString().replace('.000Z', ' UTC')
+        console.info()
+        if (now < opensAt) {
+            ui.write(
+                c.red(
+                    `Outside the fee-change window: bids are open for round ${times.nextRoundSince.toString()}. The window opens at ` +
+                        `${at(opensAt)} and lasts until the round starts at ${at(times.nextRoundSince)}. Nothing was sent.`,
+                ),
+            )
+            return
+        }
+        console.info(
+            '  %s',
+            c.grey(
+                `Fee-change window open until ${at(times.nextRoundSince)}. A multisig transaction must execute ` +
+                    'before then, or the treasury refuses it (exit 113) and it has to be sent again.',
+            ),
+        )
     }
 
     console.info()

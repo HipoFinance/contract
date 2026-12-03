@@ -834,17 +834,26 @@ cell find_code(cell dict, int round_since) inline {
     ;; sort key already orders correctly. See docs/specs/2026-09-19-protocol-set-reward-share.md.
     ;;
     ;; A request in the old format carries 16 bits of share before its ref. Refs are counted apart
-    ;; from bits, so load_ref still succeeds and end_parse throws on the leftover; request_loan is
-    ;; bounceable, so the collateral comes straight back and the sender finds out at once. That is the
-    ;; same choice made when the field widened from uint8 to uint16: a loud failure over a silent
-    ;; compatibility tail, because the silent alternative would misread a bid.
+    ;; from bits, so load_ref still succeeds and the parse below fails for almost every share value;
+    ;; request_loan is bounceable, so the collateral comes straight back and the sender finds out at
+    ;; once. That is the same choice made when the field widened from uint8 to uint16: a loud failure
+    ;; over a silent compatibility tail, because the silent alternative would misread a bid. (Since the
+    ;; optional seat fee field, 512 of the 65,536 share values parse; see below.)
     int borrower_reward_share = reward_share;
-    ;; max_stake is required, 0 for no cap: one shape of this message for every decoder. Both older
-    ;; formats fail loudly and bounce the collateral: the one before this field has no bits left, so
-    ;; load_coins throws, and the one with 16 bits of share cannot be a whole coins field followed by
-    ;; nothing (a 4-bit length of 0 leaves 12 bits, of 1 leaves 4, of more underflows), so end_parse
-    ;; throws. See docs/specs/2026-09-26-request-stake-cap.md.
+    ;; max_stake is required, 0 for no cap: one shape of this message for every decoder. The format
+    ;; before this field has no bits left, so load_coins throws and the collateral bounces. See
+    ;; docs/specs/2026-09-26-request-stake-cap.md.
     int max_stake = s~load_coins();
+    ;; The seat fee the borrower agrees to, optional and trailing: a body without it states 0. It must
+    ;; equal the fee this request will store, checked below, so a borrower is never charged a fee it
+    ;; did not write, and a fee it did not expect is refused with its own code instead of a shortfall.
+    ;; Optional so that nobody breaks while the fee is 0; once it is not, a body without it is refused.
+    ;; With this tail, 512 of the 65,536 pre-September 16-bit-share bodies parse (0x0100-0x01FF as
+    ;; max_stake 0 and a stated fee of 0-255 nanoGRAM, 0x1XY0 as max_stake XY nanoGRAM and fee 0);
+    ;; loan_amount and min_payment still read right, such software has been refused since 2026-09-26,
+    ;; and none of them pass once the fee is 256 nanoGRAM or more. Accepted as a residual. See
+    ;; docs/specs/2026-12-02-explicit-seat-fee.md.
+    int stated_seat_fee = s.slice_bits() ? s~load_coins() : 0;
     cell new_stake_msg = s~load_ref();
     s.end_parse();
     check_new_stake_msg(new_stake_msg.begin_parse());
@@ -933,6 +942,10 @@ cell find_code(cell dict, int round_since) inline {
         ;; set here, before the collateral check below, so the check and the stored request agree
         seat_fee = old_seat_fee;
     }
+    ;; The fee stated must be the fee stored: the config's for a new bid or a revision before the
+    ;; close, the old snapshot for a shrink after it. Before every collateral check, so a bid with a
+    ;; wrong fee is told so even when its collateral is short too.
+    throw_unless(err::seat_fee_mismatch, stated_seat_fee == seat_fee);
     ( int total_fee, _, _ ) = request_loan_fee();
     int incoming_ton = get_incoming_value().pair_first();
     int stake_amount = incoming_ton - total_fee + old_stake_amount;
@@ -2178,6 +2191,25 @@ cell find_code(cell dict, int round_since) inline {
     );
 }
 
+;; Whether no normal (non-shrink) bid can land for the open round, the one get_times names: its
+;; participation is past open (request_loan refuses every bid), or it is open and its close has passed
+;; (only shrinks land, stating their snapshot), or it has none yet and participate_since has passed (a
+;; first bid lands until then: the soft close applies only to a round with a participation). The same
+;; cases as get_auction_close, except the last. It opens by participate_since at the latest, since an
+;; extension never passes it, and stays open until the round starts.
+int seat_fee_change_window?() inline {
+    ( _, int participate_since, _, int next_round_since, _, _ ) = get_times();
+    ( slice ps, int f? ) = participations.udict_get?(32, next_round_since);
+    ifnot f? {
+        return now() >= participate_since;
+    }
+    ( int state, _, _, _, _, _, _, _, _, _, _, _, _, int auction_close, _ ) = unpack_participation(ps);
+    if state != participation::open {
+        return true;
+    }
+    return now() >= max(participate_since - auction::base_close_before, auction_close);
+}
+
 ;; The flat fee a borrower pays per staked loan, and where it goes. Like borrower_fee it is
 ;; snapshotted into each request, so a change here never reprices a loan already committed; the
 ;; recipient is read at recovery. Refused: a recipient that is not a standard basechain address, or
@@ -2192,12 +2224,19 @@ cell find_code(cell dict, int round_since) inline {
     ) = unpack_loan_config();
 
     int query_id = s~load_uint(64);
+    int old_seat_fee = seat_fee;
     seat_fee = s~load_coins();
     slice recipient = s~load_msg_addr();
     s.end_parse();
 
     throw_unless(err::access_denied, equal_slice_bits(src, governor));
     throw_unless(err::invalid_parameters, seat_fee <= fee::max_seat_fee);
+    ;; The fee's value changes only while no normal bid can land for the open round, so a bid stating
+    ;; the old fee is never refused with err::seat_fee_mismatch while bidding is open. A change of the
+    ;; recipient alone is allowed at any time. See docs/specs/2026-12-02-explicit-seat-fee.md.
+    if seat_fee != old_seat_fee {
+        throw_unless(err::seat_fee_change_window, seat_fee_change_window?());
+    }
     ;; addr_std$10; checked before parse_std_addr, which would throw a less useful error on anything else
     throw_unless(err::invalid_parameters, recipient.preload_uint(2) == 2);
     ( int recipient_wc, int recipient_addr ) = parse_std_addr(recipient);

@@ -1,10 +1,11 @@
 import { compile } from '@ton/blueprint'
 import { Blockchain, BlockchainTransaction, SandboxContract, TreasuryContract, createShardAccount } from '@ton/sandbox'
-import { Address, Cell, Dictionary, toNano } from '@ton/core'
+import { Address, Builder, Cell, Dictionary, beginCell, toNano } from '@ton/core'
 import { bodyOp, createNewStakeMsg, createVset, getElector, setConfig, updateFeeConfig } from './helper'
 import { config, err, op } from '../wrappers/common'
 import { Loan } from '../wrappers/Loan'
 import {
+    ParticipationState,
     Treasury,
     TreasuryFees,
     emptyDictionaryValue,
@@ -141,12 +142,27 @@ describe('Seat Fee', () => {
         return total
     }
 
+    // A fee change is taken only in the fee-change window (docs/specs/2026-12-02-explicit-seat-fee.md).
+    // The sandbox clock cannot go back, so the helper opens the window through the config instead: for
+    // the call, the current validator set ends so that participate_since of the round it names is now,
+    // with no participation for that round. The config is put back after. Tests of the window itself
+    // call sendSetSeatFee directly.
     async function setSeatFee(e: Env, seatFee: bigint, recipient?: Address) {
-        return e.treasury.sendSetSeatFee(e.governor.getSender(), {
-            value: '0.1',
-            seatFee,
-            recipient: recipient ?? e.recipient.address,
-        })
+        const saved = e.blockchain.config
+        const times = await e.treasury.getTimes()
+        const gap = times.nextRoundSince - times.participateSince
+        const now = BigInt(e.blockchain.now ?? Math.floor(Date.now() / 1000))
+        const electedFor = times.nextRoundSince - times.currentRoundSince
+        setConfig(e.blockchain, config.currentValidators, createVset(now + gap - electedFor, now + gap))
+        try {
+            return await e.treasury.sendSetSeatFee(e.governor.getSender(), {
+                value: '0.1',
+                seatFee,
+                recipient: recipient ?? e.recipient.address,
+            })
+        } finally {
+            e.blockchain.setConfig(saved)
+        }
     }
 
     // Drives one loan from request to recovery. `credit` adjusts what the elector pays back on top of the
@@ -205,14 +221,24 @@ describe('Seat Fee', () => {
             loanAmount: '300000',
             minPayment,
             maxStake: '0',
+            seatFee: seatFee > 0n ? seatFee : undefined,
             newStakeMsg,
         })
-
-        if (opts.changeSeatFeeTo != null) await setSeatFee(e, opts.changeSeatFeeTo)
 
         const since2 = BigInt(Math.floor(Date.now() / 1000)) - times.participateSince + times.currentRoundSince
         setConfig(blockchain, config.currentValidators, createVset(since2, since2 + electedFor))
         setConfig(blockchain, config.nextValidators, null)
+
+        // config 34 now names the round after the staked one, whose participate_since is now and which has
+        // no bids: the fee-change window's third case
+        if (opts.changeSeatFeeTo != null) {
+            const change = await treasury.sendSetSeatFee(e.governor.getSender(), {
+                value: '0.1',
+                seatFee: opts.changeSeatFeeTo,
+                recipient: e.recipient.address,
+            })
+            expect(change.transactions).toHaveTransaction({ to: treasury.address, success: true })
+        }
         const participateResult = await treasury.sendParticipateInElection({ roundSince: until1 })
 
         if (opts.rejectedStake) {
@@ -399,6 +425,7 @@ describe('Seat Fee', () => {
             loanAmount,
             minPayment: m,
             maxStake: 0n,
+            seatFee: F,
             newStakeMsg: await createNewStakeMsg(await treasury.getLoanAddress(short.address, until), until),
         })
         expect(r1.transactions).toHaveTransaction({
@@ -415,6 +442,7 @@ describe('Seat Fee', () => {
             loanAmount,
             minPayment: m,
             maxStake: 0n,
+            seatFee: F,
             newStakeMsg: await createNewStakeMsg(await treasury.getLoanAddress(enough.address, until), until),
         })
         expect(r2.transactions).toHaveTransaction({ from: enough.address, to: treasury.address, success: true })
@@ -489,8 +517,101 @@ describe('Seat Fee', () => {
         expect(round.seat).toEqual(toNano('5'))
     })
 
-    it('should give a revision before the close the new fee, and keep the old fee on a shrink after it', async () => {
-        const { blockchain, treasury, fees } = env
+    it('should keep the fee-change window shut until participate_since while a round has no bids', async () => {
+        const { blockchain, treasury, fees, governor } = env
+        blockchain.now = Math.floor(Date.now() / 1000)
+        const times = await treasury.getTimes()
+        const electedFor = times.nextRoundSince - times.currentRoundSince
+        setConfig(
+            blockchain,
+            config.currentValidators,
+            createVset(BigInt(blockchain.now), BigInt(blockchain.now) + electedFor),
+        )
+        const staker = await blockchain.treasury('staker')
+        await treasury.sendDepositCoins(staker.getSender(), { value: toNano('700000') + fees.depositCoinsFee })
+        const round = (await treasury.getTimes()).nextRoundSince
+        const participateSince = Number((await treasury.getTimes()).participateSince)
+
+        // past the base close but before participate_since, with no bids: a first bid can still land, so
+        // the fee cannot change
+        blockchain.now = participateSince - 100
+        const early = await treasury.sendSetSeatFee(governor.getSender(), {
+            value: '0.1',
+            seatFee: toNano('20'),
+            recipient: env.recipient.address,
+        })
+        expect(early.transactions).toHaveTransaction({ to: treasury.address, exitCode: err.seatFeeChangeWindow })
+        expect((await treasury.getTreasuryState()).seatFee).toEqual(0n)
+        const borrower = await blockchain.treasury('borrower')
+        const first = await treasury.sendRequestLoan(borrower.getSender(), {
+            value: toNano('1000') + fees.requestLoanFee,
+            roundSince: round,
+            loanAmount: '300000',
+            minPayment: '600',
+            maxStake: '0',
+            newStakeMsg: await createNewStakeMsg(await treasury.getLoanAddress(borrower.address, round), round),
+        })
+        expect(first.transactions).toHaveTransaction({ from: borrower.address, to: treasury.address, success: true })
+    })
+
+    it('should open the fee-change window once the round is past open, whatever its close slot holds', async () => {
+        const { blockchain, treasury, fees, governor } = env
+        blockchain.now = Math.floor(Date.now() / 1000)
+        const times = await treasury.getTimes()
+        const electedFor = times.nextRoundSince - times.currentRoundSince
+        setConfig(
+            blockchain,
+            config.currentValidators,
+            createVset(BigInt(blockchain.now), BigInt(blockchain.now) + electedFor),
+        )
+        const staker = await blockchain.treasury('staker')
+        await treasury.sendDepositCoins(staker.getSender(), { value: toNano('700000') + fees.depositCoinsFee })
+        const round = (await treasury.getTimes()).nextRoundSince
+        const borrower = await blockchain.treasury('borrower')
+        const firstBid = await treasury.sendRequestLoan(borrower.getSender(), {
+            value: toNano('1000') + fees.requestLoanFee,
+            roundSince: round,
+            loanAmount: '300000',
+            minPayment: '600',
+            maxStake: '0',
+            newStakeMsg: await createNewStakeMsg(await treasury.getLoanAddress(borrower.address, round), round),
+        })
+        expect(firstBid.transactions).toHaveTransaction({ from: borrower.address, to: treasury.address, success: true })
+        const change = () =>
+            treasury.sendSetSeatFee(governor.getSender(), {
+                value: '0.1',
+                seatFee: toNano('20'),
+                recipient: env.recipient.address,
+            })
+        // open and before its close: refused
+        const whileOpen = await change()
+        expect(whileOpen.transactions).toHaveTransaction({ to: treasury.address, exitCode: err.seatFeeChangeWindow })
+
+        // the same round past open, its close slot holding a stake_held_until far ahead, as distribute
+        // leaves it: get_times still names this round, and no bid can land, so the window is open
+        const state = await treasury.getTreasuryState()
+        const participation = state.participations.get(round) ?? {}
+        participation.state = ParticipationState.Staked
+        participation.stakeHeldUntil = round + 2n * electedFor
+        state.participations.set(round, participation)
+        const balance = (await blockchain.getContract(treasury.address)).balance
+        await blockchain.setShardAccount(
+            treasury.address,
+            createShardAccount({
+                workchain: 0,
+                address: treasury.address,
+                code: treasuryCode,
+                data: treasuryConfigToCell(state),
+                balance,
+            }),
+        )
+        const pastOpen = await change()
+        expect(pastOpen.transactions).toHaveTransaction({ to: treasury.address, success: true })
+        expect((await treasury.getTreasuryState()).seatFee).toEqual(toNano('20'))
+    })
+
+    it('should take only the stated fee, change the fee only in its window, and keep the snapshot on a shrink', async () => {
+        const { blockchain, treasury, fees, governor } = env
         blockchain.now = Math.floor(Date.now() / 1000)
         const times = await treasury.getTimes()
         const electedFor = times.nextRoundSince - times.currentRoundSince
@@ -500,9 +621,11 @@ describe('Seat Fee', () => {
         const staker = await blockchain.treasury('staker')
         await treasury.sendDepositCoins(staker.getSender(), { value: toNano('700000') + fees.depositCoinsFee })
         const round = (await treasury.getTimes()).nextRoundSince
-        const close = Number((await treasury.getTimes()).participateSince) - 4 * 3600
+        const participateSince = Number((await treasury.getTimes()).participateSince)
+        const close = participateSince - 4 * 3600
+        expect(close).toBeGreaterThan(blockchain.now)
 
-        const bid = async (name: string, loan: string, pay: string, collateral: bigint) => {
+        const bid = async (name: string, loan: string, pay: string, collateral: bigint, seatFee?: bigint) => {
             const borrower = await blockchain.treasury(name)
             const loanAddress = await treasury.getLoanAddress(borrower.address, round)
             const result = await treasury.sendRequestLoan(borrower.getSender(), {
@@ -511,32 +634,162 @@ describe('Seat Fee', () => {
                 loanAmount: loan,
                 minPayment: pay,
                 maxStake: '0',
+                seatFee,
                 newStakeMsg: await createNewStakeMsg(loanAddress, round),
             })
-            const stored = (await treasury.getParticipation(round)).requests?.get(id(borrower.address))
+            // get_participation fails for a round nobody has bid in yet
+            const participation = await treasury.getParticipation(round).catch(() => undefined)
+            const stored = participation?.requests?.get(id(borrower.address))
             return { result, stored, borrower }
         }
+        const change = (seatFee: bigint, to = env.recipient.address) =>
+            treasury.sendSetSeatFee(governor.getSender(), { value: '0.1', seatFee, recipient: to })
 
+        // no participation yet, before participate_since: a first bid could still land, so no change
+        const early = await change(toNano('5'))
+        expect(early.transactions).toHaveTransaction({
+            to: treasury.address,
+            success: false,
+            exitCode: err.seatFeeChangeWindow,
+        })
+        expect((await treasury.getTreasuryState()).seatFee).toEqual(0n)
         await setSeatFee(env, toNano('5'))
-        const first = await bid('reviser', '300000', '600', toNano('1000'))
+        expect((await treasury.getTreasuryState()).seatFee).toEqual(toNano('5'))
+
+        // a bid that does not state the fee it will be charged is refused with its own code
+        for (const stated of [undefined, 0n, toNano('5') - 1n, toNano('5') + 1n]) {
+            const wrong = await bid('wrong', '300000', '600', toNano('1000'), stated)
+            expect(wrong.result.transactions).toHaveTransaction({
+                to: treasury.address,
+                success: false,
+                exitCode: err.seatFeeMismatch,
+            })
+            expect(wrong.stored).toBeUndefined()
+        }
+        // with too little collateral as well, the fee's code comes first
+        const both = await bid('both', '300000', '600', toNano('10'), toNano('4'))
+        expect(both.result.transactions).toHaveTransaction({ to: treasury.address, exitCode: err.seatFeeMismatch })
+        // and before the min_stake check too: a 1 GRAM loan with a wrong fee gets 112, not 102
+        const tiny = await bid('tiny', '1', '0.001', toNano('10'), toNano('4'))
+        expect(tiny.result.transactions).toHaveTransaction({ to: treasury.address, exitCode: err.seatFeeMismatch })
+
+        const first = await bid('reviser', '300000', '600', toNano('1000'), toNano('5'))
         expect(first.stored?.seatFee).toEqual(toNano('5'))
         // a better price than the reviser, so the shrink below never moves past another standing bid
-        const shrinker = await bid('shrinker', '400000', '900', toNano('1500'))
+        const shrinker = await bid('shrinker', '400000', '900', toNano('1500'), toNano('5'))
         expect(shrinker.stored?.seatFee).toEqual(toNano('5'))
 
-        await setSeatFee(env, toNano('50'))
-        // before the close a revision is an ordinary replacement: it takes the fee in force now
-        const revised = await bid('reviser', '300000', '600', 0n)
-        expect(revised.result.transactions).toHaveTransaction({ from: revised.borrower.address, success: true })
-        expect(revised.stored?.seatFee).toEqual(toNano('50'))
+        // while bids are open the fee cannot change; the recipient alone can
+        const during = await change(toNano('50'))
+        expect(during.transactions).toHaveTransaction({
+            to: treasury.address,
+            success: false,
+            exitCode: err.seatFeeChangeWindow,
+        })
+        const other = await blockchain.treasury('other-recipient')
+        const recipientOnly = await change(toNano('5'), other.address)
+        expect(recipientOnly.transactions).toHaveTransaction({ to: treasury.address, success: true })
+        expect((await treasury.getTreasuryState()).seatFeeRecipient?.equals(other.address)).toBe(true)
 
-        // after the close only a shrink is taken, and it keeps the fee of the request it replaces
+        // a refused revision leaves the standing request and its collateral as they were
+        const beforeRefused = await treasury.getTreasuryState()
+        const standing = (await treasury.getParticipation(round)).requests?.get(id(first.borrower.address))
+        const refused = await bid('reviser', '300000', '600', toNano('1'), toNano('50'))
+        expect(refused.result.transactions).toHaveTransaction({ to: treasury.address, exitCode: err.seatFeeMismatch })
+        const pick = (r?: { loanAmount: bigint; minPayment: bigint; stakeAmount: bigint; seatFee?: bigint }) => [
+            r?.loanAmount,
+            r?.minPayment,
+            r?.stakeAmount,
+            r?.seatFee,
+        ]
+        expect(pick(refused.stored)).toEqual(pick(standing))
+        const afterRefused = await treasury.getTreasuryState()
+        expect(afterRefused.totalBorrowersStake).toEqual(beforeRefused.totalBorrowersStake)
+        expect(afterRefused.totalRequestFees).toEqual(beforeRefused.totalRequestFees)
+
+        // a first bid in the last 15 minutes before the close extends it to now + 900: the window opens
+        // only at that extended close, not at the base one
+        blockchain.now = close - 100
+        const late = await bid('late', '300000', '600', toNano('1000'), toNano('5'))
+        expect(late.result.transactions).toHaveTransaction({ from: late.borrower.address, success: true })
+        const extended = (await treasury.getAuctionClose(round)).close
+        expect(extended).toEqual(BigInt(close + 800))
         blockchain.now = close + 10
+        const betweenCloses = await change(toNano('50'))
+        expect(betweenCloses.transactions).toHaveTransaction({
+            to: treasury.address,
+            success: false,
+            exitCode: err.seatFeeChangeWindow,
+        })
+
+        // at the extended close the window opens: the fee can change, and only shrinks land
+        blockchain.now = close + 800
+        const after = await change(toNano('50'))
+        expect(after.transactions).toHaveTransaction({ to: treasury.address, success: true })
+        expect((await treasury.getTreasuryState()).seatFee).toEqual(toNano('50'))
+
+        // a shrink keeps the fee of the request it replaces, so it states that one, not the config's
+        const statesConfig = await bid('shrinker', '350000', '787.5', 0n, toNano('50'))
+        expect(statesConfig.result.transactions).toHaveTransaction({
+            to: treasury.address,
+            exitCode: err.seatFeeMismatch,
+        })
         // the same price per GRAM: 900 * 350000 / 400000, still above the minimum validator stake
-        const shrunk = await bid('shrinker', '350000', '787.5', 0n)
+        const shrunk = await bid('shrinker', '350000', '787.5', 0n, toNano('5'))
         expect(shrunk.result.transactions).toHaveTransaction({ from: shrunk.borrower.address, success: true })
         expect(shrunk.stored?.loanAmount).toEqual(toNano('350000'))
         expect(shrunk.stored?.seatFee).toEqual(toNano('5'))
+    })
+
+    it('should accept a body without the field while the fee is 0, and keep refusing old formats', async () => {
+        const { blockchain, treasury, fees } = env
+        blockchain.now = Math.floor(Date.now() / 1000)
+        const times = await treasury.getTimes()
+        const electedFor = times.nextRoundSince - times.currentRoundSince
+        const since = BigInt(blockchain.now)
+        setConfig(blockchain, config.currentValidators, createVset(since, since + electedFor))
+        const staker = await blockchain.treasury('staker')
+        await treasury.sendDepositCoins(staker.getSender(), { value: toNano('700000') + fees.depositCoinsFee })
+        const round = (await treasury.getTimes()).nextRoundSince
+
+        // raw bodies: the stake cap format with an optional tail, and the two older formats
+        const raw = async (name: string, tail: (b: Builder) => Builder) => {
+            const borrower = await blockchain.treasury(name)
+            const loanAddress = await treasury.getLoanAddress(borrower.address, round)
+            const body = tail(
+                beginCell()
+                    .storeUint(op.requestLoan, 32)
+                    .storeUint(0, 64)
+                    .storeUint(round, 32)
+                    .storeCoins(toNano('300000'))
+                    .storeCoins(toNano('600')),
+            )
+                .storeRef(await createNewStakeMsg(loanAddress, round))
+                .endCell()
+            return borrower.send({ to: treasury.address, value: toNano('1000') + fees.requestLoanFee, body })
+        }
+        const absent = await raw('absent', (b) => b.storeCoins(0))
+        expect(absent.transactions).toHaveTransaction({ to: treasury.address, success: true })
+        const zero = await raw('zero', (b) => b.storeCoins(0).storeCoins(0))
+        expect(zero.transactions).toHaveTransaction({ to: treasury.address, success: true })
+        const one = await raw('one', (b) => b.storeCoins(0).storeCoins(1n))
+        expect(one.transactions).toHaveTransaction({ to: treasury.address, exitCode: err.seatFeeMismatch })
+        // before the stake cap: no max_stake, no bits left for it
+        const preCap = await raw('pre-cap', (b) => b)
+        expect(preCap.transactions).toHaveTransaction({ to: treasury.address, success: false, exitCode: 9 })
+        // before September: a 16-bit share where max_stake goes; the share old software used still fails
+        const share1799 = await raw('share-1799', (b) => b.storeUint(1799, 16))
+        expect(share1799.transactions).toHaveTransaction({ to: treasury.address, success: false })
+        // the accepted residual: 0x0100 reads as max_stake 0 and a stated fee of 0
+        const share256 = await raw('share-256', (b) => b.storeUint(0x0100, 16))
+        expect(share256.transactions).toHaveTransaction({ to: treasury.address, success: true })
+        // and is refused once the fee is 256 nanoGRAM or more
+        await setSeatFee(env, 256n)
+        const share256Later = await raw('share-256-later', (b) => b.storeUint(0x0100, 16))
+        expect(share256Later.transactions).toHaveTransaction({
+            to: treasury.address,
+            exitCode: err.seatFeeMismatch,
+        })
     })
 
     it('should settle a request stored before the seat fee existed with no fee', async () => {

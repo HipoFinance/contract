@@ -451,21 +451,33 @@ Four rules that a classifier gets wrong easily, each learned from a real defect:
   plus reward share), `take_borrower_fee#5e2d81f4` (the borrower fee, to the burner),
   `take_seat_fee#6ccb6f09` (the seat fee, to `seat_fee_recipient`) and `take_profit` (governance fee).
 
-  > **Seat fee (from the release that adds `set_seat_fee`).** The message does not change. Once the
-  > governor sets `seat_fee` above 0, a bid's collateral must also cover it: `request_loan` requires
-  > `min_payment + burn floor + seat_fee + max punishment` and otherwise refuses the bid and bounces
-  > the collateral (exit code 102). Read `seat_fee` from `get_treasury_state` (index 31) before
-  > sending. It is charged once per staked loan at recovery, after the pool's take and the burn, out of
-  > what would be returned to you, and also when the elector rejects your stake. A losing bid pays
-  > nothing. `loan_result` is smaller by the fee; the repayment log's borrower share is the amount
-  > after it, so a decoder that rebuilds `incoming_ton` from the log alone must add the
-  > `take_seat_fee` value. See `docs/specs/2026-12-01-seat-fee.md`.
+  > **Seat fee (from the release that adds `set_seat_fee`).** A bid **states** the seat fee it
+  > agrees to, in an optional `seat_fee:Coins` after `max_stake` (absent reads as 0). It must equal
+  > the fee the request will store: `get_treasury_state` index 31 for a new bid or a revision before
+  > the close, and the request's own snapshot (`get_loan_request`) for a shrink-only revision after
+  > the close. Any other value, a missing field included once the fee is above 0, is refused with
+  > **exit code 112** ("seat fee mismatch") and the collateral bounces. The code shows in the
+  > treasury's transaction (its compute phase), not in the bounce body. Send `request_loan`
+  > bounceable: a refused non-bounceable bid leaves its collateral in the treasury. Send the field
+  > only when the expected fee is not 0, which works on the code before this release, on this one and
+  > after a rollback. The governor changes the fee only while no normal bid can land for the round
+  > open for bids (after its close, or after participate_since when it has no bids), so a fee change
+  > never bounces a bid in flight; a bid prepared for the next round should re-read index 31 just
+  > before it is sent. A bid's collateral must also cover the fee: `request_loan` requires
+  > `min_payment + burn floor + seat_fee + max punishment` and otherwise refuses with exit 102. The
+  > fee is charged once per staked loan at recovery, after the pool's take and the burn, out of what
+  > would be returned to you, never more than you stated, and also when the elector rejects your
+  > stake. A losing bid pays nothing. `loan_result` is smaller by the fee; the repayment log's
+  > borrower share is the amount after it, so a decoder that rebuilds `incoming_ton` from the log
+  > alone must add the `take_seat_fee` value. See `docs/specs/2026-12-01-seat-fee.md` and
+  > `docs/specs/2026-12-02-explicit-seat-fee.md`.
 
   > **Breaking change for borrowers.** `borrower_reward_share` has been **removed from
   > `request_loan`**. It is set by the protocol for every loan — read it from
   > `get_treasury_state` — and snapshotted into each request, so a later `set_reward_share`
   > cannot reprice a loan already committed. A request in the old format carries 16 bits of share
-  > before its ref, which `end_parse` rejects; the message is bounceable, so the collateral comes
+  > before its ref, which the parse rejects for almost every share value (512 of 65,536 parse since
+  > the optional seat fee field); the message is bounceable, so the collateral comes
   > back and nothing is lost, but the request does not land and the borrower misses the round.
   >
   > The bid is now one number: `min_payment`. The pool receives

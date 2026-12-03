@@ -12,6 +12,8 @@ const int err::invalid_comment = 108;
 const int err::invalid_parameters = 109;
 const int err::deposit_too_small = 110;
 const int err::deciding_loans = 111;
+const int err::seat_fee_mismatch = 112;
+const int err::seat_fee_change_window = 113;
 
 const int err::not_accepting_loan_requests = 201;
 const int err::unable_to_participate = 202;
