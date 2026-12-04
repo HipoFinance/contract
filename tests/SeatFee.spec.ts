@@ -728,6 +728,17 @@ describe('Seat Fee', () => {
         expect(after.transactions).toHaveTransaction({ to: treasury.address, success: true })
         expect((await treasury.getTreasuryState()).seatFee).toEqual(toNano('50'))
 
+        // the getter gives the snapshot a shrink must state, not the config's fee
+        const snapshot = await treasury.getLoanRequest(round, shrinker.borrower.address)
+        expect(snapshot.found).toBe(true)
+        expect(snapshot.seatFee).toEqual(toNano('5'))
+        expect((await treasury.getTreasuryState()).seatFee).toEqual(toNano('50'))
+        // and a borrower that never bid reads a 0 snapshot
+        const nobody = await blockchain.treasury('nobody')
+        const none = await treasury.getLoanRequest(round, nobody.address)
+        expect(none.found).toBe(false)
+        expect(none.seatFee).toEqual(0n)
+
         // a shrink keeps the fee of the request it replaces, so it states that one, not the config's
         const statesConfig = await bid('shrinker', '350000', '787.5', 0n, toNano('50'))
         expect(statesConfig.result.transactions).toHaveTransaction({
@@ -735,7 +746,7 @@ describe('Seat Fee', () => {
             exitCode: err.seatFeeMismatch,
         })
         // the same price per GRAM: 900 * 350000 / 400000, still above the minimum validator stake
-        const shrunk = await bid('shrinker', '350000', '787.5', 0n, toNano('5'))
+        const shrunk = await bid('shrinker', '350000', '787.5', 0n, snapshot.seatFee)
         expect(shrunk.result.transactions).toHaveTransaction({ from: shrunk.borrower.address, success: true })
         expect(shrunk.stored?.loanAmount).toEqual(toNano('350000'))
         expect(shrunk.stored?.seatFee).toEqual(toNano('5'))

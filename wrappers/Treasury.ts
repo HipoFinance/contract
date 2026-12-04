@@ -95,6 +95,12 @@ export interface LoanRequest {
     requestFee: bigint
     /** The borrower's cap on loan + accrue + collateral, 0n for none. */
     maxStake: bigint
+    /**
+     * The seat fee snapshotted into the request, the one a shrink after the close must state
+     * (docs/specs/2026-12-02-explicit-seat-fee.md). 0n for a request stored before the seat fee release;
+     * -1n when read from a treasury that predates it (its getter returns 9 values).
+     */
+    seatFee: bigint
 }
 
 export interface Participation {
@@ -1357,6 +1363,7 @@ export class Treasury implements Contract {
             stakeAmount: stack.readBigNumber(),
             requestFee: stack.readBigNumber(),
             maxStake: stack.readBigNumber(),
+            seatFee: stack.remaining > 0 ? stack.readBigNumber() : -1n,
         }
     }
 

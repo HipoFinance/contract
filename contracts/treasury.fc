@@ -3237,13 +3237,15 @@ var get_treasury_state() method_id {
 ;; so is "nothing here" -- a request still sitting in the requests dict would otherwise be
 ;; indistinguishable from a borrower who never bid, which is precisely the pair a caller most wants
 ;; to tell apart while a round is open.
-(int, int, int, int, int, int, int, int, int) get_loan_request(int round_since, slice borrower) method_id {
+;; seat_fee is appended last (the seat fee release): the fee snapshotted into the request, the one a
+;; shrink after the close must state. 0 for a request stored before the release, or when not found.
+(int, int, int, int, int, int, int, int, int, int) get_loan_request(int round_since, slice borrower) method_id {
     load_data();
 
     ( _, int borrower_addr ) = parse_std_addr(borrower);
     ( slice ps, int f? ) = participations.udict_get?(32, round_since);
     ifnot f? {
-        return ( false, 0, 0, 0, 0, 0, 0, 0, 0 );
+        return ( false, 0, 0, 0, 0, 0, 0, 0, 0, 0 );
     }
 
     ( _
@@ -3286,7 +3288,7 @@ var get_treasury_state() method_id {
         if e? { stage = participation::recovering; }
     }
     ifnot e? {
-        return ( false, 0, 0, 0, 0, 0, 0, 0, 0 );
+        return ( false, 0, 0, 0, 0, 0, 0, 0, 0, 0 );
     }
 
     ( int min_payment
@@ -3296,13 +3298,13 @@ var get_treasury_state() method_id {
     , int stake_amount
     , int request_fee
     , int max_stake
-    , _
+    , int seat_fee
     , _
     ) = unpack_request(request);
 
     return (
         true, stage, min_payment, borrower_reward_share, loan_amount, accrue_amount, stake_amount, request_fee,
-        max_stake
+        max_stake, seat_fee
     );
 }
 

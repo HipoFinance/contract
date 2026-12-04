@@ -256,6 +256,8 @@ describe('Seat Fee Rollback', () => {
         expect(state.borrowerFee).toEqual(32767n)
         const request = await treasury.getLoanRequest(until1, borrower.address)
         expect(request.found).toBe(true)
+        // the previous getter has no seat fee (9 values)
+        expect(request.seatFee).toEqual(-1n)
         // a staked loan stores its min_payment scaled to the accrued stake: the 50 bid, over ~700k of ~300k
         expect(request.minPayment).toBeGreaterThan(toNano('116'))
         expect(request.minPayment).toBeLessThan(toNano('117'))

@@ -454,7 +454,8 @@ Four rules that a classifier gets wrong easily, each learned from a real defect:
   > **Seat fee (from the release that adds `set_seat_fee`).** A bid **states** the seat fee it
   > agrees to, in an optional `seat_fee:Coins` after `max_stake` (absent reads as 0). It must equal
   > the fee the request will store: `get_treasury_state` index 31 for a new bid or a revision before
-  > the close, and the request's own snapshot (`get_loan_request`) for a shrink-only revision after
+  > the close, and the request's own snapshot (`get_loan_request`'s tenth value, from the seat fee
+  > release on) for a shrink-only revision after
   > the close. Any other value, a missing field included once the fee is above 0, is refused with
   > **exit code 112** ("seat fee mismatch") and the collateral bounces. The code shows in the
   > treasury's transaction (its compute phase), not in the bounce body. Send `request_loan`

@@ -114,9 +114,11 @@ Stakers, the burn and the auction ranking are not affected. Three decisions are 
      person in Open question 3. The comments and docs that say every old body is refused
      (`treasury.fc` around the max_stake parse, `schema.tlb` above `request_loan`, `integration.md`'s
      stake-cap note) are corrected to say "almost every".
-6. **Getters.** No change. `get_treasury_state` index 31 gives the config fee (it exists only from the
+6. **Getters.** `get_treasury_state` index 31 gives the config fee (it exists only from the
    seat fee release on; the live getter stops at 30). `get_loan_request` gives a request's snapshot,
-   which a shrink after the close must state.
+   which a shrink after the close must state: appended as its tenth value (0 when not found or for a
+   request stored before the release). Added 2026-12-04 before the deploy, after an external report
+   found the getter dropped it while these docs pointed borrowers at it.
 
 **Rejected**
 
