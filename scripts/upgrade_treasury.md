@@ -1408,3 +1408,44 @@ there.
    gave 0.828816143 hGRAM (the old rule would have given 0.829298080).
 5. `poker` and `fleet-borrower` read the new state without errors.
 6. The surplus left by the missing return address can be withdrawn with `withdraw_surplus`.
+
+## The Seat Fee
+
+> **Already performed on mainnet, 2026-12-04 12:38:49 UTC** (treasury transaction
+> `c333306035c6437cc80f7a25f5cc4729c1369c22477e0da37b8bb12efd87b492`, code hash `b8a49e87…`, no
+> migrator; gas excess 0.998864932 GRAM returned to the governor). Specs `docs/specs/2026-12-01-seat-fee.md`
+> and `docs/specs/2026-12-02-explicit-seat-fee.md`. Kept as the record of what was run.
+
+A flat seat fee per staked loan, set by the governor with `set_seat_fee` and sent to a separate recipient
+at settlement. Every `request_loan` states the fee it agrees to (an optional field after `max_stake`, absent
+read as 0) and is refused with exit 112 unless it equals the fee the request will store. The fee's value
+changes only in the fee-change window, while no normal bid can land (exit 113 otherwise).
+`get_treasury_state` returns 33 values (31: `seat_fee`, 32: `seat_fee_recipient`); `get_loan_request`
+returns 10 (the request's `seat_fee` last).
+
+**No migrator.** `loan_config` and every request read their new trailing fields tolerantly, so the live
+storage parses unchanged: the dry run showed the data hash unchanged and only `seat_fee` (0) and
+`seat_fee_recipient` (none) appearing in the state. The fee starts at 0, so nothing changed for anyone on
+the day. Rollback: `upgrade-code-test/StripSeatFee` back to `e968bebe…` (`tests/SeatFeeRollback.spec.ts`).
+
+### Before sending
+
+1. **Borrowers first.** `fleet-borrower` v2.4.0 on both hosts (2026-12-04 08:14/08:15 UTC) and the public
+   borrower v2.5.0 read the fee and state it when it is above 0. Older borrowers keep working while the fee
+   is 0.
+2. **Readers.** poker and gauge check only a minimum field count; club-server, the sdk (8.3.0 reads the
+   request's `seatFee`), the jackpot and DefiLlama read by position. `TreasuryStateShapeChanged` fires until
+   gauge's and poker's expected count is 33.
+3. **Timing.** Away from a settlement and from `participate_in_election`.
+
+### After it lands
+
+1. The code hash is `b8a49e87…`; the source is verified on verifier.ton.org.
+2. `get_treasury_state` returns 33 values with `seat_fee` 0; `get_loan_request` returns 10.
+3. Deposits after it succeeded (13:43:26 and 13:49:27 UTC).
+4. Both fleet-borrower hosts logged the new code hash with seat fee 0 by 12:45 UTC.
+5. **Before raising the fee:** fleet-borrower's yield reading must learn the fee, outside borrowers set
+   `borrow.max_seat_fee`, and the governor changes it in the fee-change window (`scripts/setSeatFee.ts`).
+6. **Raised to 10 GRAM** on 2026-12-06 at 09:28:55 UTC with `scripts/setSeatFee.ts` (fleet-borrower v2.4.1
+   counts the fee since 2026-12-04). `get_treasury_state` index 31 reads 10 GRAM and index 32 the recipient;
+   round 1796624136 is the first whose loans pay it.

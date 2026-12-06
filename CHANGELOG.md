@@ -16,6 +16,46 @@ This file starts at **2026-07-16**. Earlier history is in the git log.
 
 ---
 
+## 2026-12-04 — The seat fee
+
+**Treasury code** `b8a49e8704cad887db9a7b4f0ad42aa5d752bd6c42f389cb0e9bbee8f3a4e9f4`
+· No migrator · Specs [`2026-12-01-seat-fee.md`](docs/specs/2026-12-01-seat-fee.md) and
+[`2026-12-02-explicit-seat-fee.md`](docs/specs/2026-12-02-explicit-seat-fee.md)
+
+Deployed 2026-12-04 at 12:38:49 UTC by the governor multisig (treasury transaction
+`c333306035c6437cc80f7a25f5cc4729c1369c22477e0da37b8bb12efd87b492`); the gas excess, 0.998864932 GRAM,
+returned to the governor. Checked afterwards: the code hash above is live and its source is verified on
+verifier.ton.org; `get_treasury_state` returns 33 values with `seat_fee` 0; `get_loan_request` returns 10;
+deposits at 13:43 and 13:49 UTC minted; both `fleet-borrower` hosts read the new code with a fee of 0.
+
+The governor can now charge a flat **seat fee** per staked loan, paid by the borrower out of what it gets
+back (after the pool's take and the burn, never more than its collateral holds) and sent to a recipient the
+governor sets. Stakers' take, the HPO burn and the auction ranking are unchanged. The fee is 0 until the
+governor raises it.
+
+- **Bids state the fee.** `request_loan` takes an optional `seat_fee` after `max_stake` (absent reads as 0)
+  and refuses with exit 112 unless it equals the fee the request will store: the current fee for a new bid
+  or a revision before the close, the request's own snapshot for a shrink after it. Collateral must also
+  cover it (exit 102). A borrower is never charged more than it stated.
+- **The fee changes only in its window.** `set_seat_fee` refuses a change of the fee's value with exit 113
+  while a normal bid can still land for the round open for bids, so a fee change never bounces a bid in
+  flight. A change of the recipient alone is allowed at any time. The fee is capped at 1,000 GRAM.
+- **Getters.** `get_treasury_state` appends `seat_fee` (31) and `seat_fee_recipient` (32);
+  `get_loan_request` appends the request's `seat_fee` (10th value), the snapshot a shrink must state.
+- **Every staked loan pays,** including one whose stake the elector rejects, so that bidding high with a
+  stake meant to be refused, to keep honest borrowers out, costs the bidder.
+- **Borrowers:** `fleet-borrower` v2.4.0 and the public borrower v2.5.0 (with `borrow.max_seat_fee`, the
+  operator's consent, 0 unless set); sdk 8.3.0 reads the request's seat fee.
+- **Declined / left open:** a share of above-the-line competition for Hipo; a separate `get_seat_fee`
+  getter. A pre-September 16-bit-share request body now parses for 512 of 65,536 share values while the
+  fee is under 256 nanoGRAM (accepted). Raising the fee waits for fleet-borrower's yield reading to learn
+  it. An external report on the pushed code (the getter dropped the request's seat fee) was fixed before
+  this deploy.
+- **Fee raised to 10 GRAM** on 2026-12-06 at 09:28:55 UTC by the governor (`set_seat_fee`, exit 0, inside
+  the window), after `fleet-borrower` v2.4.1 learned to count the fee in its yield reading (deployed
+  2026-12-04). Recipient `UQAM_2BzopH51nBv4vAtfnK52EhO2XcwummVjOR3x5cLdhAf`. Requests stored before it keep
+  their fee of 0; round 1796624136 (starting 2026-12-07 06:15 UTC) is the first whose loans pay it.
+
 ## 2026-11-28 — Deposits priced after the owing rounds settle
 
 **Treasury code** `e968bebeeb1a8e71f5aba0611ec90e00bfc14b67b72d481356d95143326b4d9c`
