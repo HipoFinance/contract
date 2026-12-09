@@ -40,6 +40,8 @@
     "overrides": {
         "protobufjs": "^7.6.3",
         "brace-expansion@2": "^2.1.7",
-        "minimatch@9": "^11.0.1"
+        "minimatch@>=7": "^11.0.10",
+        "glob": "^14.0.6",
+        "test-exclude": "^8.0.0"
     }
 }
