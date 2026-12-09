@@ -1,7 +1,7 @@
 import { Address, Dictionary } from '@ton/core'
 import { NetworkProvider } from '@ton/blueprint'
 import { TonClient } from '@ton/ton'
-import { ParticipationState, Request, Treasury } from '../wrappers/Treasury'
+import { AuctionClose, ParticipationState, Request, Treasury } from '../wrappers/Treasury'
 import { Parent } from '../wrappers/Parent'
 import { makePalette, Palette } from '../wrappers/colors'
 
@@ -27,14 +27,17 @@ export async function run(provider: NetworkProvider) {
     // at a time as they always did.
     const read = limiter(hasApiKey(provider) ? 3 : 1)
     const collectionKeys: bigint[] = []
+    const openKeys: bigint[] = []
     for (const key of treasuryState.participations.keys()) {
         const participation = treasuryState.participations.get(key)
         if (participation != null && participation.state !== ParticipationState.Open) {
             collectionKeys.push(key)
+        } else if (participation != null) {
+            openKeys.push(key)
         }
     }
     const parentAddress = treasuryState.parent
-    const [balance, maxBurnableTokens, surplus, fees, pendingTake, jettonData, collectionAddressList] =
+    const [balance, maxBurnableTokens, surplus, fees, pendingTake, jettonData, collectionAddressList, closeList] =
         await Promise.all([
             read(() => treasury.getBalance()),
             read(() => treasury.getMaxBurnableTokens()),
@@ -46,10 +49,13 @@ export async function run(provider: NetworkProvider) {
                 ? read(() => provider.open(Parent.createFromAddress(parentAddress)).getJettonData())
                 : Promise.resolve(null),
             Promise.all(collectionKeys.map((key) => read(() => treasury.getCollectionAddress(key)))),
+            // null on a treasury that predates the soft close and its get_auction_close
+            Promise.all(openKeys.map((key) => read(() => treasury.getAuctionClose(key).catch(() => null)))),
         ])
     const collectionAddresses = new Map<bigint, Address>(
         collectionKeys.map((key, i) => [key, collectionAddressList[i]]),
     )
+    const auctionCloses = new Map<bigint, AuctionClose | null>(openKeys.map((key, i) => [key, closeList[i]]))
 
     // What reserve_tokens and burn_tokens actually spend from, mirrored here so the number on screen is
     // the one the contract uses. It deliberately does not subtract total_staking: that would hide
@@ -418,6 +424,7 @@ export async function run(provider: NetworkProvider) {
                     : `${String(ranked)} in ${String(ranks)} rank${ranks === 1 ? '' : 's'}`,
             )
             console.info('               %s %s', c.grey('requests:'), participation.requests?.size ?? '')
+            showAuctionClose(auctionCloses.get(key), c)
         } else {
             const collectionAddress = collectionAddresses.get(key)
             console.info('                 %s %s', c.grey('staked:'), participation.staked?.size ?? '')
@@ -449,6 +456,55 @@ export async function run(provider: NetworkProvider) {
             console.info()
         }
     }
+}
+
+// What request_loan lets in for an open round right now, from get_auction_close and this machine's
+// clock: new bids before the close (four hours before participate_since, moved later by a late bid),
+// only shrinks of a standing request from the close until participate_since, and nothing after it.
+// The contract compares with the time of the block that takes the message, so near a boundary a message
+// sent now may land on the other side of it.
+function showAuctionClose(auction: AuctionClose | null | undefined, c: Palette) {
+    const label = c.grey('auction:')
+    if (auction == null) {
+        console.info('                %s %s', label, c.grey('absent (treasury predates the soft close)'))
+        return
+    }
+    if (auction.status !== 1n) {
+        // An open participation that is not the next round's: request_loan refuses every message for it.
+        console.info('                %s %s', label, c.red('closed: not the next round, no bid or shrink lands'))
+        return
+    }
+    const now = BigInt(Math.floor(Date.now() / 1000))
+    const ps = auction.participateSince
+    const close = auction.close < ps ? auction.close : ps
+    const extended = auction.close > auction.baseClose
+    const left = (t: bigint) => c.grey('(in ' + formatDuration(Number(t - now)) + ')')
+    if (now < close) {
+        console.info(
+            '                %s %s %s %s',
+            label,
+            c.green('open for bids until'),
+            formatDate(close),
+            left(close),
+        )
+    } else if (now < ps) {
+        console.info(
+            '                %s %s %s %s',
+            label,
+            c.yellow('closed to new bids, shrinks allowed until'),
+            formatDate(ps),
+            left(ps),
+        )
+    } else {
+        console.info('                %s %s', label, c.red('closed: participate_since has passed, nothing lands'))
+    }
+    console.info(
+        '             %s %s%s',
+        c.grey('base_close:'),
+        formatDate(auction.baseClose),
+        extended ? c.yellow('   extended to ' + formatDate(auction.close) + ' by late bids') : '',
+    )
+    console.info('      %s %s', c.grey('participate_since:'), formatDate(ps))
 }
 
 // The order decide_loan_requests serves the round's requests in: the highest sort key first, and inside a
