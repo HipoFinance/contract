@@ -265,6 +265,23 @@ export async function run(provider: NetworkProvider) {
         floor(treasuryState.stakeCapFloor, (treasuryState.stakeCapFloor ?? 0n).toLocaleString() + ' GRAM'),
         c.grey('(a non-zero max_stake below this is raised to it)'),
     )
+    // The flat fee per staked loan (set_seat_fee) and where it goes. A request snapshots it when made and
+    // must state it, so a change shows here at once but a request already stored keeps its own: the
+    // seat column of each row below.
+    console.info(
+        '                 %s %s   %s',
+        c.grey('seat_fee:'),
+        treasuryState.seatFee == null || treasuryState.seatFee < 0n
+            ? c.grey('absent (treasury predates the seat fee)')
+            : treasuryState.seatFee > 0n
+              ? c.yellow(formatNano(treasuryState.seatFee) + ' GRAM')
+              : c.grey('off'),
+        treasuryState.seatFee == null || treasuryState.seatFee <= 0n
+            ? ''
+            : c.grey('(per staked loan, to ') +
+                  c.cyan(treasuryState.seatFeeRecipient?.toString({ testOnly, bounceable: false }) ?? 'none') +
+                  c.grey(')'),
+    )
     console.info(
         '         %s %s GRAM   %s',
         c.grey('request_loan_fee:'),
@@ -475,7 +492,8 @@ function showRequests(
         for (const req of [...first, ...rest]) {
             const request = dict.get(req)
             // No share or fee here: both are the protocol's, snapshotted from reward_share and borrower_fee
-            // above, so every request in a round carries the same two.
+            // above, so every request in a round carries the same two. The seat fee is shown: a request
+            // keeps the one it stated, so requests in one list can differ after set_seat_fee.
             // Whole GRAM, right-aligned, so the columns line up down the list: the fractions are noise at
             // these sizes. A max of 0 is no cap, and a request stored before the stake-cap release has none.
             const maxStake = request?.maxStake ?? 0n
@@ -485,12 +503,13 @@ function showRequests(
             const eff = request == null ? 0n : bidEfficiency(request)
             const effText = String(eff).padStart(4)
             console.info(
-                '        eff: %s   min: %s   loan: %s   max: %s   stake: %s   borrower: %s',
+                '        eff: %s   min: %s   loan: %s   max: %s   stake: %s   seat: %s   borrower: %s',
                 minEfficiency > 0n && eff < minEfficiency ? c.red(effText) : effText,
                 formatWhole(request?.minPayment ?? 0n).padStart(6),
                 formatWhole(request?.loanAmount ?? 0n).padStart(9),
                 (maxStake > 0n ? formatWhole(maxStake) : 'none').padStart(9),
                 formatWhole(request?.stakeAmount ?? 0n).padStart(6),
+                formatNano(request?.seatFee ?? 0n).padStart(3),
                 c.cyan(Address.parseRaw('0:' + req.toString(16).padStart(64, '0')).toString({ testOnly })),
             )
         }
