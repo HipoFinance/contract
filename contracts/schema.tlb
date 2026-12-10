@@ -241,6 +241,30 @@ new_stake_msg#_
     signature:^bits512
         = NewStakeMsg;
 
+// A bid in the seat fee auction (docs/specs/2026-12-09-seat-fee-auction.md). seat_fee is the GRAM the
+// borrower offers Hipo for loan_amount; bids rank by seat_fee / loan_amount, highest first, then the
+// smaller loan, then the lower address. When leftover capital tops the loan up, the seat fee grows in
+// proportion, and it is paid at recovery after the pool and the burner. A normal bid is refused with
+// exit 114 when seat_fee * 10^9 < min_seat_rate * loan_amount (get_treasury_state index 33), and any bid
+// with seat_fee * 2^48 >= 2^40 * loan_amount (1/256 per GRAM or more) with exit 109. The pool's part is
+// not bid: the request owes it ceil(pool_floor_rate * loan_amount / 10^9) at least (index 34), scaled
+// with the top-up. Collateral (everything sent less the request fee) must cover that pool floor, the
+// burn floor, seat_fee and the max punishment of loan + collateral (exit 102), and more collateral lets
+// the loan take more of the leftover. max_stake is required, 0 for no cap, as in request_loan below.
+// After the soft close a borrower may only shrink its own request: not a larger loan, not a lower exact
+// rate (seat_fee * old_loan >= old_seat_fee * loan), not a raised max_stake, not past another request.
+request_loan_v2#77d54089
+    query_id:uint64
+    round_since:uint32
+    loan_amount:Coins
+    seat_fee:Coins
+    max_stake:Coins
+    new_stake_msg:^NewStakeMsg
+        = InternalMsgBody;
+
+// RETIRED by the seat fee auction (docs/specs/2026-12-09-seat-fee-auction.md): the treasury refuses this
+// op with exit 107 (invalid_op) and the collateral bounces. Never reuse the op. Kept for the record.
+//
 // borrower_reward_share is GONE from this message. It is set by the protocol -- read it from
 // get_treasury_state -- and snapshotted into the request, because a bid that chose it could set it to
 // 65535 and pay stakers nothing. BREAKING: an old-format request carries 16 bits of share before its
@@ -351,8 +375,21 @@ set_reward_share#5e2c7a08
     new_reward_share:uint16
         = InternalMsgBody;
 
-// Out of 65535 of each borrower's contractual share of a round's reward, charged on top of what the
-// pool receives and paid from the borrower's own funds. 0 disables the mechanism entirely.
+// The auction floors since the seat fee auction, all 0 for off. pool_floor_rate is what every loan owes
+// the pool at least, in nanoGRAM per GRAM lent (585938 is about 586 GRAM per million); it changes only
+// in the fee-change window (exit 113 outside it). min_request_stake and stake_cap_floor are as in
+// set_auction_floors below, in WHOLE GRAM, and may change at any time. See
+// docs/specs/2026-12-09-seat-fee-auction.md.
+set_auction_floors_v2#233420ab
+    query_id:uint64
+    pool_floor_rate:uint24
+    min_request_stake:uint32
+    stake_cap_floor:uint32
+        = InternalMsgBody;
+
+// RETIRED by the seat fee auction: refused with exit 107 (invalid_op), so a transaction built with
+// min_efficiency in mind fails instead of setting a pool floor. Never reuse the op.
+//
 // The auction floors, all 0 for off. min_efficiency is compared with the top 24 bits of a request's
 // sort key, (min_payment >> 30) * 1000 / (loan_amount >> 40); min_request_stake is the least
 // loan_amount + collateral, and stake_cap_floor the lowest max_stake honoured, both in WHOLE GRAM. A
@@ -365,11 +402,25 @@ set_auction_floors#499d2e25
     stake_cap_floor:uint32
         = InternalMsgBody;
 
+// Out of 65535 of each borrower's contractual share of a round's reward, charged on top of what the
+// pool receives and paid from the borrower's own funds. 0 disables the mechanism entirely.
 set_borrower_fee#3b9a4c17
     query_id:uint64
     new_borrower_fee:uint16
         = InternalMsgBody;
 
+// The minimum seat rate, in nanoGRAM per GRAM lent (at most 1,000,000; 50000 is 50 GRAM per million),
+// and the address every seat fee is paid to, set together. The rate changes only in the fee-change
+// window (exit 113 outside it); the recipient alone may change at any time. The recipient must be a
+// basechain address other than the treasury. See docs/specs/2026-12-09-seat-fee-auction.md.
+set_seat_rate#2e17c4b1
+    query_id:uint64
+    min_seat_rate:uint32
+    recipient:MsgAddressInt
+        = InternalMsgBody;
+
+// RETIRED by the seat fee auction: refused with exit 107 (invalid_op). Never reuse the op.
+//
 // The flat fee per staked loan (at most 1,000 GRAM) and the address it is paid to, set together.
 // The recipient must be a basechain address other than the treasury. Snapshotted into each request
 // like borrower_fee. See docs/specs/2026-12-01-seat-fee.md.

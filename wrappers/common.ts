@@ -12,8 +12,10 @@ export const err = {
     invalidParameters: 109,
     depositTooSmall: 110,
     decidingLoans: 111,
+    /** Retired with the seat fee auction (docs/specs/2026-12-09-seat-fee-auction.md): nothing throws it. */
     seatFeeMismatch: 112,
     seatFeeChangeWindow: 113,
+    seatFeeTooLow: 114,
 
     notAcceptingLoanRequests: 201,
     unableToParticipate: 202,
@@ -67,10 +69,16 @@ export const op = {
     reserveTokens: 0x386a358b,
     mintTokens: 0x42684479,
     burnTokens: 0x7cffe1ee,
+    /** Retired with the seat fee auction: the treasury refuses it with invalid_op. */
     requestLoan: 0x36335da9,
+    requestLoanV2: 0x77d54089,
     setRewardShare: 0x5e2c7a08,
+    /** Retired with the seat fee auction: the treasury refuses it with invalid_op. */
     setAuctionFloors: 0x499d2e25,
+    setAuctionFloorsV2: 0x233420ab,
+    /** Retired with the seat fee auction: the treasury refuses it with invalid_op. */
     setSeatFee: 0x13d0fae9,
+    setSeatRate: 0x2e17c4b1,
     participateInElection: 0x574a297b,
     decideLoanRequests: 0x6a31d344,
     processLoanRequests: 0x071d07cc,

@@ -1,6 +1,6 @@
 import { Address, Cell, Dictionary, fromNano, toNano } from '@ton/core'
 import { Blockchain, GetMethodError, SandboxContract, createShardAccount } from '@ton/sandbox'
-import { Treasury } from './Treasury'
+import { ParticipationState, Treasury, TreasuryState } from './Treasury'
 import { op } from './common'
 import { Palette, makePalette } from './colors'
 
@@ -40,6 +40,8 @@ export interface DryRunResult {
     before: Snapshot
     after?: Snapshot
     changes: FieldChange[]
+    /** The request_rejected messages the upgrade sends, each matched to a standing bid's collateral. */
+    refunds?: { count: number; total: bigint }
 }
 
 // An auction floor, or `absent` when the getter predates them (the wrapper reads those as -1).
@@ -125,6 +127,9 @@ async function snapshot(treasury: SandboxContract<Treasury>, code: Cell, data: C
                   ? 'absent'
                   : 'none',
         ],
+        // the seat fee auction's two rates, -1 from a treasury before it (docs/specs/2026-12-09-seat-fee-auction.md)
+        ['min_seat_rate', s.minSeatRate === undefined || s.minSeatRate < 0n ? 'absent' : String(s.minSeatRate)],
+        ['pool_floor_rate', s.poolFloorRate === undefined || s.poolFloorRate < 0n ? 'absent' : String(s.poolFloorRate)],
         ['collection_codes', dictSize(s.collectionCodes)],
         ['bill_codes', dictSize(s.billCodes)],
         ['old_parents', dictSize(s.oldParents)],
@@ -200,9 +205,157 @@ async function accountCells(blockchain: Blockchain, address: Address): Promise<{
 }
 
 // How far the treasury balance may move across the upgrade. A correct upgrade sends the inbound value
-// back less its own fees (send::remaining_value), so the balance is unchanged but for fees; the
-// sandbox account starts with nothing stored to pay for, so storage costs about nothing here.
+// back less its own fees (send::remaining_value), so the balance is unchanged but for fees and the
+// refunds it sends; the sandbox account starts with nothing stored to pay for, so storage costs about
+// nothing here.
 const balanceTolerance = 10_000_000n // 0.01 GRAM
+
+// The length of get_treasury_state since the seat fee auction (docs/specs/2026-12-09-seat-fee-auction.md),
+// and the bounds of its two rates: the code's cap on the minimum seat rate, and the 24 bits the pool
+// floor rate is stored in.
+const seatAuctionWidth = 35
+const maxSeatRate = 1_000_000n
+const poolFloorRateBound = 1n << 24n
+
+// The number of values get_treasury_state returns, or null when it cannot run on this state.
+async function stateWidth(blockchain: Blockchain, address: Address): Promise<number | null> {
+    try {
+        return (await blockchain.runGetMethod(address, 'get_treasury_state')).stack.length
+    } catch {
+        return null
+    }
+}
+
+// The treasury as the wrapper parses it, or null when this wrapper cannot read its getter.
+async function readState(treasury: SandboxContract<Treasury>): Promise<TreasuryState | null> {
+    try {
+        return await treasury.getTreasuryState()
+    } catch {
+        return null
+    }
+}
+
+// The collateral of every request in an open participation, by `borrower:amount`, counted. A migrator
+// may refund these and nothing else. Empty when the state cannot be read by this wrapper.
+function standingBids(state: TreasuryState | null): Map<string, number> {
+    const bids = new Map<string, number>()
+    for (const participation of state?.participations.values() ?? []) {
+        if (participation.state !== ParticipationState.Open) continue
+        for (const [borrower, request] of participation.requests ?? []) {
+            const key = bidKey(borrower, request.stakeAmount)
+            bids.set(key, (bids.get(key) ?? 0) + 1)
+        }
+    }
+    return bids
+}
+
+function bidKey(borrower: bigint, amount: bigint): string {
+    return `${borrower.toString(16)}:${String(amount)}`
+}
+
+function bodyOp(body: Cell): number | null {
+    const s = body.beginParse()
+    return s.remainingBits >= 32 ? s.preloadUint(32) : null
+}
+
+// The starting rates the seat auction migrator writes, and the values its rollback writes back.
+const startMinSeatRate = 50_000n
+const startPoolFloorRate = 585_938n
+const liveShapeWidth = 33
+const rollbackMinEfficiency = 600n
+const rollbackSeatFee = 50_000_000_000n // 50 GRAM
+
+// What the upgrade must leave, checked on the state after it:
+// - for every upgrade, each refunded borrower has no request left in an open participation (else the
+//   code would later stake a request whose collateral was paid back), and total_borrowers_stake falls by
+//   exactly the refunds;
+// - when get_treasury_state crosses the seat auction's 35 values, in either direction, every standing
+//   bid was refunded (request keys and meanings differ between the two codes);
+// - into the auction, the two rates are in range and, from the live 33-value code, exactly the
+//   migrator's starting values: an upgrade sent without the migrator reads the old flat seat fee and
+//   min_efficiency instead;
+// - back to the 33-value code, min_efficiency and the flat seat fee are the rollback's values.
+function stateProblems(o: {
+    before: TreasuryState | null
+    after: TreasuryState | null
+    widthBefore: number | null
+    widthAfter: number | null
+    unrefunded: Map<string, number>
+    refunds: { count: number; total: bigint }
+    refunded: Set<bigint>
+}): string[] {
+    const { before, after, widthBefore, widthAfter, refunds } = o
+    const problems: string[] = []
+    const into = (widthBefore == null || widthBefore < seatAuctionWidth) && widthAfter != null && widthAfter >= seatAuctionWidth
+    const outOf = widthBefore != null && widthBefore >= seatAuctionWidth && (widthAfter == null || widthAfter < seatAuctionWidth)
+
+    if (before == null || after == null) {
+        // Nothing below can be checked. Refunds, or a crossing of the auction's shape, must be.
+        if (refunds.count > 0 || into || outOf) {
+            problems.push(`get_treasury_state cannot be read ${before == null ? 'before' : 'after'} the upgrade, so its refunds cannot be checked`)
+        }
+        return problems
+    }
+
+    const fall = before.totalBorrowersStake - after.totalBorrowersStake
+    if (fall !== refunds.total) {
+        problems.push(`total_borrowers_stake falls by ${fromNano(fall)} GRAM, not by the ${fromNano(refunds.total)} GRAM refunded`)
+    }
+    for (const [round, participation] of after.participations) {
+        if (participation.state !== ParticipationState.Open) continue
+        for (const borrower of participation.requests?.keys() ?? []) {
+            if (o.refunded.has(borrower)) {
+                problems.push(
+                    `borrower ${borrower.toString(16).padStart(64, '0').slice(0, 8)}… was refunded but still has a request in open participation ${String(round)}`,
+                )
+            }
+        }
+    }
+
+    if (into || outOf) {
+        const left = [...o.unrefunded.values()].reduce((a, b) => a + b, 0)
+        if (left > 0) problems.push(`${String(left)} standing bid(s) were not refunded`)
+        // No bid lands in the dry run, so every request still standing was made before the upgrade.
+        for (const [round, participation] of after.participations) {
+            const count = participation.requests?.size ?? 0
+            if (participation.state === ParticipationState.Open && count > 0) {
+                problems.push(`participation ${String(round)} is open with ${String(count)} request(s) made before the upgrade`)
+            }
+        }
+    }
+
+    if (widthAfter != null && widthAfter >= seatAuctionWidth) {
+        const minSeatRate = after.minSeatRate ?? -1n
+        const poolFloorRate = after.poolFloorRate ?? -1n
+        if (minSeatRate < 0n || minSeatRate > maxSeatRate) {
+            problems.push(`min_seat_rate is ${String(minSeatRate)}, outside 0 to ${String(maxSeatRate)}`)
+        }
+        if (poolFloorRate < 0n || poolFloorRate >= poolFloorRateBound) {
+            problems.push(`pool_floor_rate is ${String(poolFloorRate)}, outside 24 bits`)
+        }
+        // Once on the auction, both rates are the governor's to set (a pool floor of 0 included), so a
+        // later code-only upgrade may carry any value in range.
+        if (into && widthBefore === liveShapeWidth) {
+            if (minSeatRate !== startMinSeatRate) {
+                problems.push(`min_seat_rate is ${String(minSeatRate)}, not the migrator's ${String(startMinSeatRate)}`)
+            }
+            if (poolFloorRate !== startPoolFloorRate) {
+                problems.push(`pool_floor_rate is ${String(poolFloorRate)}, not the migrator's ${String(startPoolFloorRate)}`)
+            }
+        } else if (into && poolFloorRate === 0n) {
+            problems.push('pool_floor_rate is 0')
+        }
+    }
+    if (outOf && widthAfter === liveShapeWidth) {
+        if (after.minEfficiency !== rollbackMinEfficiency) {
+            problems.push(`min_efficiency is ${String(after.minEfficiency)}, not the rollback's ${String(rollbackMinEfficiency)}`)
+        }
+        if (after.seatFee !== rollbackSeatFee) {
+            problems.push(`seat_fee is ${fromNano(after.seatFee ?? -1n)} GRAM, not the rollback's ${fromNano(rollbackSeatFee)} GRAM`)
+        }
+    }
+    return problems
+}
 
 export async function dryRunUpgrade(opts: {
     address: Address
@@ -214,8 +367,19 @@ export async function dryRunUpgrade(opts: {
     // Where the upgrade message asks for the gas excess; null is addr_none. The script passes what it
     // will send, so the dry run sends the same message.
     returnExcess: Address | null
+    // The chain as it is when the operator signs. A migrator that reads the clock or the config (the seat
+    // auction's time guard reads config 15 and 34) or that refunds bids (paid from the balance) needs
+    // all three. Without them: the sandbox's built-in config, whose config 34 is long past, the wall
+    // clock, and 100 GRAM.
+    /** The live config dictionary, ref 0 of the config contract's data. */
+    config?: Cell
+    /** The unixtime to run the upgrade at. */
+    now?: number
+    /** The treasury's live balance. */
+    balance?: bigint
 }): Promise<DryRunResult> {
-    const blockchain = await Blockchain.create()
+    const blockchain = await Blockchain.create(opts.config == null ? undefined : { config: opts.config })
+    if (opts.now != null) blockchain.now = opts.now
     await blockchain.setShardAccount(
         opts.address,
         createShardAccount({
@@ -223,13 +387,16 @@ export async function dryRunUpgrade(opts: {
             address: opts.address,
             code: opts.currentCode,
             data: opts.currentData,
-            balance: toNano('100'),
+            balance: opts.balance ?? toNano('100'),
         }),
     )
     const treasury = blockchain.openContract(Treasury.createFromAddress(opts.address))
 
     const before = await snapshot(treasury, opts.currentCode, opts.currentData)
     const balanceBefore = (await blockchain.getContract(opts.address)).balance
+    const widthBefore = await stateWidth(blockchain, opts.address)
+    const stateBefore = await readState(treasury)
+    const bids = standingBids(stateBefore)
 
     const result = await treasury.sendUpgradeCode(blockchain.sender(opts.governor), {
         value: toNano('1'),
@@ -249,6 +416,11 @@ export async function dryRunUpgrade(opts: {
         const info = t.inMessage?.info
         return info?.type === 'internal' && info.src.equals(opts.governor)
     })
+    const refunds = { count: 0, total: 0n }
+    const refunded = new Set<bigint>()
+    // The forward fees of the upgrade's messages: the refunds pay theirs from the balance
+    // (send::pay_gas_separately), so the balance may fall by that much more than the refunds.
+    let fwdFees = 0n
     if (upgradeTx === undefined) {
         return {
             ok: false,
@@ -281,25 +453,70 @@ export async function dryRunUpgrade(opts: {
             }
         }
         // ignore_errors lets a send fail silently, as it did on 2026-11-28 with addr_none as the return
-        // address: the upgrade succeeds and the excess stays in the treasury. So check the one message
-        // the treasury created, not the governor's transaction.
+        // address: the upgrade succeeds and the excess stays in the treasury. So check the messages the
+        // treasury created, not the governor's transaction: one gas excess to the governor, and any
+        // number of request_rejected refunds, each to a borrower with a standing bid in an open
+        // participation for exactly that bid's collateral (the seat auction migrators refund them).
         if (tx.description.actionPhase != null) {
             const skipped = tx.description.actionPhase.skippedActions
             const out = [...tx.outMessages.values()]
-            const only = out.length === 1 ? out[0] : undefined
-            const reaches =
-                skipped === 0 &&
-                only?.info.type === 'internal' &&
-                only.info.dest.equals(opts.governor) &&
-                only.body.beginParse().remainingBits >= 32 &&
-                only.body.beginParse().preloadUint(32) === op.gasExcess
-            if (!reaches) {
-                const dests = out.map((m) => (m.info.type === 'internal' ? m.info.dest.toString() : m.info.type))
+            const excess: typeof out = []
+            const other: typeof out = []
+            const bounceable: string[] = []
+            for (const m of out) {
+                if (m.info.type !== 'internal') {
+                    other.push(m)
+                    continue
+                }
+                const opcode = bodyOp(m.body)
+                if (opcode === op.gasExcess && m.info.dest.equals(opts.governor)) {
+                    excess.push(m)
+                    continue
+                }
+                const borrower = BigInt('0x' + m.info.dest.hash.toString('hex'))
+                const key = bidKey(borrower, m.info.value.coins)
+                const left = bids.get(key) ?? 0
+                if (opcode === op.requestRejected && m.info.dest.workChain === 0 && left > 0) {
+                    // A bounceable refund to an address with no account bounces back to the treasury,
+                    // and the borrower is left unpaid while the balance looks right.
+                    if (m.info.bounce) {
+                        bounceable.push(m.info.dest.toString())
+                        continue
+                    }
+                    bids.set(key, left - 1)
+                    refunds.count += 1
+                    refunds.total += m.info.value.coins
+                    refunded.add(borrower)
+                    continue
+                }
+                other.push(m)
+            }
+            const dests = other.map((m) => (m.info.type === 'internal' ? m.info.dest.toString() : m.info.type))
+            const only = excess.length === 1 ? excess[0] : undefined
+            if (skipped !== 0 || only?.info.type !== 'internal') {
                 return {
                     ok: false,
                     failure:
                         'upgrade would succeed but its gas excess would not reach the governor (skipped actions: ' +
-                        `${String(skipped)}, out messages: ${String(out.length)}${dests.length > 0 ? ' to ' + dests.join(', ') : ''})`,
+                        `${String(skipped)}, out messages: ${String(out.length - refunds.count)}${dests.length > 0 ? ' to ' + dests.join(', ') : ''})`,
+                    before,
+                    changes: [],
+                }
+            }
+            if (bounceable.length > 0) {
+                return {
+                    ok: false,
+                    failure: `upgrade would send ${String(bounceable.length)} refund(s) bounceable, to ${bounceable.join(', ')}`,
+                    before,
+                    changes: [],
+                }
+            }
+            if (other.length > 0) {
+                return {
+                    ok: false,
+                    failure:
+                        `upgrade would send ${String(other.length)} message(s) that are neither its gas excess nor the refund ` +
+                        `of a standing bid's collateral, to ${dests.join(', ')}`,
                     before,
                     changes: [],
                 }
@@ -307,7 +524,7 @@ export async function dryRunUpgrade(opts: {
             // The amount: a new upgrade_data that sent its whole balance, or a fixed large sum, reaches
             // the governor too. It may return at most what the upgrade message carried.
             const inbound = tx.inMessage?.info.type === 'internal' ? tx.inMessage.info.value.coins : 0n
-            const sent = only.info.type === 'internal' ? only.info.value.coins : 0n
+            const sent = only.info.value.coins
             if (sent > inbound) {
                 return {
                     ok: false,
@@ -316,30 +533,35 @@ export async function dryRunUpgrade(opts: {
                     changes: [],
                 }
             }
+            fwdFees = tx.description.actionPhase.totalFwdFees ?? 0n
         }
     }
 
-    // The treasury must be neither poorer nor richer after the upgrade: poorer is a drain, richer is
-    // an excess the treasury kept (sent too small, or not at all). A bounce of the excess from the
-    // sandbox's missing governor comes back to the treasury and would hide a drain, so it is taken out.
+    // The treasury must be neither poorer nor richer after the upgrade than its refunds leave it: poorer
+    // is a drain, richer is an excess the treasury kept (sent too small, or not at all). A bounce of the
+    // excess from the sandbox's missing governor comes back to the treasury and would hide a drain, so it
+    // is taken out.
     let bounced = 0n
     for (const t of own) {
         const info = t.inMessage?.info
         if (t !== upgradeTx && info?.type === 'internal' && info.bounced) bounced += info.value.coins
     }
     const balanceAfter = (await blockchain.getContract(opts.address)).balance - bounced
-    if (balanceAfter < balanceBefore - balanceTolerance) {
+    const expected = balanceBefore - refunds.total
+    if (balanceAfter < expected - fwdFees - balanceTolerance) {
         return {
             ok: false,
-            failure: `treasury balance would fall by ${fromNano(balanceBefore - balanceAfter)} GRAM`,
+            failure:
+                `treasury balance would fall by ${fromNano(balanceBefore - balanceAfter)} GRAM` +
+                (refunds.count > 0 ? `, more than its ${fromNano(refunds.total)} GRAM of refunds and their fees` : ''),
             before,
             changes: [],
         }
     }
-    if (balanceAfter > balanceBefore + balanceTolerance) {
+    if (balanceAfter > expected + balanceTolerance) {
         return {
             ok: false,
-            failure: `treasury would keep ${fromNano(balanceAfter - balanceBefore)} GRAM of the upgrade's value instead of returning it`,
+            failure: `treasury would keep ${fromNano(balanceAfter - expected)} GRAM of the upgrade's value instead of returning it`,
             before,
             changes: [],
         }
@@ -359,6 +581,28 @@ export async function dryRunUpgrade(opts: {
         }
     }
 
+    // The upgrade went through and reads, but not as it must leave the treasury (see stateProblems).
+    const problems = stateProblems({
+        before: stateBefore,
+        after: await readState(treasury),
+        widthBefore,
+        widthAfter: await stateWidth(blockchain, opts.address),
+        unrefunded: bids,
+        refunds,
+        refunded,
+    })
+    if (problems.length > 0) {
+        return {
+            ok: false,
+            failure:
+                'the upgraded treasury is not in the state this upgrade must leave (a migrator left out or broken?): ' +
+                problems.join('; '),
+            before,
+            after,
+            changes: [],
+        }
+    }
+
     const changes: FieldChange[] = []
     for (let i = 0; i < before.fields.length; i++) {
         const [field, wasValue] = before.fields[i]
@@ -366,7 +610,7 @@ export async function dryRunUpgrade(opts: {
         if (wasValue !== nowValue) changes.push({ field, before: wasValue, after: nowValue })
     }
 
-    return { ok: true, before, after, changes }
+    return { ok: true, before, after, changes, refunds }
 }
 
 // Renders the result for a terminal. Kept here so the script stays about the upgrade flow and this
@@ -405,6 +649,15 @@ export function formatDryRun(result: DryRunResult, palette: Palette = makePalett
                 `${String(after.dataBits)} bits / ${String(after.dataRefs)} refs`,
             ),
     )
+    if (result.refunds != null && result.refunds.count > 0) {
+        lines.push(
+            '  refunds     ' +
+                c.yellow(
+                    `${String(result.refunds.count)} standing bid(s), ${fromNano(result.refunds.total)} GRAM of collateral` +
+                        ' returned in request_rejected',
+                ),
+        )
+    }
     lines.push('')
 
     // An empty change list means two very different things, and an operator must not have to guess

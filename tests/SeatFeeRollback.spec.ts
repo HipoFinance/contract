@@ -35,7 +35,10 @@ describe('Seat Fee Rollback', () => {
 
     beforeAll(async () => {
         electorCode = await compile('elector-test/Elector')
-        treasuryCode = await compile('Treasury')
+        // The seat fee release this rollback was written for, b8a49e87. The compiled code is the seat fee
+        // auction since, whose rollback (to b8a49e87) is StripSeatAuction, in SeatAuctionUpgrade.spec.ts.
+        treasuryCode = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-b8a49e87-code.boc'))[0]
+        expect(treasuryCode.hash().toString('hex').startsWith('b8a49e87')).toBe(true)
         stripCode = await compile('upgrade-code-test/StripSeatFee')
         parentCode = await compile('Parent')
         const mainWalletCode = await compile('Wallet')

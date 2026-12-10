@@ -138,6 +138,86 @@ verifier.ton.org does not list yet, paying its testnet fee from a wallet of its 
 `tools/verify.ts` covers setup: the wallet, and the FunC version the verifier compiles with.
 Verification is per code hash, so every upgrade needs it again; code already listed costs nothing.
 
+## The Seat Fee Auction
+
+> **Not deployed yet.** Spec `docs/specs/2026-12-09-seat-fee-auction.md`. The code, the migrator
+> `seat_auction` and the rollback `strip_seat_auction` are in the repo and tested
+> (`tests/SeatAuction.spec.ts`, `tests/SeatAuctionUpgrade.spec.ts`).
+
+The loan auction ranks bids by seat fee per GRAM lent (`request_loan_v2`). The pool gets a governor-set
+floor rate, and the minimum seat rate replaces the flat fee. The storage layout does not change, but three
+slots change meaning, so the upgrade needs a migrator.
+
+### The migrator `seat_auction`
+
+`wrappers/upgrade-code-test/seat_auction.fc`, set as `migratorName` in `scripts/upgradeCode.ts` (`SeatAuction`).
+
+- **It refunds every standing bid.** Each request in each open participation gets its collateral back in a
+  `request_rejected`, the request fee is not refunded, `total_borrowers_stake` and `total_request_fees`
+  are lowered as the max_validators eviction lowers them, and the participations are removed. Borrowers
+  bid again with `request_loan_v2`, which creates the participation anew. Loans already staked,
+  validating, held or recovering are copied untouched and settle under the unchanged settlement code.
+- **It writes two values.** The pool floor rate becomes 585,938 nanoGRAM per GRAM lent (586 GRAM per
+  million, the old `min_efficiency` 600 converted) and the minimum seat rate 50,000 (50 GRAM per million).
+  The governor can change either in a fee-change window.
+- **It has three guards, and the upgrade reverts whole on any of them.**
+  - `0xa101`: a participation is `distributing`, so the upgrade cannot land inside a decide chain.
+  - `0xa102`: `now ≥ participate_since − 4 h − 1 h`, for the round `get_times` names as next. Later than
+    that, an upgrade signed late could land after `participate_since` and refund the open round with
+    nobody left to bid, or after the base close, where the first new bid opens a 15-minute window that
+    locks out slower borrowers. The multisig runs whenever its last signer signs, so the guard is in the
+    migrator and not only in the script. `scripts/upgradeCode.ts` prints the deadline and whether it is
+    still open.
+  - `0xa103`: the refunds would exceed 250 messages. The action list holds 255.
+- **Refunds are sent without `ignore_errors`**, so a refund that cannot be sent reverts the whole upgrade.
+- Gas grows with the open requests. The test measures 50 requests in each of two open participations,
+  100 refunds in all: 309,370 gas.
+
+### Rollback `strip_seat_auction`
+
+`wrappers/upgrade-code-test/strip_seat_auction.fc`, back to `b8a49e87…`. It has the same three guards,
+refunds the open requests (their keys and meanings differ between the two codes), and writes
+`min_efficiency` 600 and the flat fee of 50 GRAM back. Staked loans settle under either code.
+
+The rollback can't land while a participation is `distributing`, and its time guard keeps it out for
+about 7.5 hours of every round. If a fault in the new code leaves a round stuck in `distributing`,
+the rollback can never run: fix forward instead, with new code that fixes the fault, sent without
+this migrator. This limit was accepted on 2026-12-09.
+
+### Before sending
+
+1. **Borrowers first.** Every borrower must send `request_loan_v2`. `fleet-borrower` sizes collateral with
+   the pool floor and the seat fee plus headroom for the top-up it wants, reads indices 33 and 34, and
+   sends bounceable. The public `borrower` and the `docs/integration.md` update go out the same day.
+   Outside borrowers miss rounds until they update.
+2. **Positional readers of `get_treasury_state`** (the full list is in *Changing the shape of a getter*).
+   The tuple grows from 33 to 35 values, and indices 28 and 31 now read 0.
+   - `gauge` checks the field count and moves to 35.
+   - `poker` guards `len < 26`, so the append is safe, and its alerts that read the old floor need a look.
+   - `club-server` reads a longer tuple with its newest layout.
+   - `sdk`, `mcp`, `website`, `jackpot`, the DefiLlama adapters, the explorer actions in `opentonapi` and
+     `tongo` (the new op) and the run-book each need the check in that section.
+3. **Timing.** Right after a round starts, at the start of a bidding window and outside any decide chain.
+   Check the migrator time guard that `scripts/upgradeCode.ts` prints before the first signature, and
+   have every signer ready, since the guard closes an hour before the base close.
+4. **Dry run.** `scripts/upgradeCode.ts` replays the upgrade against live state, with the live config,
+   clock and balance. Check that the data diff shows only the two rewritten rates and the refunded
+   requests, and that the refund count matches the standing bids. The dry run matches each non-bounceable
+   refund to a standing bid's collateral, and it fails when a refunded borrower still has an open request,
+   when `total_borrowers_stake` does not fall by exactly the refunds, when the upgrade (either way) leaves
+   any standing bid unrefunded, or when the rates are not the migrator's 50,000 and 585,938 (the
+   rollback's 600 and 50 GRAM), as an upgrade sent without the migrator would leave them.
+5. **Publish the migrator hash** with the code hash, as for every migrator.
+
+### After it lands
+
+1. The code hash matches, and the source is verified (`npm run verify`).
+2. `get_treasury_state` returns 35 values: 0 at 28 and 31, 50,000 at 33, 585,938 at 34.
+3. No open participation remains and every refunded borrower got its collateral back.
+4. A bid with `request_loan_v2` lands, and an old `request_loan` bounces with exit 107.
+5. A deposit after it succeeded. `poker`, `gauge` and `fleet-borrower` read the new state without errors.
+6. The first settled round under the new code pays the seat fee `F′` to the recipient.
+
 ## Changing the shape of a getter
 
 `get_treasury_state` returns a flat tuple that every consumer reads **positionally**. A field inserted

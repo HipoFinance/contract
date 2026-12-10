@@ -16,6 +16,40 @@ This file starts at **2026-07-16**. Earlier history is in the git log.
 
 ---
 
+## Unreleased: the seat fee auction
+
+**Not deployed** · Migrator `upgrade-code-test/SeatAuction`, rollback `StripSeatAuction` · Spec
+[`2026-12-09-seat-fee-auction.md`](docs/specs/2026-12-09-seat-fee-auction.md)
+
+Borrowers now compete on the seat fee they offer Hipo, so the winner of a seat is the borrower that pays
+the most per GRAM lent. Before, the flat seat fee did not affect who won, and the pool's share rose as
+borrowers outbid each other. Stakers keep their reward share and get a governor-set floor per GRAM lent.
+
+- **A new bid, `request_loan_v2`.** It carries `loan_amount`, `seat_fee` and `max_stake`, and bids rank by
+  `seat_fee / loan_amount`. The old `request_loan`, `set_seat_fee` and `set_auction_floors` are refused
+  with `invalid_op`, so old software fails loudly and loses only gas.
+- **A minimum seat rate and a pool floor rate.** `set_seat_rate` and `set_auction_floors_v2` set them in
+  nanoGRAM per GRAM lent, and change them only in the fee-change window. They reuse the slots of the flat
+  fee and `min_efficiency`. A bid below the minimum is refused with exit 114. The setter scripts show and
+  ask for rates in GRAM per million lent, so a value in the old units is caught before signing.
+- **Collateral limits the top-up.** A loan is lent only as much as its collateral can pay for, and the rest
+  goes to the other winners. Before, a top-up could exceed what the collateral covered.
+- **The migrator refunds standing bids** and writes the starting rates (586 and 50 GRAM per million lent).
+  It refuses to run inside a decide chain or from an hour before the next round's base close, so a late
+  signature cannot leave a round unlent.
+- **Getters append.** `get_treasury_state` returns 35 values, with 0 at indices 28 and 31 and the two rates
+  at 33 and 34. `showState.ts` shows both rates and each request's seat fee rate.
+- **Declined:** a flat price per seat, a split of the fee with stakers, hidden bids, and keeping
+  `request_loan` with `min_payment` forced to 0.
+- **Left open:** deposits priced between decide and settlement use the pool floor, so the gap to the real
+  take widens when borrowers bid well above the floor. The outside readers and borrowers listed in the spec
+  have to be updated before the deploy.
+- **Accepted:** a winner that posts collateral at the exact minimum gets no top-up, so leftover capital
+  the others can't absorb waits a round. The rollback can't land while a round is deciding, so a fault
+  that leaves a round stuck there is fixed forward.
+
+---
+
 ## 2026-12-04 — The seat fee
 
 **Treasury code** `b8a49e8704cad887db9a7b4f0ad42aa5d752bd6c42f389cb0e9bbee8f3a4e9f4`

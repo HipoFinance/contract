@@ -64,6 +64,8 @@ describe('Treasury Migration', () => {
     let migratorCode: Cell
     let reverseCode: Cell
     let stripCode: Cell
+    let seatAuctionCode: Cell
+    let stripSeatAuctionCode: Cell
     let rootOnlyCode: Cell
     let mainnetCode: Cell
     let mainnetData: Cell
@@ -73,6 +75,8 @@ describe('Treasury Migration', () => {
         migratorCode = await compile('upgrade-code-test/AddPendingTake')
         reverseCode = await compile('upgrade-code-test/RemovePendingTake')
         stripCode = await compile('upgrade-code-test/StripSeatFee')
+        seatAuctionCode = await compile('upgrade-code-test/SeatAuction')
+        stripSeatAuctionCode = await compile('upgrade-code-test/StripSeatAuction')
         rootOnlyCode = await compile('upgrade-code-test/DropInstantMintBit')
         mainnetCode = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-live-code.boc'))[0]
         mainnetData = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-live-state.boc'))[0]
@@ -356,13 +360,21 @@ describe('Treasury Migration', () => {
         expect(methodIds(migratorCode)).toEqual([0, migrateMethodId])
         expect(methodIds(reverseCode)).toEqual([0, migrateMethodId])
         expect(methodIds(stripCode)).toEqual([0, migrateMethodId])
+        expect(methodIds(seatAuctionCode)).toEqual([0, migrateMethodId])
+        expect(methodIds(stripSeatAuctionCode)).toEqual([0, migrateMethodId])
     })
 
     it('should compile both migrators without COMMIT or SETCODE', () => {
         // COMMIT locks in c4 and the already-queued set_code action, which makes the checks after the
         // migration decorative. SETCODE is appended after the set_code upgrade_code queued, and the last
         // action wins, so a migrator could redirect the treasury to code the upgrade message never named.
-        for (const file of ['add_pending_take.fc', 'remove_pending_take.fc', 'strip_seat_fee.fc']) {
+        for (const file of [
+            'add_pending_take.fc',
+            'remove_pending_take.fc',
+            'strip_seat_fee.fc',
+            'seat_auction.fc',
+            'strip_seat_auction.fc',
+        ]) {
             const source = readFileSync(__dirname + '/../wrappers/upgrade-code-test/' + file, 'utf8')
             // Comments are stripped first, or the explanation of this very rule would trip it.
             const code = source.replace(/;;.*$/gm, '')
@@ -737,10 +749,18 @@ describe('Treasury Migration', () => {
         // the seat fee fields the new code appends to get_treasury_state: no fee, no recipient yet
         expected.set('seat_fee', '0')
         expected.set('seat_fee_recipient', 'none')
+        // since the seat fee auction get_treasury_state returns 0 at min_efficiency's index (28), and the
+        // same 24 bits as the pool floor rate, appended at 34; the seat fee slot is the minimum seat rate,
+        // appended at 33, 0 on a loan config without the seat fee fields
+        const minEfficiency = result.changes.find((c) => c.field === 'min_efficiency')?.before
+        expect(minEfficiency).toMatch(/^[0-9]+$/)
+        expected.set('min_efficiency', '0')
+        expected.set('pool_floor_rate', minEfficiency ?? '')
+        expected.set('min_seat_rate', '0')
         expect(result.changes.map((c) => c.field).sort()).toEqual([...expected.keys()].sort())
         for (const change of result.changes) {
             expect(change.after).toEqual(expected.get(change.field))
-            expect(change.before).toMatch(/^absent/)
+            if (change.field !== 'min_efficiency') expect(change.before).toMatch(/^absent/)
         }
         const before = new Map(result.before.fields)
         const after = new Map(result.after?.fields ?? [])

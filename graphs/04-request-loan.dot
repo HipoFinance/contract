@@ -1,5 +1,5 @@
 digraph {
-    label="borrowers request loans (refused below min_efficiency or min_request_stake; a cap below stake_cap_floor is raised to it; new bids stop at the soft close, 4 h before participate_since and moved 15 min past any bid in its last 15 min; after it only shrinks of a standing request)"
+    label="borrowers bid a seat fee for a loan (ranked by seat fee per GRAM lent, refused below min_seat_rate with exit 114 or below min_request_stake; a cap below stake_cap_floor is raised to it; new bids stop at the soft close, 4 h before participate_since and moved 15 min past any bid in its last 15 min; after it only shrinks of a standing request)"
     node [ colorscheme=pastel19 style=filled ]
 
     /* Entities */
@@ -7,9 +7,9 @@ digraph {
     treasury [ color=4 ]
 
     /* Relationships */
-    borrower1 -> treasury [ label="1\l op::request_loan\l 100002 GRAM\l loan: 200000\l min payment: 100\l max stake: 0 (no cap)\l" ]
-    borrower2 -> treasury [ label="1\l op::request_loan\l 202 GRAM\l loan: 300000\l min payment: 100\l max stake: 310000\l" ]
-    borrower3 -> treasury [ label="1\l op::request_loan\l 302 GRAM\l loan: 300000\l min payment: 200\l max stake: 0 (no cap)\l" ]
+    borrower1 -> treasury [ label="1\l op::request_loan_v2\l 100002 GRAM\l loan: 200000\l seat fee: 20\l max stake: 0 (no cap)\l" ]
+    borrower2 -> treasury [ label="1\l op::request_loan_v2\l 202 GRAM\l loan: 300000\l seat fee: 30\l max stake: 310000\l" ]
+    borrower3 -> treasury [ label="1\l op::request_loan_v2\l 302 GRAM\l loan: 300000\l seat fee: 60\l max stake: 0 (no cap)\l" ]
 
     /* Ranks */
     { rank=min borrower1 borrower2 borrower3 }

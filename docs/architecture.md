@@ -70,7 +70,7 @@ takes effect) — informally the "odd" and "even" chains of rounds.
 Each participation moves through these states (`participation::*` in
 `imports/constants.fc`):
 
-1. **open (0)** — created by the first `request_loan` for the upcoming round; borrowers'
+1. **open (0)** — created by the first `request_loan_v2` for the upcoming round; borrowers'
    requests are collected and sorted. While a round is open, its `stake_held_until` slot holds the
    auction's stored close S instead (see *The auction has a soft close* below); `distribute`
    overwrites it with the real value.
@@ -106,36 +106,46 @@ remainder increases `total_coins` for all hGRAM holders. Losses are deducted fro
 borrower's own stake first — stakers are only exposed after the borrower's stake is
 exhausted.
 
-**The reward share is the protocol's, not the bid's.** `request_loan` does not read it from the
-message; it snapshots `reward_share` from the loan config, which the governor sets with
+**The reward share is the protocol's, not the bid's.** `request_loan_v2` does not read it from the
+message. It snapshots `reward_share` from the loan config, which the governor sets with
 `set_reward_share`. The pool therefore receives at least
-`reward × (65535 − reward_share) / 65535` from every loan, whatever anybody bids, and the bid is
-one number: `min_payment`.
-
-That floor is the whole point. The pool's take is `max(min_payment, contractual share)` — two
-quantities, and while the borrower chose both, a bid of share 65535 with `min_payment` 0 paid
-stakers nothing, and the auction could not rank against it: `request_sort_key` orders on
-`min_payment / loan_amount`, and the two pairs cannot be compared without knowing the round's
-reward, which nobody knows when the bid is made. With the share common to every request in a
-round, that key is exactly monotone in what the pool receives. See
+`reward × (65535 − reward_share) / 65535` from every loan, whatever anybody bids. See
 `docs/specs/2026-09-19-protocol-set-reward-share.md`.
 
-**`min_payment` is a rate on the whole stake.** What a round has left after the accepted loans is
-spread across them in proportion to `loan_amount` (`accrue_amount`), and `decide_loan_requests`
-scales each accrued loan's `min_payment` by `(loan_amount + accrue_amount) / loan_amount`. The sort
-key ranks on `min_payment / loan_amount`, so that number has to be the price of every GRAM the loan
-actually stakes. Left unscaled, a bidder could price the promise on the leftover they expected and
-divide it by a smaller request, and outrank honest bids for free for as long as the leftover
-arrived. The scaled promise can exceed the collateral checked at `request_loan`, so
-`recover_stake_result` bounds what it collects at `reward + stake_amount`: collateral limits what
-the pool can collect, never what the borrower owes. The accrual itself is unchanged, so no capital
-is left idle. See `docs/specs/2026-09-22-price-accrual-at-bid-rate.md`.
+**The bid is a seat fee, and the pool has a floor.** Since the seat fee auction
+(`docs/specs/2026-12-09-seat-fee-auction.md`) a borrower bids the seat fee `F` it offers Hipo for the
+loan `L` it asks for, and `request_sort_key` ranks bids by `F / L`, highest first. The top 40 bits of the
+key are `floor(F × 2^48 / L)`, the low 80 are the smaller-loan-wins tie-break as before. The reward
+share no longer enters the key, because it is the same for every request. A bid whose rate is not below
+1/256 per GRAM is refused with `err::invalid_parameters` (109), so the key cannot saturate.
+
+What a borrower used to promise the pool is now one governor-set number, the pool floor rate
+`r_pool` (nanoGRAM per GRAM lent, stored in the 24 bits that held `min_efficiency`). A request snapshots
+it applied to its loan, `m = ceil(r_pool × L / 10^9)`, in its `min_payment` slot, and the pool's take is
+still `max(m′, contractual share)`, where `m′` is `m` scaled to what the loan stakes. A loan the elector
+returns unelected pays the pool `m′` out of collateral, so holding capacity that earns nothing costs the
+holder. When borrowers compete, the extra money goes to Hipo through the seat fee and not to the pool.
+
+**The scaling covers the whole stake.** What a round has left after the accepted loans is spread across
+them in proportion to `loan_amount` (`accrue_amount`, the top-up). `decide_loan_requests` scales `m` and
+`F` by `(loan_amount + accrue_amount) / loan_amount`, rounded down, so both are a rate on every GRAM the
+loan actually stakes. The seat fee a borrower pays is therefore its bid rate times what it was lent, never
+more. See `docs/specs/2026-09-22-price-accrual-at-bid-rate.md` for the original reason.
+
+**Collateral limits the top-up.** Before the auction a top-up could push what a loan owes past what its
+collateral can pay. Now the room a loan has for a top-up is the smaller of its stake cap room and its
+collateral room: the most `T_c` it may have lent while `m′ + burn floor + F′ + max punishment(L + A + S)`
+still fits in collateral `S`. The punishment term comes from config 40 and is read again at decide time.
+The accrual key ranks on the combined room per GRAM of loan, so the water-fill below stays one exact
+pass. A loan that cannot take its share leaves it to the others. If config 40 rose after the bid and
+even `A = 0` no longer fits, the loan gets no top-up. `recover_stake_result` still bounds what it
+collects at `reward + stake_amount`, as a last guard.
 
 **A borrower may cap its stake.** The elector pays nothing on a validator's stake above `max_factor`
 times the smallest elected stake, and the scaling above would charge the bid rate on that stake too.
 Every request therefore carries `max_stake`, the most it will stake in total (loan + accrue +
 collateral, own stake included), or 0 for no cap. `decide_loan_requests` stops that loan's accrual at `max_stake - loan_amount -
-stake_amount` before the collateral check and the scaling. The field is required in `request_loan`;
+stake_amount` before the collateral check and the scaling. The field is required in `request_loan_v2`;
 request cells packed before it existed end without it and read as uncapped. See
 `docs/specs/2026-09-26-request-stake-cap.md`.
 
@@ -149,12 +159,11 @@ that fails the accrual collateral check takes nothing and its share flows on the
 every accepted loan is full does anything stay on the balance for the next round.
 
 **The auction has floors.** Three governor-set values, all 0 for off and set together with
-`set_auction_floors`, are applied in `request_loan`:
+`set_auction_floors_v2`, are applied in `request_loan_v2`:
 
-- `min_efficiency`: a bid whose efficiency (the top of its sort key) is below it is refused. The pool's
-  contractual share is a share of a *reward*, and a stake the elector returns unelected earns none, so
-  without a floor a bid at `min_payment` 0 could hold capacity that earns nothing for almost nothing.
-  With it, such a loan pays its `min_payment` out of collateral.
+- the pool floor rate `r_pool`, described above. It replaces `min_efficiency` and no longer refuses a
+  bid. It sets what every loan owes the pool at least, per GRAM lent. It changes only in the fee-change
+  window, like the minimum seat rate below.
 - `min_request_stake` (whole GRAM): a request whose loan + collateral is below it is refused. It is set
   a little under the election floor, so a stake that could never be elected is not accepted at all.
 - `stake_cap_floor` (whole GRAM): a non-zero `max_stake` below it is raised to it, and the request
@@ -164,6 +173,10 @@ every accepted loan is full does anything stay on the balance for the next round
 
 The contract cannot see the next election's floor or limit when a request arrives, so the values are
 the governor's to keep current. See `docs/specs/2026-09-28-auction-floors-and-forced-accrual.md`.
+
+The old ops `request_loan`, `set_seat_fee` and `set_auction_floors` are refused with `err::invalid_op`.
+The units of the new setters differ from the old ones, so a multisig transaction built with the old
+units fails and does not set a wrong value.
 
 **The auction has a soft close.** New bids stop at the close E = max(B, S), where B is four hours
 before `participate_since` (`auction::base_close_before`). An accepted bid in the last 15 minutes
@@ -176,13 +189,15 @@ without the reader knowing that.
 From E until `participate_since`, a borrower may only shrink its own standing request, and nobody
 new may enter. A shrink may not:
 - enlarge the loan;
-- lower the exact price per GRAM (`min_payment × old_loan ≥ old_min_payment × loan`);
+- lower the exact seat fee rate (`seat_fee × old_loan ≥ old_seat_fee × loan`);
 - raise `max_stake`;
 - pass another request in the order `decide_loan_requests` walks. Its key may rise only if no
   other key lies in (old, new], and no lower-address peer is left in its old bucket.
 
 A shrink also:
-- keeps the reward share and fee rate of the request it replaces;
+- keeps the reward share, the fee rate and the pool floor rate of the request it replaces;
+- is not checked against the minimum seat rate, so a minimum raised in the fee-change window cannot
+  refuse it;
 - never moves E;
 - never runs the max_validators eviction.
 
@@ -221,28 +236,36 @@ Three properties are worth knowing before changing anything near it:
 
 ### The seat fee
 
-`seat_fee` is a flat amount in GRAM that a borrower pays once per staked loan, sent at recovery in a
-`take_seat_fee` message to `seat_fee_recipient`, a basechain address the governor sets together with
-the fee (`set_seat_fee`, at most `fee::max_seat_fee`, 1,000 GRAM). See
-`docs/specs/2026-12-01-seat-fee.md`.
+The seat fee is what a winning borrower pays Hipo for its loan. It is the borrower's bid (see *The bid is
+a seat fee* above), stored in the request's `seat_fee` slot, scaled at decide time with the top-up, and
+sent at recovery in a `take_seat_fee` message to `seat_fee_recipient`, a basechain address the governor
+sets together with the minimum seat rate (`set_seat_rate`, at most `fee::max_seat_rate`, 1,000,000
+nanoGRAM per GRAM lent, which is 1,000 GRAM per million). See `docs/specs/2026-12-09-seat-fee-auction.md`,
+which replaced the flat fee of `docs/specs/2026-12-01-seat-fee.md`.
 
-- **It is charged last.** At recovery the order is punishment, the pool, the burner, the seat fee,
-  then the borrower, and the fee is `min(collateral left, seat_fee)`. So `treasury_reward`,
-  `new_coins`, the exchange rate, the deposit price and the burn are exactly what they would be with
-  no fee, and the fee only ever takes what the borrower would otherwise get back.
-- **It is committed at request time and snapshotted.** `request_loan` requires collateral covering
-  `min_payment + burn floor + seat_fee + max punishment`, and copies the fee into the request, so
-  `set_seat_fee` never reprices a committed loan; a shrink after the soft close keeps the fee it
-  replaces. The decide-time accrual check does not include it: the pool needs no protection from a fee
-  charged after it.
-- **Every staked loan pays it**, including one whose stake the elector rejects, so that winning loans
-  with stakes the elector will refuse — blocking the pool from lending to others for a round — costs
-  the fee each time.
-- **Its delivery is Hipo's cost.** The send's forward fee comes out of the unreserved balance, i.e.
-  out of `take_profit`, not out of `reward` or the request fee. If the send fails (`ignore_errors`) or
-  the recipient is `addr_none`, the fee reaches the governor in `take_profit`.
-- **No migrator.** The two fields trail `loan_config` and are read only when present; a config packed
-  before them reads as no fee and recipient `addr_none`, and every setter writes them back.
+- **There is a minimum rate.** A normal bid with `seat_fee × 10^9 < min_seat_rate × loan_amount` is
+  refused with `err::seat_fee_too_low` (114) and its collateral bounces. The rate is stored in the
+  `loan_config` slot that held the flat fee, which keeps the name `seat_fee` in storage. It, the pool
+  floor rate and the recipient change only in the fee-change window, when no normal bid can land for the
+  open round (`err::seat_fee_change_window`, 113). A change of the recipient alone, or of the two stake
+  floors alone, is allowed at any time.
+- **It is charged last.** At recovery the order is punishment, the pool, the burner, the seat fee, then
+  the borrower, and the fee is `min(collateral left, F′)`. So `treasury_reward`, `new_coins`, the
+  exchange rate, the deposit price and the burn are exactly what they would be with no fee, and the fee
+  only ever takes what the borrower would otherwise get back.
+- **It is committed at request time.** `request_loan_v2` requires collateral covering
+  `m + burn floor + F + max punishment`, so a bid it cannot pay is refused with 102. A shrink after the
+  soft close keeps its pool floor rate and may not lower its rate. The decide step then limits the
+  top-up so the scaled amounts stay covered (see *Collateral limits the top-up*).
+- **Every staked loan pays it**, including one whose stake the elector rejects, so winning loans with
+  stakes the elector will refuse costs the fee each time.
+- **Its delivery is Hipo's cost.** The send's forward fee comes out of the unreserved balance, that is out
+  of `take_profit`, not out of `reward` or the request fee. If the send fails (`ignore_errors`) or the
+  recipient is `addr_none`, the fee reaches the governor in `take_profit`.
+- **The upgrade refunds standing bids.** The migrator `seat_auction` returns the collateral of every
+  request in every open participation and removes those participations, since their keys and meanings
+  are the old ones. It refuses to run inside a decide chain or from an hour before the next round's base
+  close. See `scripts/upgrade_treasury.md`.
 
 ## Deposit flow (`deposit_coins`)
 
@@ -257,7 +280,7 @@ A deposit always mints at once, through the parent, at the price after the owing
     tokens = coins * total_tokens / (total_coins + P_net)
 
 A round that is `distributing`, `staked`, `validating`, `held` or `recovering` *owes* its reward.
-Each participation stores a `pending_take`, the sum of the `min_payment` of its loans. It is added in
+Each participation stores a `pending_take`, the sum of the `min_payment` of its loans (the pool floor `m′` since the seat fee auction). It is added in
 `decide_loan_requests`, as each loan enters accrued, and removed in `recover_stake_result`, as each
 loan is recovered. `P` is the sum of `pending_take` over the owing participations, and
 `P_net = P - P * governance_fee / 65535`, because `recover_stake_result` takes that fee from the take.
@@ -321,7 +344,7 @@ operations, each with a graph and a script in `scripts/`:
 
 - Governor handover is two-step with a 24-hour delay (`propose_governor` →
   `accept_governance`).
-- `set_stopped` halts new deposits; `set_governance_fee`, `set_borrower_fee`, `set_seat_fee`, `set_reward_share` and `set_rounds_imbalance` tune
+- `set_stopped` halts new deposits; `set_governance_fee`, `set_borrower_fee`, `set_seat_rate`, `set_auction_floors_v2`, `set_reward_share` and `set_rounds_imbalance` tune
   economics. `set_reward_share` sets the borrower's contractual share of every loan's reward, and
   therefore the pool's floor; borrowers do not bid it.
 - Upgrades: `upgrade_code` for the treasury itself (see `scripts/upgrade_treasury.md` for
@@ -352,7 +375,7 @@ Two consequences are worth keeping in mind when changing anything near this. Bec
 are unauthenticated, **`set_stopped` does not stop a round being lent**: `participate_in_election`,
 `distribute` and `process_loan_requests` have no `stopped?` check, so a halted treasury still lends
 the open round's already-placed requests when someone pokes it during the election window. Anyone
-may do that, so halting does not close it. What *is* true is that `request_loan` does check
+may do that, so halting does not close it. What *is* true is that `request_loan_v2` does check
 `stopped?`, so a halted pool gains no new requests, and that `distribute` refunds every request
 instead of staking it once `elected? | too_late?` holds. The poke service uses that: while
 `stopped?` is set it defers `participate_in_election` to the refund branch, so the round is retired
@@ -438,7 +461,7 @@ The treasury's persistent state is split three ways to keep gas low on hot paths
   `stopped` flag. Every transaction loads and stores it.
 - **The loan config** (`unpack_loan_config` / `pack_loan_config`), a ref in the root: the settings
   only the loan side reads — `governance_fee`, `borrower_fee`, `reward_share`, `rounds_imbalance`, the
-  three auction floors, `seat_fee` and `seat_fee_recipient` — and `loan_codes`. Only the lending handlers open it (`request_loan`, the
+  three auction floors (the pool floor rate among them), the minimum seat rate in the `seat_fee` slot, `seat_fee_recipient` — and `loan_codes`. Only the lending handlers open it (`request_loan_v2`, the
   decide chain, `process_loan_requests`, stake recovery, `send_message_to_loan`), for one cell load
   each. Being a root field, it is written back by `recv_internal`'s trailing `save_data()`, so a setter
   cannot forget to persist it. A new loan-side field belongs here; the cell has about 880 bits and
@@ -485,7 +508,7 @@ straight from `process_loan_requests`. Over a two-release window that is the hon
 than a dilution: the window then spans one lending round and one idle one, which is what keeps the
 figure level when liquidity only covers every other round, and it lets a pool whose borrowers are
 bidding but which is lending nothing report zero growth while it is happening. A pool with no
-`request_loan` at all creates no participation, so nothing is released and the window simply freezes.
+`request_loan_v2` at all creates no participation, so nothing is released and the window simply freezes.
 
 `mid_rate` and `mid_round` are stored immediately after `last_settled_round`, with the pair they
 describe, and returned **last** by `get_treasury_state`. Those are separate decisions: nothing off

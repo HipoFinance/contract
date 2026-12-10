@@ -134,6 +134,10 @@ describe('Deposit Price', () => {
             oldParents: Dictionary.empty(Dictionary.Keys.BigUint(256), emptyDictionaryValue),
             midRate: 1_000_000_000n,
             midRound: 0n,
+            // Since the seat fee auction the pool's minimum is the pool floor, a rate for every bid: here
+            // ceil(1333334 * 300000 / 10^9) = 400.0002 GRAM on each 300000 loan, the minimum the bids below
+            // used to state. The code before has no such rate, and is given none.
+            poolFloorRate: opts.previous === true ? undefined : POOL_FLOOR_RATE,
         }
         const fresh = Treasury.createFromConfig(treasuryConfig, code)
         const init = fresh.init
@@ -173,10 +177,18 @@ describe('Deposit Price', () => {
     // Rounds
     // ---------------------------------------------------------------------------------------------
 
+    // The pool floor rate of the new code, 400.0002 GRAM on 300000
+    const POOL_FLOOR_RATE = 1333334n
+
+    // `minPayment` is what the bid states to the code before this change; the new code takes the pool
+    // floor from POOL_FLOOR_RATE instead, and ranks by `seatFee`, set in the same order. The collateral
+    // covers the pool floor and the seat fee scaled to the top-up (formula 6 of
+    // docs/specs/2026-12-09-seat-fee-auction.md), so that a lone loan still takes the whole pool.
     interface Bid {
         name: string
         loan: string
         minPayment: string
+        seatFee: string
         collateral: string
         // an unsigned new-stake message, which the elector returns at once
         unsigned?: boolean
@@ -231,15 +243,29 @@ describe('Deposit Price', () => {
             const loan = await treasury.getLoanAddress(borrower.address, round.until)
             round.borrowers.set(b.name, borrower)
             round.loans.set(b.name, loan)
-            const result = await treasury.sendRequestLoan(borrower.getSender(), {
-                value: toNano(b.collateral) + fees.requestLoanFee,
+            const newStakeMsg = b.unsigned === true ? emptyNewStakeMsg : await createNewStakeMsg(loan, round.until)
+            const value = toNano(b.collateral) + fees.requestLoanFee
+            if (code === previousCode) {
+                const result = await treasury.sendRequestLoan(borrower.getSender(), {
+                    value,
+                    roundSince: round.until,
+                    loanAmount: b.loan,
+                    minPayment: b.minPayment,
+                    maxStake: '0',
+                    newStakeMsg,
+                })
+                expect(result.transactions).toHaveTransaction({ body: bodyOp(op.requestLoan), success: true })
+                continue
+            }
+            const result = await treasury.sendRequestLoanV2(borrower.getSender(), {
+                value,
                 roundSince: round.until,
                 loanAmount: b.loan,
-                minPayment: b.minPayment,
+                seatFee: b.seatFee,
                 maxStake: '0',
-                newStakeMsg: b.unsigned === true ? emptyNewStakeMsg : await createNewStakeMsg(loan, round.until),
+                newStakeMsg,
             })
-            expect(result.transactions).toHaveTransaction({ body: bodyOp(op.requestLoan), success: true })
+            expect(result.transactions).toHaveTransaction({ body: bodyOp(op.requestLoanV2), success: true })
         }
     }
 
@@ -392,7 +418,7 @@ describe('Deposit Price', () => {
     }
 
     // A lone 300000 loan against a 700000 pool: 400 as bid becomes ~933 on the whole stake.
-    const lone: Bid = { name: 'borrower', loan: '300000', minPayment: '400', collateral: '501' }
+    const lone: Bid = { name: 'borrower', loan: '300000', minPayment: '400', seatFee: '4', collateral: '1100' }
 
     // ---------------------------------------------------------------------------------------------
     // The price
@@ -485,7 +511,7 @@ describe('Deposit Price', () => {
         blockchain.now = Number(now()) + 3600
         const b = await openRound()
         expect(b.until).toBeGreaterThan(a.until)
-        await stake(b, [{ name: 'second', loan: '300000', minPayment: '300', collateral: '401' }])
+        await stake(b, [{ name: 'second', loan: '300000', minPayment: '300', seatFee: '3', collateral: '1100' }])
         expect(await treasury.getParticipation(a.until)).toMatchObject({ state: ParticipationState.Staked })
         const pb = must(b.staked.get('second')).minPayment
         expect(pb).toBeGreaterThan(toNano('300'))
@@ -524,7 +550,7 @@ describe('Deposit Price', () => {
         const staker = await account('staker')
         await deposit(staker, toNano('700000'))
         const round = await openRound()
-        await bid(round, [lone, { name: 'other', loan: '300000', minPayment: '300', collateral: '401' }])
+        await bid(round, [lone, { name: 'other', loan: '300000', minPayment: '300', seatFee: '3', collateral: '1100' }])
         electionTime(round)
 
         const depositor = await account('depositor')
@@ -574,7 +600,7 @@ describe('Deposit Price', () => {
         const staker = await account('staker')
         await deposit(staker, toNano('1000'))
         const round = await openRound()
-        await bid(round, [{ name: 'first', loan: '300000', minPayment: '50', collateral: '151', unsigned: true }])
+        await bid(round, [{ name: 'first', loan: '300000', minPayment: '50', seatFee: '0.5', collateral: '600', unsigned: true }])
 
         const state = await treasury.getTreasuryState()
         const participation = must(state.participations.get(round.until))
@@ -669,7 +695,7 @@ describe('Deposit Price', () => {
         const staker = await account('staker')
         await deposit(staker, toNano('700000'))
         const round = await openRound()
-        await bid(round, [lone, { name: 'other', loan: '300000', minPayment: '300', collateral: '401' }])
+        await bid(round, [lone, { name: 'other', loan: '300000', minPayment: '300', seatFee: '3', collateral: '1100' }])
         expect(await pendingOf(round.until)).toEqual(0n) // open
 
         const walk: [ParticipationState, bigint | undefined, boolean][] = []
@@ -741,7 +767,7 @@ describe('Deposit Price', () => {
         const round = await openRound()
         await bid(round, [
             lone,
-            { name: 'unsigned', loan: '300000', minPayment: '300', collateral: '401', unsigned: true },
+            { name: 'unsigned', loan: '300000', minPayment: '300', seatFee: '3', collateral: '1100', unsigned: true },
         ])
         electionTime(round)
         const iter = await blockchain.sendMessageIter(participateMessage(round), { allowParallel: true })

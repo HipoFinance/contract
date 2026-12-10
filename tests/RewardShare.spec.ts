@@ -198,11 +198,11 @@ describe('Reward Share', () => {
         await treasury.sendSetRewardShare(governor.getSender(), { value: '0.1', newRewardShare: 4096n })
 
         const borrower = await blockchain.treasury('borrower')
-        await treasury.sendRequestLoan(borrower.getSender(), {
+        await treasury.sendRequestLoanV2(borrower.getSender(), {
             value: toNano('151') + fees.requestLoanFee,
             roundSince: until,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '0',
             newStakeMsg: emptyNewStakeMsg,
         })
@@ -222,11 +222,11 @@ describe('Reward Share', () => {
         setConfig(blockchain, config.currentValidators, createVset(since, until))
 
         const borrower = await blockchain.treasury('borrower')
-        await treasury.sendRequestLoan(borrower.getSender(), {
+        await treasury.sendRequestLoanV2(borrower.getSender(), {
             value: toNano('151') + fees.requestLoanFee,
             roundSince: until,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '0',
             newStakeMsg: emptyNewStakeMsg,
         })
@@ -290,11 +290,11 @@ describe('Reward Share', () => {
         setConfig(blockchain, config.currentValidators, createVset(since, until))
 
         const borrower = await blockchain.treasury('borrower')
-        await treasury.sendRequestLoan(borrower.getSender(), {
+        await treasury.sendRequestLoanV2(borrower.getSender(), {
             value: toNano('151') + fees.requestLoanFee,
             roundSince: until,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '0',
             newStakeMsg: emptyNewStakeMsg,
         })
@@ -304,11 +304,11 @@ describe('Reward Share', () => {
         await treasury.sendSetRewardShare(governor.getSender(), { value: '0.1', newRewardShare: 26214n })
 
         // The replacement carries the collateral forward, so it only needs the fee plus the difference.
-        await treasury.sendRequestLoan(borrower.getSender(), {
+        await treasury.sendRequestLoanV2(borrower.getSender(), {
             value: fees.requestLoanFee,
             roundSince: until,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '0',
             newStakeMsg: emptyNewStakeMsg,
         })
@@ -318,15 +318,16 @@ describe('Reward Share', () => {
         expect(after.sorted?.size).toEqual(1)
         const bid = await treasury.getLoanRequest(until, borrower.address)
         expect(bid.borrowerRewardShare).toEqual(26214n)
-        // And the one key left is the one the new share produces, not the old one.
+        // And the one key left is the request's: since the seat fee auction the share is no longer part
+        // of it, so it is the rate and loan key, 50 GRAM on 300000.
         const key = (after.sorted?.keys() ?? [])[0]
-        expect((key >> 80n) & 0xffffn).toEqual(65535n - 26214n)
+        expect(key).toEqual((((toNano('50') << 48n) / toNano('300000')) << 80n) + ((1n << 80n) - 272n))
     })
 
-    // Monotonicity. With the share common to the round, the sort key orders purely by
-    // min_payment/loan, so the request served first is never the one that pays the pool less: both
-    // carry the same contractual fraction, and the one ahead promises more per GRAM lent.
-    it('should serve the request that pays the pool more, first', async () => {
+    // Monotonicity. The sort key orders purely by seat fee per GRAM lent, so the request served first is
+    // never the one that pays less: both carry the same contractual fraction, and the one ahead offers
+    // more per GRAM lent.
+    it('should serve the request that pays more per GRAM, first', async () => {
         const times = await treasury.getTimes()
         const electedFor = times.nextRoundSince - times.currentRoundSince
         const since = BigInt(Math.floor(Date.now() / 1000)) - electedFor / 2n
@@ -337,20 +338,20 @@ describe('Reward Share', () => {
         const stingy = await blockchain.treasury('stingy')
 
         // The stingy one bids first and asks for a SMALLER loan, which used to be the tiebreaker it
-        // would win on. It cannot win now: its promise per GRAM lent is lower and nothing else counts.
-        await treasury.sendRequestLoan(stingy.getSender(), {
+        // would win on. It cannot win now: its seat fee per GRAM lent is lower and nothing else counts.
+        await treasury.sendRequestLoanV2(stingy.getSender(), {
             value: toNano('151') + fees.requestLoanFee,
             roundSince: until,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '0',
             newStakeMsg: emptyNewStakeMsg,
         })
-        await treasury.sendRequestLoan(generous.getSender(), {
+        await treasury.sendRequestLoanV2(generous.getSender(), {
             value: toNano('251') + fees.requestLoanFee,
             roundSince: until,
             loanAmount: '400000',
-            minPayment: '150',
+            seatFee: '150',
             maxStake: '0',
             newStakeMsg: emptyNewStakeMsg,
         })
@@ -367,6 +368,6 @@ describe('Reward Share', () => {
         const a = await treasury.getLoanRequest(until, generous.address)
         const b = await treasury.getLoanRequest(until, stingy.address)
         expect(a.borrowerRewardShare).toEqual(b.borrowerRewardShare)
-        expect(a.minPayment * b.loanAmount).toBeGreaterThan(b.minPayment * a.loanAmount)
+        expect(a.seatFee * b.loanAmount).toBeGreaterThan(b.seatFee * a.loanAmount)
     })
 })

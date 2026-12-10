@@ -223,11 +223,11 @@ describe('Max Gas', () => {
                     governanceFee: 4096n,
                     borrowerFee: 0n,
                     rewardShare: 1799n,
-                    // The seat fee fields are present (fee 0), so every handler that opens loan_config pays
-                    // for reading them, as on mainnet after the first setter call. The fee itself stays 0 so
-                    // that no take_seat_fee transaction changes the counts these tests assert; the send's own
-                    // gas is checked against the declared constants in SeatFee.spec.ts.
-                    seatFee: 0n,
+                    // The seat fee fields are present (minimum seat rate 0), so every handler that opens
+                    // loan_config pays for reading them, as on mainnet. Since the seat fee auction every bid
+                    // offers its own seat fee, so a recovery here sends take_seat_fee to this recipient: one
+                    // more out message per loan, the most expensive settlement path.
+                    minSeatRate: 0n,
                     seatFeeRecipient: governor.address,
                     collectionCodes,
                     billCodes,
@@ -914,11 +914,11 @@ describe('Max Gas', () => {
         const loanAddress = await treasury.getLoanAddress(borrower.address, until1)
         const loan = blockchain.openContract(Loan.createFromAddress(loanAddress))
         const newStakeMsg = await createNewStakeMsg(loan.address, until1)
-        const result1 = await treasury.sendRequestLoan(borrower.getSender(), {
+        const result1 = await treasury.sendRequestLoanV2(borrower.getSender(), {
             value: toNano('1151') + fees.requestLoanFee, // 1000 (stake) + 101 (max punishment) + 50 (min payment) + fee
             roundSince: until1,
             loanAmount: '300000',
-            minPayment: '60',
+            seatFee: '60',
             maxStake: '10000000', // never binds, but takes the capped path
             newStakeMsg: newStakeMsg,
         })
@@ -994,7 +994,9 @@ describe('Max Gas', () => {
             success: true,
             outMessagesCount: 1,
         })
-        expect(result5.transactions).toHaveLength(10)
+        // one more than before the seat fee auction: the take_seat_fee of the bid's seat fee
+        expect(result5.transactions).toHaveTransaction({ body: bodyOp(op.takeSeatFee), success: true })
+        expect(result5.transactions).toHaveLength(11)
         expect(result5.externals).toHaveLength(2)
 
         const state2 = await treasury.getTreasuryState()
@@ -1021,7 +1023,7 @@ describe('Max Gas', () => {
         accumulateFees(result3.transactions)
         accumulateFees(result4.transactions)
         accumulateFees(result5.transactions)
-        storeComputeGas('request_loan', op.requestLoan, result1.transactions[1])
+        storeComputeGas('request_loan', op.requestLoanV2, result1.transactions[1])
         storeComputeGas('participate_in_election', op.participateInElection, result2.transactions[0])
         storeComputeGas('decide_loan_requests', op.decideLoanRequests, result2.transactions[1])
         storeComputeGas('process_loan_requests', op.processLoanRequests, result2.transactions[2])
@@ -1080,20 +1082,20 @@ describe('Max Gas', () => {
         const loan2 = blockchain.openContract(Loan.createFromAddress(loanAddress2))
         const newStakeMsg1 = await createNewStakeMsg(loan1.address, until1)
         const newStakeMsg2 = await createNewStakeMsg(loan2.address, until1)
-        await treasury.sendRequestLoan(borrower1.getSender(), {
+        await treasury.sendRequestLoanV2(borrower1.getSender(), {
             value: toNano('151') + fees.requestLoanFee, // 101 (max punishment) + 50 (min payment) + fee
             roundSince: until1,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '10000000', // never binds, but takes the capped path
             newStakeMsg: newStakeMsg1,
         })
 
-        const result1 = await treasury.sendRequestLoan(borrower1.getSender(), {
+        const result1 = await treasury.sendRequestLoanV2(borrower1.getSender(), {
             value: toNano('151') + fees.requestLoanFee, // 101 (max punishment) + 50 (min payment) + fee
             roundSince: until1,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '10000000', // never binds, but takes the capped path
             newStakeMsg: newStakeMsg1,
         })
@@ -1148,22 +1150,22 @@ describe('Max Gas', () => {
             }),
         )
 
-        const result2 = await treasury.sendRequestLoan(borrower1.getSender(), {
+        const result2 = await treasury.sendRequestLoanV2(borrower1.getSender(), {
             value: toNano('151') + fees.requestLoanFee, // 101 (max punishment) + 50 (min payment) + fee
             roundSince: until1,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '10000000', // never binds, but takes the capped path
             newStakeMsg: newStakeMsg1,
         })
         expect(result2.transactions).toHaveLength(2)
         gas = accumulateUsedGas(gas, result2.transactions)
 
-        const result3 = await treasury.sendRequestLoan(borrower2.getSender(), {
+        const result3 = await treasury.sendRequestLoanV2(borrower2.getSender(), {
             value: toNano('151') + fees.requestLoanFee, // 101 (max punishment) + 50 (min payment) + fee
             roundSince: until1,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '10000000', // never binds, but takes the capped path
             newStakeMsg: newStakeMsg2,
         })
@@ -1250,7 +1252,7 @@ describe('Max Gas', () => {
         gas = accumulateUsedGas(gas, result6.transactions)
 
         accumulateFees(result4.transactions)
-        storeComputeGas('request_loan', op.requestLoan, (gas[op.requestLoan] ?? [])[1])
+        storeComputeGas('request_loan', op.requestLoanV2, (gas[op.requestLoanV2] ?? [])[1])
         storeComputeGas('participate_in_election', op.participateInElection, (gas[op.participateInElection] ?? [])[1])
         storeComputeGas('proxy_new_stake', op.proxyNewStake, (gas[op.proxyNewStake] ?? [])[1])
         storeComputeGas('new_stake', op.newStake, (gas[op.newStake] ?? [])[1])
@@ -1293,20 +1295,20 @@ describe('Max Gas', () => {
         const loan2 = blockchain.openContract(Loan.createFromAddress(loanAddress2))
         const newStakeMsg1 = await createNewStakeMsg(loan1.address, until1)
         const newStakeMsg2 = await createNewStakeMsg(loan2.address, until1)
-        await treasury.sendRequestLoan(borrower1.getSender(), {
+        await treasury.sendRequestLoanV2(borrower1.getSender(), {
             value: toNano('151') + fees.requestLoanFee, // 101 (max punishment) + 50 (min payment) + fee
             roundSince: until1,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '10000000', // never binds, but takes the capped path
             newStakeMsg: newStakeMsg1,
         })
 
-        const result1 = await treasury.sendRequestLoan(borrower1.getSender(), {
+        const result1 = await treasury.sendRequestLoanV2(borrower1.getSender(), {
             value: toNano('151') + fees.requestLoanFee, // 101 (max punishment) + 50 (min payment) + fee
             roundSince: until1,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '10000000', // never binds, but takes the capped path
             newStakeMsg: newStakeMsg1,
         })
@@ -1358,22 +1360,22 @@ describe('Max Gas', () => {
             }),
         )
 
-        const result2 = await treasury.sendRequestLoan(borrower1.getSender(), {
+        const result2 = await treasury.sendRequestLoanV2(borrower1.getSender(), {
             value: toNano('151') + fees.requestLoanFee, // 101 (max punishment) + 50 (min payment) + fee
             roundSince: until1,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '10000000', // never binds, but takes the capped path
             newStakeMsg: newStakeMsg1,
         })
         expect(result2.transactions).toHaveLength(2)
         gas = accumulateUsedGas(gas, result2.transactions)
 
-        const result3 = await treasury.sendRequestLoan(borrower2.getSender(), {
+        const result3 = await treasury.sendRequestLoanV2(borrower2.getSender(), {
             value: toNano('151') + fees.requestLoanFee, // 101 (max punishment) + 50 (min payment) + fee
             roundSince: until1,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '10000000', // never binds, but takes the capped path
             newStakeMsg: newStakeMsg2,
         })
@@ -1436,7 +1438,7 @@ describe('Max Gas', () => {
         gas = accumulateUsedGas(gas, result4.transactions)
 
         accumulateFees(result4.transactions)
-        storeComputeGas('request_loan', op.requestLoan, (gas[op.requestLoan] ?? [])[1])
+        storeComputeGas('request_loan', op.requestLoanV2, (gas[op.requestLoanV2] ?? [])[1])
         storeComputeGas('participate_in_election', op.participateInElection, (gas[op.participateInElection] ?? [])[1])
         storeComputeGas('proxy_new_stake', op.proxyNewStake, (gas[op.proxyNewStake] ?? [])[1])
         storeComputeGas('new_stake', op.newStake, (gas[op.newStake] ?? [])[1])
@@ -1478,20 +1480,20 @@ describe('Max Gas', () => {
         const loan2 = blockchain.openContract(Loan.createFromAddress(loanAddress2))
         const newStakeMsg1 = await createNewStakeMsg(loan1.address, until1)
         const newStakeMsg2 = await createNewStakeMsg(loan2.address, until1)
-        await treasury.sendRequestLoan(borrower1.getSender(), {
+        await treasury.sendRequestLoanV2(borrower1.getSender(), {
             value: toNano('151') + fees.requestLoanFee, // 101 (max punishment) + 50 (min payment) + fee
             roundSince: until1,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '10000000', // never binds, but takes the capped path
             newStakeMsg: newStakeMsg1,
         })
 
-        const result1 = await treasury.sendRequestLoan(borrower1.getSender(), {
+        const result1 = await treasury.sendRequestLoanV2(borrower1.getSender(), {
             value: toNano('151') + fees.requestLoanFee, // 101 (max punishment) + 50 (min payment) + fee
             roundSince: until1,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '10000000', // never binds, but takes the capped path
             newStakeMsg: newStakeMsg1,
         })
@@ -1543,22 +1545,22 @@ describe('Max Gas', () => {
             }),
         )
 
-        const result2 = await treasury.sendRequestLoan(borrower1.getSender(), {
+        const result2 = await treasury.sendRequestLoanV2(borrower1.getSender(), {
             value: toNano('151') + fees.requestLoanFee, // 101 (max punishment) + 50 (min payment) + fee
             roundSince: until1,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '10000000', // never binds, but takes the capped path
             newStakeMsg: newStakeMsg1,
         })
         expect(result2.transactions).toHaveLength(2)
         gas = accumulateUsedGas(gas, result2.transactions)
 
-        const result3 = await treasury.sendRequestLoan(borrower2.getSender(), {
+        const result3 = await treasury.sendRequestLoanV2(borrower2.getSender(), {
             value: toNano('151') + fees.requestLoanFee, // 101 (max punishment) + 50 (min payment) + fee
             roundSince: until1,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '10000000', // never binds, but takes the capped path
             newStakeMsg: newStakeMsg2,
         })
@@ -1615,7 +1617,7 @@ describe('Max Gas', () => {
         gas = accumulateUsedGas(gas, result4.transactions)
 
         accumulateFees(result4.transactions)
-        storeComputeGas('request_loan', op.requestLoan, (gas[op.requestLoan] ?? [])[1])
+        storeComputeGas('request_loan', op.requestLoanV2, (gas[op.requestLoanV2] ?? [])[1])
         storeComputeGas('participate_in_election', op.participateInElection, (gas[op.participateInElection] ?? [])[1])
         storeAverageGas(result4.transactions)
     })
@@ -1652,11 +1654,11 @@ describe('Max Gas', () => {
                 const loanAddress = await treasury.getLoanAddress(borrower.address, until1)
                 credits.set(BigInt('0x' + loanAddress.hash.toString('hex')), toNano('350200'))
                 const newStakeMsg = await createNewStakeMsg(loanAddress, until1)
-                const result = await treasury.sendRequestLoan(borrower.getSender(), {
+                const result = await treasury.sendRequestLoanV2(borrower.getSender(), {
                     value: toNano('151') + fees.requestLoanFee, // 101 (max punishment) + 50 (min payment) + fee
                     roundSince: until1,
                     loanAmount: '300000',
-                    minPayment: '50',
+                    seatFee: '50',
                     maxStake: '10000000', // never binds, but takes the capped path
                     newStakeMsg,
                 })
@@ -1805,11 +1807,18 @@ describe('Max Gas', () => {
                 success: true,
                 outMessagesCount: 1,
             })
+            // the borrower's result, the burn, the take_profit and the take_seat_fee
             expect(result4.transactions).toHaveTransaction({
                 to: treasury.address,
                 body: bodyOp(op.recoverStakeResult),
                 success: true,
-                outMessagesCount: 3,
+                outMessagesCount: 4,
+            })
+            expect(result4.transactions).toHaveTransaction({
+                from: treasury.address,
+                to: governor.address,
+                body: bodyOp(op.takeSeatFee),
+                success: true,
             })
             expect(result4.transactions).toHaveTransaction({
                 from: treasury.address,
@@ -1828,7 +1837,7 @@ describe('Max Gas', () => {
                 to: treasury.address,
                 body: bodyOp(op.recoverStakeResult),
                 success: true,
-                outMessagesCount: 4,
+                outMessagesCount: 5,
             })
             expect(result4.transactions).toHaveTransaction({
                 from: treasury.address,
@@ -1856,7 +1865,7 @@ describe('Max Gas', () => {
 
             accumulateFees(result1.transactions)
             accumulateFees(result4.transactions)
-            storeComputeGas('request_loan', op.requestLoan, (gas[op.requestLoan] ?? [])[1])
+            storeComputeGas('request_loan', op.requestLoanV2, (gas[op.requestLoanV2] ?? [])[1])
             storeComputeGas(
                 'participate_in_election',
                 op.participateInElection,

@@ -1,3 +1,4 @@
+import { readFileSync } from 'fs'
 import { compile } from '@ton/blueprint'
 import { Blockchain, SandboxContract, TreasuryContract, createShardAccount } from '@ton/sandbox'
 import '@ton/test-utils'
@@ -249,11 +250,11 @@ describe('Getters', () => {
         const loanAddress = await treasury.getLoanAddress(borrower.address, until1)
         const loan = blockchain.openContract(Loan.createFromAddress(loanAddress))
         const newStakeMsg = await createNewStakeMsg(loan.address, until1)
-        await treasury.sendRequestLoan(borrower.getSender(), {
+        await treasury.sendRequestLoanV2(borrower.getSender(), {
             value: toNano('151') + fees.requestLoanFee, // 101 (max punishment) + 50 (min payment) + fee
             roundSince: until1,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '0',
             newStakeMsg: newStakeMsg,
         })
@@ -343,10 +344,25 @@ describe('Getters', () => {
     // coordinated with every reader anyone could name, and still broke vesting, club and dune. This
     // pins the result rather than trusting a reviewer to notice.
     it('should keep every get_treasury_state field at its established position', async () => {
-        // three distinct values, so that the floors cannot pass this test in the wrong order
-        await treasury.sendSetAuctionFloors(governor.getSender(), {
+        // distinct values, so that the floors and rates cannot pass this test in the wrong order. The two
+        // rates change only in the fee-change window, so they are written into storage directly.
+        const written = await treasury.getTreasuryState()
+        written.poolFloorRate = 585938n
+        written.minSeatRate = 50000n
+        written.seatFeeRecipient = governor.address
+        await blockchain.setShardAccount(
+            treasury.address,
+            createShardAccount({
+                workchain: 0,
+                address: treasury.address,
+                code: treasuryCode,
+                data: treasuryConfigToCell(written),
+                balance: await treasury.getBalance(),
+            }),
+        )
+        await treasury.sendSetAuctionFloorsV2(governor.getSender(), {
             value: '1',
-            minEfficiency: 640n,
+            poolFloorRate: 585938n,
             minRequestStake: 800000n,
             stakeCapFloor: 2760000n,
         })
@@ -385,11 +401,13 @@ describe('Getters', () => {
             'mid_round',
             'reward_share',
             'total_request_fees',
-            'min_efficiency',
+            'min_efficiency', // 0 since the seat fee auction: the slot is the pool floor rate's, at 34
             'min_request_stake',
             'stake_cap_floor',
-            'seat_fee',
+            'seat_fee', // 0 since the seat fee auction: the slot is the minimum seat rate's, at 33
             'seat_fee_recipient',
+            'min_seat_rate',
+            'pool_floor_rate',
         ]
         expect(stack.remaining).toEqual(positions.length)
 
@@ -423,12 +441,67 @@ describe('Getters', () => {
         expect(stack.readBigNumber()).toEqual(0n) // mid_round
         expect(stack.readBigNumber()).toEqual(1799n) // reward_share
         expect(stack.readBigNumber()).toEqual(0n) // total_request_fees
-        expect(stack.readBigNumber()).toEqual(640n) // min_efficiency
+        expect(stack.readBigNumber()).toEqual(0n) // min_efficiency: "no floor" to an old reader
         expect(stack.readBigNumber()).toEqual(800000n) // min_request_stake, whole GRAM
         expect(stack.readBigNumber()).toEqual(2760000n) // stake_cap_floor, whole GRAM
-        expect(stack.readBigNumber()).toEqual(0n) // seat_fee, none until set_seat_fee
-        expect(stack.readAddressOpt()).toEqual(null) // seat_fee_recipient, addr_none until set_seat_fee
+        expect(stack.readBigNumber()).toEqual(0n) // seat_fee: "no fee" to an old reader
+        expect(stack.readAddress()).toEqualAddress(governor.address) // seat_fee_recipient
+        expect(stack.readBigNumber()).toEqual(50000n) // min_seat_rate, nanoGRAM per GRAM lent
+        expect(stack.readBigNumber()).toEqual(585938n) // pool_floor_rate, nanoGRAM per GRAM lent
         expect(stack.remaining).toEqual(0)
+    })
+
+    // The wrapper reads the live code's 33 values (before the seat fee auction) and the new 35, so that
+    // showState and the migration dry run work on both sides of the upgrade.
+    it('should read both the 33-value and the 35-value get_treasury_state shapes', async () => {
+        const previousCode = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-b8a49e87-code.boc'))[0]
+        expect(previousCode.hash().toString('hex').startsWith('b8a49e87')).toBe(true)
+        const state = await treasury.getTreasuryState()
+        const rewrite = async (code: Cell) => {
+            await blockchain.setShardAccount(
+                treasury.address,
+                createShardAccount({
+                    workchain: 0,
+                    address: treasury.address,
+                    code,
+                    data: treasuryConfigToCell(state),
+                    balance: await treasury.getBalance(),
+                }),
+            )
+        }
+        // the same storage, read by each code: the slots hold 600 and 50 GRAM under the old meaning, and
+        // 600 nanoGRAM per GRAM and 50 GRAM per GRAM (an absurd rate, but only the reading matters) under
+        // the new one
+        state.minEfficiency = 600n
+        state.seatFee = toNano('50')
+        // -1 makes the config writer use the old fields above for the two slots
+        state.poolFloorRate = -1n
+        state.minSeatRate = -1n
+        state.seatFeeRecipient = governor.address
+        await rewrite(previousCode)
+        const contract = await blockchain.getContract(treasury.address)
+        expect(new TupleReader((await contract.get('get_treasury_state')).stack).remaining).toEqual(33)
+        const old = await treasury.getTreasuryState()
+        expect([old.minEfficiency, old.seatFee, old.minSeatRate, old.poolFloorRate]).toEqual([
+            600n,
+            toNano('50'),
+            -1n,
+            -1n,
+        ])
+        expect(old.seatFeeRecipient).toEqualAddress(governor.address)
+
+        await rewrite(treasuryCode)
+        expect(new TupleReader((await contract.get('get_treasury_state')).stack).remaining).toEqual(35)
+        const now = await treasury.getTreasuryState()
+        expect([now.minEfficiency, now.seatFee, now.minSeatRate, now.poolFloorRate]).toEqual([
+            0n,
+            0n,
+            toNano('50'),
+            600n,
+        ])
+        expect(now.seatFeeRecipient).toEqualAddress(governor.address)
+        // and a state read from either writes back the same storage
+        expect(treasuryConfigToCell(now).hash()).toEqual(treasuryConfigToCell(state).hash())
     })
 
     it('should return wallet state', async () => {

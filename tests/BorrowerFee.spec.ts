@@ -230,11 +230,11 @@ describe('Borrower Fee', () => {
 
         // 101 max punishment + min_payment + the burn floor once the fee is on
         const collateral = toNano('101') + toNano(opts.minPayment) + (opts.borrowerFee === 0n ? 0n : minBurn)
-        await treasury.sendRequestLoan(borrower.getSender(), {
+        await treasury.sendRequestLoanV2(borrower.getSender(), {
             value: collateral + fees.requestLoanFee,
             roundSince: until1,
             loanAmount: '300000',
-            minPayment: opts.minPayment,
+            seatFee: opts.minPayment,
             maxStake: '0',
             newStakeMsg,
         })
@@ -426,7 +426,7 @@ describe('Borrower Fee', () => {
         expect(burned).toBeLessThan(toNano('1.7'))
     })
 
-    it('should rank a worse reward share strictly below a better one, however small the gap', async () => {
+    it('should rank by the seat fee rate alone, whatever reward share each request snapshotted', async () => {
         // The reason request_sort_key carries treasury_reward_share at its full 16 bits and the sorted
         // dict is keyed at 120 rather than 112.
         //
@@ -456,21 +456,21 @@ describe('Borrower Fee', () => {
         // protocol's value between them, which is the one case where a round is not uniform. The
         // request-time snapshot is what makes each keep the value it was made under.
         await treasury.sendSetRewardShare(governor.getSender(), { value: '0.1', newRewardShare: 26214n })
-        await treasury.sendRequestLoan(better.getSender(), {
+        await treasury.sendRequestLoanV2(better.getSender(), {
             value: toNano('151') + fees.requestLoanFee,
             roundSince: until,
             loanAmount: '302400',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '0',
             newStakeMsg: emptyNewStakeMsg,
         })
-        // One unit worse for the pool, invisible to an 8-bit slot.
+        // One unit worse for the pool.
         await treasury.sendSetRewardShare(governor.getSender(), { value: '0.1', newRewardShare: 26214n + 1n })
-        await treasury.sendRequestLoan(worse.getSender(), {
+        await treasury.sendRequestLoanV2(worse.getSender(), {
             value: toNano('151') + fees.requestLoanFee,
             roundSince: until,
-            loanAmount: '301300', // same efficiency bucket, smaller loan: the tiebreaker it would win on
-            minPayment: '50',
+            loanAmount: '301300', // the smaller loan, so the higher rate for the same 50
+            seatFee: '50',
             maxStake: '0',
             newStakeMsg: emptyNewStakeMsg,
         })
@@ -479,26 +479,26 @@ describe('Borrower Fee', () => {
         const sorted = participation.sorted
         expect(sorted?.size).toEqual(2)
 
-        // decide_loan_requests reads the dict from the top, so the better bid must hold the larger key.
+        // Since the seat fee auction (docs/specs/2026-12-09-seat-fee-auction.md) the key is the seat fee
+        // per GRAM and the loan size only: the share each request snapshotted still settles it, but no
+        // longer ranks it. The same 50 GRAM on the smaller loan is the higher rate, so it holds the top
+        // key, the worse share notwithstanding.
+        const sortKey = (seatFee: bigint, loan: bigint) => {
+            const units = loan >> 40n > 1n ? loan >> 40n : 1n
+            return (((seatFee << 48n) / loan) << 80n) + ((1n << 80n) - units)
+        }
         const keys = sorted?.keys() ?? []
-        const betterKey = keys[1]
-        const worseKey = keys[0]
-        expect(betterKey).toBeGreaterThan(worseKey)
-
+        expect(keys).toEqual([sortKey(toNano('50'), toNano('302400')), sortKey(toNano('50'), toNano('301300'))])
         const holder = (key: bigint) => {
             const bucket = sorted?.get(key)
             const addrs = bucket?.keys() ?? []
             return addrs[0]
         }
-        expect(holder(betterKey)).toEqual(BigInt('0x' + better.address.hash.toString('hex')))
-        expect(holder(worseKey)).toEqual(BigInt('0x' + worse.address.hash.toString('hex')))
-
-        // And the two must not share a key at all -- a tie is the failure mode, not just wrong order.
-        // With the shares truncated to 8 bits both keys read ...a799 99... and ...a799 98... as the same
-        // 0x99, leaving the loan-amount complement to decide: the worse bid's is the larger, so it
-        // would take the round. That is the concrete shape this test exists to prevent.
-        expect(betterKey).not.toEqual(worseKey)
-        expect(betterKey >> 80n).toBeGreaterThan(worseKey >> 80n)
+        expect(holder(keys[1])).toEqual(BigInt('0x' + worse.address.hash.toString('hex')))
+        expect(holder(keys[0])).toEqual(BigInt('0x' + better.address.hash.toString('hex')))
+        // and each request kept the share it was made under
+        expect((await treasury.getLoanRequest(until, better.address)).borrowerRewardShare).toEqual(26214n)
+        expect((await treasury.getLoanRequest(until, worse.address)).borrowerRewardShare).toEqual(26215n)
     })
 
     it('should tell an open request apart from no request at all', async () => {
@@ -519,11 +519,11 @@ describe('Borrower Fee', () => {
         expect(unknownRound.found).toBe(false)
 
         await treasury.sendSetRewardShare(governor.getSender(), { value: '0.1', newRewardShare: 26214n })
-        await treasury.sendRequestLoan(bidder.getSender(), {
+        await treasury.sendRequestLoanV2(bidder.getSender(), {
             value: toNano('151') + fees.requestLoanFee,
             roundSince: until,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '0',
             newStakeMsg: emptyNewStakeMsg,
         })
@@ -531,7 +531,8 @@ describe('Borrower Fee', () => {
         const bid = await treasury.getLoanRequest(until, bidder.address)
         expect(bid.found).toBe(true)
         expect(bid.stage).toEqual(ParticipationState.Open)
-        expect(bid.minPayment).toEqual(toNano('50'))
+        expect(bid.minPayment).toEqual(0n) // no pool floor is set
+        expect(bid.seatFee).toEqual(toNano('50'))
         expect(bid.borrowerRewardShare).toEqual(26214n)
         expect(bid.loanAmount).toEqual(toNano('300000'))
         expect(bid.requestFee).toEqual(0n)
@@ -541,6 +542,7 @@ describe('Borrower Fee', () => {
         expect(missing.found).toBe(false)
         expect(missing.stage).toEqual(ParticipationState.Open)
         expect(missing.minPayment).toEqual(0n)
+        expect(missing.seatFee).toEqual(0n)
     })
 
     it('should report the stage and the snapshotted fee as a round advances', async () => {

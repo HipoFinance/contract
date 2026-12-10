@@ -303,29 +303,23 @@ builder int_to_ton(int n) inline {
     return chars_to_string(chars);
 }
 
-int request_sort_key(int min_payment, int borrower_reward_share, int loan_amount) inline_ref {
+int request_sort_key(int seat_fee, int loan_amount) inline_ref {
     ;; sort based on:
-    ;;   1. efficieny
-    ;;   2. treasury reward share
-    ;;   3. least loan amount
+    ;;   1. seat fee rate, seat_fee / loan_amount, highest first
+    ;;   2. least loan amount
     ;;
-    ;; The key is 120 bits: 24 for efficieny, 16 for treasury_reward_share, 80 for the loan
-    ;; amount complement. That is an exact fit -- the largest key is precisely 2^120 - 1 -- so the
-    ;; sorted dict is keyed at 120 and nothing here may widen without widening that too.
-    ;;
-    ;; treasury_reward_share keeps its full 16 bits on purpose. Packing it into the 8 bits it used
-    ;; while borrower_reward_share was a uint8 would be monotone, so a worse offer could never
-    ;; outrank a better one -- but it would collapse offers within 1/256 of each other into a tie,
-    ;; and the tie falls through to the loan amount, where the smaller loan wins. A borrower could
-    ;; then bid up to 255/65535 worse for the pool, rank equally, and take the round on loan size.
-    ;; That band does not exist while the share is a uint8, because the next expressible value is a
-    ;; whole step worse; it would be created by widening the share and not the key.
-    int treasury_reward_share = 65535 - borrower_reward_share;
-    int min_payment_round = min_payment >> 30; ;; round to around 1 GRAM
+    ;; The key is 120 bits: 40 for the rate as a binary fraction, floor(seat_fee * 2^48 / loan_amount),
+    ;; and 80 for the loan amount complement. That is an exact fit, so the sorted dict is keyed at 120
+    ;; and nothing here may widen without widening that too. The rate part never saturates: the treasury
+    ;; refuses a bid with seat_fee * 2^48 >= 2^40 * loan_amount (a rate of 1/256 per GRAM or more), for
+    ;; normal bids and shrinks alike, so two different rates cannot tie at a cap. Within 2^-48 per
+    ;; nanoGRAM two rates tie and fall through to the loan amount, where the smaller loan wins (and in a
+    ;; bucket, the lower address). The reward share is not in the key: it is the protocol's, the same for
+    ;; every request. See docs/specs/2026-12-09-seat-fee-auction.md.
+    int rate = muldiv(seat_fee, 1 << 48, loan_amount);
     int loan_amount_round = max(1, loan_amount >> 40); ;; round to around 1100 GRAM
     int loan_amount_round_comp = (1 << 80) - loan_amount_round;
-    int efficieny = min((1 << 24) - 1, muldiv(min_payment_round, 1000, loan_amount_round));
-    return (efficieny << (16 + 80)) + (treasury_reward_share << 80) + loan_amount_round_comp;
+    return (rate << 80) + loan_amount_round_comp;
 }
 
 () check_new_stake_msg(slice cs) impure inline {

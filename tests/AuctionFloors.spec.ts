@@ -207,11 +207,11 @@ describe('Auction Floors', () => {
             const loan = await treasury.getLoanAddress(borrower.address, round.until1)
             borrowers.set(bid.name, borrower)
             loans.set(bid.name, loan)
-            await treasury.sendRequestLoan(borrower.getSender(), {
+            await treasury.sendRequestLoanV2(borrower.getSender(), {
                 value: toNano(bid.collateral) + fees.requestLoanFee,
                 roundSince: round.until1,
                 loanAmount: bid.loan,
-                minPayment: bid.minPayment,
+                seatFee: bid.minPayment,
                 maxStake: bid.maxStake ?? '0',
                 newStakeMsg: await createNewStakeMsg(loan, round.until1),
             })
@@ -259,27 +259,33 @@ describe('Auction Floors', () => {
         return results
     }
 
-    // request_efficiency, exactly as the contract computes it
-    const efficiency = (minPayment: bigint, loan: bigint) => {
-        const l = loan >> 40n
-        const e = ((minPayment >> 30n) * 1000n) / (l > 0n ? l : 1n)
-        return e < (1n << 24n) - 1n ? e : (1n << 24n) - 1n
-    }
-
-    async function setFloors(minEfficiency: bigint, minRequestStake: bigint, stakeCapFloor: bigint) {
-        const result = await treasury.sendSetAuctionFloors(governor.getSender(), {
-            value: '1',
-            minEfficiency,
-            minRequestStake,
-            stakeCapFloor,
-        })
-        expect(result.transactions).toHaveTransaction({
-            from: governor.address,
-            to: treasury.address,
-            body: bodyOp(op.setAuctionFloors),
-            success: true,
-        })
-        return result
+    // set_auction_floors_v2. A change of the pool floor rate is taken only in the fee-change window
+    // (docs/specs/2026-12-09-seat-fee-auction.md), so the helper opens it through the config: for the
+    // call, the current validator set ends so that participate_since of the round it names is now, with
+    // no participation for that round. The config is put back after.
+    async function setFloors(poolFloorRate: bigint, minRequestStake: bigint, stakeCapFloor: bigint) {
+        const saved = blockchain.config
+        const times = await treasury.getTimes()
+        const gap = times.nextRoundSince - times.participateSince
+        const electedFor = times.nextRoundSince - times.currentRoundSince
+        setConfig(blockchain, config.currentValidators, createVset(nowSec() + gap - electedFor, nowSec() + gap))
+        try {
+            const result = await treasury.sendSetAuctionFloorsV2(governor.getSender(), {
+                value: '1',
+                poolFloorRate,
+                minRequestStake,
+                stakeCapFloor,
+            })
+            expect(result.transactions).toHaveTransaction({
+                from: governor.address,
+                to: treasury.address,
+                body: bodyOp(op.setAuctionFloorsV2),
+                success: true,
+            })
+            return result
+        } finally {
+            blockchain.setConfig(saved)
+        }
     }
 
     // One request, straight to request_loan, for the refusal tests.
@@ -290,11 +296,11 @@ describe('Auction Floors', () => {
     ) {
         const borrower = await blockchain.treasury(name)
         const loan = await treasury.getLoanAddress(borrower.address, round.until1)
-        const result = await treasury.sendRequestLoan(borrower.getSender(), {
+        const result = await treasury.sendRequestLoanV2(borrower.getSender(), {
             value: toNano(bid.collateral) + fees.requestLoanFee,
             roundSince: round.until1,
             loanAmount: bid.loan,
-            minPayment: bid.minPayment,
+            seatFee: bid.minPayment,
             maxStake: bid.maxStake ?? '0',
             newStakeMsg: await createNewStakeMsg(loan, round.until1),
         })
@@ -305,7 +311,7 @@ describe('Auction Floors', () => {
         expect(result.transactions).toHaveTransaction({
             from: borrower,
             to: treasury.address,
-            body: bodyOp(op.requestLoan),
+            body: bodyOp(op.requestLoanV2),
             success: false,
             exitCode,
         })
@@ -314,25 +320,25 @@ describe('Auction Floors', () => {
 
     it('should start with every floor off, and let only the governor set them', async () => {
         const state = await treasury.getTreasuryState()
-        expect([state.minEfficiency, state.minRequestStake, state.stakeCapFloor]).toEqual([0n, 0n, 0n])
+        expect([state.poolFloorRate, state.minRequestStake, state.stakeCapFloor]).toEqual([0n, 0n, 0n])
 
         const stranger = await blockchain.treasury('stranger')
-        const denied = await treasury.sendSetAuctionFloors(stranger.getSender(), {
+        const denied = await treasury.sendSetAuctionFloorsV2(stranger.getSender(), {
             value: '1',
-            minEfficiency: 1n,
+            poolFloorRate: 1n,
             minRequestStake: 1n,
             stakeCapFloor: 1n,
         })
         expect(denied.transactions).toHaveTransaction({
             to: treasury.address,
-            body: bodyOp(op.setAuctionFloors),
+            body: bodyOp(op.setAuctionFloorsV2),
             success: false,
             exitCode: 103, // err::access_denied
         })
 
         await setFloors(640n, 800000n, 2760000n)
         const after = await treasury.getTreasuryState()
-        expect([after.minEfficiency, after.minRequestStake, after.stakeCapFloor]).toEqual([640n, 800000n, 2760000n])
+        expect([after.poolFloorRate, after.minRequestStake, after.stakeCapFloor]).toEqual([640n, 800000n, 2760000n])
         // the rest of the extension is untouched
         expect([after.rewardShare, after.governanceFee, after.borrowerFee]).toEqual([
             state.rewardShare,
@@ -343,7 +349,7 @@ describe('Auction Floors', () => {
         // the largest values the fields hold round-trip
         await setFloors((1n << 24n) - 1n, (1n << 32n) - 1n, (1n << 32n) - 1n)
         const max = await treasury.getTreasuryState()
-        expect([max.minEfficiency, max.minRequestStake, max.stakeCapFloor]).toEqual([
+        expect([max.poolFloorRate, max.minRequestStake, max.stakeCapFloor]).toEqual([
             (1n << 24n) - 1n,
             (1n << 32n) - 1n,
             (1n << 32n) - 1n,
@@ -351,15 +357,15 @@ describe('Auction Floors', () => {
     })
 
     it('should refuse a cap floor below the stake floor, but not a cap floor of 0', async () => {
-        const refused = await treasury.sendSetAuctionFloors(governor.getSender(), {
+        const refused = await treasury.sendSetAuctionFloorsV2(governor.getSender(), {
             value: '1',
-            minEfficiency: 0n,
+            poolFloorRate: 0n,
             minRequestStake: 800000n,
             stakeCapFloor: 799999n,
         })
         expect(refused.transactions).toHaveTransaction({
             to: treasury.address,
-            body: bodyOp(op.setAuctionFloors),
+            body: bodyOp(op.setAuctionFloorsV2),
             success: false,
             exitCode: 109, // err::invalid_parameters
         })
@@ -367,23 +373,24 @@ describe('Auction Floors', () => {
         await setFloors(0n, 800000n, 800000n)
     })
 
-    it('should refuse a bid below the efficiency floor, and accept one at it', async () => {
+    // The efficiency floor became the pool floor rate (docs/specs/2026-12-09-seat-fee-auction.md): it no
+    // longer refuses a bid, it sets the min_payment the bid owes the pool. SeatAuction.spec.ts tests the
+    // collateral it needs to the nanoGRAM.
+    it('should snapshot the pool floor into a bid as its min_payment, and charge nothing at 0', async () => {
         const round = await openRound()
-        const at = efficiency(toNano('400'), toNano('300000'))
-        await setFloors(at + 1n, 0n, 0n)
-        const low = await requestOnce(round, 'low', { loan: '300000', minPayment: '400', collateral: '501' })
-        expectRefused(low.result, low.borrower.address, 109) // err::invalid_parameters
-        expect(await treasury.getLoanRequest(round.until1, low.borrower.address)).toMatchObject({ found: false })
-        expect((await treasury.getTreasuryState()).totalBorrowersStake).toEqual(0n)
+        await setFloors(1333334n, 0n, 0n)
+        const floored = await requestOnce(round, 'floored', { loan: '300000', minPayment: '0', collateral: '1000' })
+        expect(floored.result.transactions).toHaveTransaction({ body: bodyOp(op.requestLoanV2), success: true })
+        // ceil(1333334 * 300000 / 10^9) GRAM
+        const m = (1333334n * toNano('300000') + 999_999_999n) / 1_000_000_000n
+        expect(m).toEqual(toNano('400.0002'))
+        expect((await treasury.getLoanRequest(round.until1, floored.borrower.address)).minPayment).toEqual(m)
 
-        await setFloors(at, 0n, 0n)
-        const ok = await requestOnce(round, 'ok', { loan: '300000', minPayment: '400', collateral: '501' })
-        expect(ok.result.transactions).toHaveTransaction({ body: bodyOp(op.requestLoan), success: true })
-
-        // 0 turns the floor off: a bid paying nothing is accepted again
+        // 0 turns the floor off: a bid paying nothing owes nothing
         await setFloors(0n, 0n, 0n)
-        const free = await requestOnce(round, 'free', { loan: '300000', minPayment: '0', collateral: '101' })
-        expect(free.result.transactions).toHaveTransaction({ body: bodyOp(op.requestLoan), success: true })
+        const free = await requestOnce(round, 'free', { loan: '300000', minPayment: '0', collateral: '102' })
+        expect(free.result.transactions).toHaveTransaction({ body: bodyOp(op.requestLoanV2), success: true })
+        expect((await treasury.getLoanRequest(round.until1, free.borrower.address)).minPayment).toEqual(0n)
     })
 
     it('should refuse a loan and collateral below the stake floor, and accept them at it', async () => {
@@ -396,7 +403,7 @@ describe('Auction Floors', () => {
         })
         expectRefused(short.result, short.borrower.address, 102) // err::insufficient_funds
         const ok = await requestOnce(round, 'ok', { loan: '300000', minPayment: '400', collateral: '501' })
-        expect(ok.result.transactions).toHaveTransaction({ body: bodyOp(op.requestLoan), success: true })
+        expect(ok.result.transactions).toHaveTransaction({ body: bodyOp(op.requestLoanV2), success: true })
     })
 
     it('should raise a cap below the floor to it, and leave a higher cap and no cap alone', async () => {
@@ -416,7 +423,7 @@ describe('Auction Floors', () => {
         })
         const none = await requestOnce(round, 'none', { loan: '300000', minPayment: '400', collateral: '501' })
         for (const r of [low, high, none]) {
-            expect(r.result.transactions).toHaveTransaction({ body: bodyOp(op.requestLoan), success: true })
+            expect(r.result.transactions).toHaveTransaction({ body: bodyOp(op.requestLoanV2), success: true })
         }
         expect((await treasury.getLoanRequest(round.until1, low.borrower.address)).maxStake).toEqual(toNano('400000'))
         expect((await treasury.getLoanRequest(round.until1, high.borrower.address)).maxStake).toEqual(toNano('500000'))
@@ -429,30 +436,34 @@ describe('Auction Floors', () => {
             collateral: '501',
             maxStake: '1',
         })
-        expect(raised.result.transactions).toHaveTransaction({ body: bodyOp(op.requestLoan), success: true })
+        expect(raised.result.transactions).toHaveTransaction({ body: bodyOp(op.requestLoanV2), success: true })
         expect((await treasury.getLoanRequest(round.until1, raised.borrower.address)).maxStake).toEqual(
             toNano('400000'),
         )
     })
 
+    // Since the seat fee auction a top-up is bounded by what the collateral can cover (formula 6 of
+    // docs/specs/2026-12-09-seat-fee-auction.md). A loan offering no seat fee with no pool floor has no
+    // such bound once its collateral is above the 101 GRAM punishment, so the free loans below put up
+    // 102; the capped one puts up enough that its cap, not its collateral, binds.
     it('should hand a capped loan’s excess to the uncapped loan beside it', async () => {
         const round = await openRound()
         const { staked } = await stake(round, [
-            { name: 'capped', loan: '300000', minPayment: '60', collateral: '161', maxStake: '310000' },
-            { name: 'free', loan: '350000', minPayment: '0', collateral: '101' },
+            { name: 'capped', loan: '300000', minPayment: '60', collateral: '1000', maxStake: '310000' },
+            { name: 'free', loan: '350000', minPayment: '0', collateral: '102' },
         ])
         const capped = must(staked.get('capped'))
         const free = must(staked.get('free'))
         const participation = await treasury.getParticipation(round.until1)
         const lent = capped.loanAmount + capped.accrueAmount + free.loanAmount + free.accrueAmount
 
-        expect(capped.accrueAmount).toEqual(toNano('310000') - toNano('300000') - toNano('161'))
+        expect(capped.accrueAmount).toEqual(toNano('310000') - toNano('300000') - toNano('1000'))
         // nothing is left unlent: the free loan took the rest
         expect(must(participation.totalStaked)).toEqual(lent)
         const pool = toNano('700000')
         expect(lent).toBeGreaterThan(pool - toNano('1'))
         expect(free.minPayment).toEqual(0n)
-        expect(capped.minPayment).toEqual(scaled(toNano('60'), capped.loanAmount, capped.accrueAmount))
+        expect(capped.seatFee).toEqual(scaled(toNano('60'), capped.loanAmount, capped.accrueAmount))
     })
 
     it('should fill loans in order of their room, whatever order they arrive in', async () => {
@@ -460,15 +471,15 @@ describe('Auction Floors', () => {
         // uncapped loan takes what is left
         const round = await openRound('1500000')
         const { staked } = await stake(round, [
-            { name: 'free', loan: '300000', minPayment: '0', collateral: '101' },
-            { name: 'loose', loan: '300000', minPayment: '0', collateral: '101', maxStake: '500000' },
-            { name: 'tight', loan: '300000', minPayment: '0', collateral: '101', maxStake: '310101' },
+            { name: 'free', loan: '300000', minPayment: '0', collateral: '102' },
+            { name: 'loose', loan: '300000', minPayment: '0', collateral: '102', maxStake: '500000' },
+            { name: 'tight', loan: '300000', minPayment: '0', collateral: '102', maxStake: '310102' },
         ])
         const tight = must(staked.get('tight'))
         const loose = must(staked.get('loose'))
         const free = must(staked.get('free'))
         expect(tight.accrueAmount).toEqual(toNano('10000'))
-        expect(loose.accrueAmount).toEqual(toNano('500000') - toNano('300000') - toNano('101'))
+        expect(loose.accrueAmount).toEqual(toNano('500000') - toNano('300000') - toNano('102'))
         const lent =
             tight.loanAmount +
             tight.accrueAmount +
@@ -485,8 +496,8 @@ describe('Auction Floors', () => {
     it('should share exactly in proportion while no cap binds', async () => {
         const round = await openRound('1000000')
         const { staked } = await stake(round, [
-            { name: 'one', loan: '300000', minPayment: '0', collateral: '101', maxStake: '5000000' },
-            { name: 'two', loan: '600000', minPayment: '0', collateral: '101' },
+            { name: 'one', loan: '300000', minPayment: '0', collateral: '102', maxStake: '5000000' },
+            { name: 'two', loan: '600000', minPayment: '0', collateral: '102' },
         ])
         const one = must(staked.get('one'))
         const two = must(staked.get('two'))
@@ -500,8 +511,8 @@ describe('Auction Floors', () => {
         // round 1790529288's shape: two loans ranked first and capped at their own size, and a larger
         // one behind them that does not fit in what they leave
         const bids = [
-            { name: 'r1', loan: '400000', minPayment: '280', collateral: '400', maxStake: '400700' },
-            { name: 'r2', loan: '400000', minPayment: '280', collateral: '400', maxStake: '400700' },
+            { name: 'r1', loan: '400000', minPayment: '280', collateral: '700', maxStake: '400700' },
+            { name: 'r2', loan: '400000', minPayment: '280', collateral: '700', maxStake: '400700' },
             { name: 'big', loan: '800000', minPayment: '500', collateral: '700', maxStake: '1600000' },
         ]
         const [without, withFloors] = await fromSameState(

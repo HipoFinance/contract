@@ -12,8 +12,10 @@ const int err::invalid_comment = 108;
 const int err::invalid_parameters = 109;
 const int err::deposit_too_small = 110;
 const int err::deciding_loans = 111;
-const int err::seat_fee_mismatch = 112;
+;; 112 was err::seat_fee_mismatch, thrown while a bid stated a flat fee that had to match the config's.
+;; Since the seat fee auction the bid IS the fee, so nothing throws it. Retired: never reuse it.
 const int err::seat_fee_change_window = 113;
+const int err::seat_fee_too_low = 114;
 
 const int err::not_accepting_loan_requests = 201;
 const int err::unable_to_participate = 202;
@@ -80,7 +82,9 @@ const int op::send_unstake_all = 0x45baeda9;
 const int op::reserve_tokens = 0x386a358b;
 const int op::mint_tokens = 0x42684479;
 const int op::burn_tokens = 0x7cffe1ee;
-const int op::request_loan = 0x36335da9;
+;; 0x36335da9 was op::request_loan, which carried a min_payment bid. Since the seat fee auction the
+;; router refuses it with err::invalid_op, so its collateral bounces. Retired: never reuse it.
+const int op::request_loan_v2 = 0x77d54089;
 const int op::participate_in_election = 0x574a297b;
 const int op::decide_loan_requests = 0x6a31d344;
 const int op::process_loan_requests = 0x071d07cc;
@@ -98,8 +102,11 @@ const int op::set_stopped = 0x0e5e9773;
 const int op::set_governance_fee = 0x470fe5f6;
 const int op::set_borrower_fee = 0x3b9a4c17;
 const int op::set_reward_share = 0x5e2c7a08;
-const int op::set_auction_floors = 0x499d2e25;
-const int op::set_seat_fee = 0x13d0fae9;
+;; 0x499d2e25 was op::set_auction_floors (with min_efficiency) and 0x13d0fae9 op::set_seat_fee (a flat
+;; fee). Both are refused with err::invalid_op since the seat fee auction, so a multisig transaction
+;; built in the old units fails instead of setting a rate. Retired: never reuse them.
+const int op::set_auction_floors_v2 = 0x233420ab;
+const int op::set_seat_rate = 0x2e17c4b1;
 const int op::set_rounds_imbalance = 0x1b4463b6;
 const int op::set_deficit = 0x75be0d1a;
 const int op::send_message_to_loan = 0x0e93f65b;
@@ -213,9 +220,9 @@ const int gas::migrate_wallet_cost = 14796;
 const int gas::proxy_merge_wallet = 7841;
 const int gas::merge_wallet = 7443;
 
-const int gas::request_loan = 50000;
+const int gas::request_loan = 51000;
 const int gas::participate_in_election = 29000;
-const int gas::decide_loan_requests = 24000;
+const int gas::decide_loan_requests = 28000;
 const int gas::process_loan_requests = 32000;
 const int gas::proxy_new_stake = 8000;
 const int gas::vset_changed = 11000;
@@ -240,10 +247,11 @@ const int fee::new_stake_confirmation = 1000000000; ;; 1 GRAM
 ;; punished. Only ever charged while borrower_fee > 0, and always clamped to the funds the
 ;; borrower actually has left, so it can never drive the loan_result payout negative.
 const int fee::min_burn = 1000000000; ;; 1 GRAM
-;; The most set_seat_fee accepts. Far above any price a seat could fetch; its job is to catch a value
-;; sent in GRAM where nanoGRAM was meant (or the reverse), which would otherwise refuse every bid and
-;; leave the pool unlent for a round. See docs/specs/2026-12-01-seat-fee.md.
-const int fee::max_seat_fee = 1000000000000; ;; 1,000 GRAM
+;; The most set_seat_rate accepts for the minimum seat rate, in nanoGRAM per GRAM lent: 1,000 GRAM per
+;; million GRAM lent. Far above any rate a seat could fetch; its job is to catch a value in the wrong
+;; units, which would otherwise refuse every bid and leave the pool unlent for a round. See
+;; docs/specs/2026-12-09-seat-fee-auction.md.
+const int fee::max_seat_rate = 1000000;
 
 ;; The auction floors' stakes are stored in whole GRAM; this turns them into nanoGRAM.
 const int one_gram = 1000000000;

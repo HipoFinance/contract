@@ -170,7 +170,7 @@ describe('Stake Cap', () => {
     })
 
     const idOf = (a: Address) => BigInt('0x' + a.hash.toString('hex'))
-    // min_payment scaled to the whole stake, exactly as decide_loan_requests computes it
+    // F (once min_payment) scaled to the whole stake, exactly as decide_loan_requests computes it
     const scaled = (minPayment: bigint, loan: bigint, accrue: bigint) => (minPayment * (loan + accrue)) / loan
 
     interface Bid {
@@ -216,11 +216,11 @@ describe('Stake Cap', () => {
             const loan = await treasury.getLoanAddress(borrower.address, round.until1)
             borrowers.set(bid.name, borrower)
             loans.set(bid.name, loan)
-            await treasury.sendRequestLoan(borrower.getSender(), {
+            await treasury.sendRequestLoanV2(borrower.getSender(), {
                 value: toNano(bid.collateral) + fees.requestLoanFee,
                 roundSince: round.until1,
                 loanAmount: bid.loan,
-                minPayment: bid.minPayment,
+                seatFee: bid.minPayment,
                 maxStake: bid.maxStake ?? '0',
                 newStakeMsg: await createNewStakeMsg(loan, round.until1),
             })
@@ -368,10 +368,13 @@ describe('Stake Cap', () => {
         ])
     }
 
+    // Since the seat fee auction, a loan's top-up is bounded by what its collateral can cover of the
+    // scaled F' (formula 6 of docs/specs/2026-12-09-seat-fee-auction.md): collateral 1500 for F = 400 on
+    // 300,000 leaves room for about 750,000, more than the pool holds, so the cap is what binds here.
     it('should decide a request with no cap exactly as one whose cap does not bind', async () => {
         const runs = await fromSameState(['0', '10000000'], async (round, maxStake) => {
             const { staked } = await stake(round, [
-                { name: 'borrower', loan: '300000', minPayment: '400', collateral: '501', maxStake },
+                { name: 'borrower', loan: '300000', minPayment: '400', collateral: '1500', maxStake },
             ])
             return must(staked.get('borrower'))
         })
@@ -387,7 +390,7 @@ describe('Stake Cap', () => {
     it('should stop the accrual at the cap and keep the excess in the treasury', async () => {
         const runs = await fromSameState(['0', '400000'], async (round, maxStake) => {
             const { staked } = await stake(round, [
-                { name: 'borrower', loan: '300000', minPayment: '400', collateral: '501', maxStake },
+                { name: 'borrower', loan: '300000', minPayment: '400', collateral: '1500', maxStake },
             ])
             const participation = await treasury.getParticipation(round.until1)
             return {
@@ -398,11 +401,11 @@ describe('Stake Cap', () => {
         })
         const [uncapped, capped] = runs
 
-        expect(capped.request.accrueAmount).toEqual(toNano('400000') - toNano('300000') - toNano('501'))
+        expect(capped.request.accrueAmount).toEqual(toNano('400000') - toNano('300000') - toNano('1500'))
         expect(capped.request.loanAmount + capped.request.accrueAmount + capped.request.stakeAmount).toEqual(
             toNano('400000'),
         )
-        expect(capped.request.minPayment).toEqual(
+        expect(capped.request.seatFee).toEqual(
             scaled(toNano('400'), capped.request.loanAmount, capped.request.accrueAmount),
         )
         expect(capped.totalStaked).toEqual(capped.request.loanAmount + capped.request.accrueAmount)
@@ -419,14 +422,14 @@ describe('Stake Cap', () => {
         // leaves anything unlent while another accepted loan has room: the excess moves, it does not stay.
         const runs = await fromSameState(['0', '310000'], async (round, maxStake) => {
             const { staked } = await stake(round, [
-                { name: 'capped', loan: '300000', minPayment: '60', collateral: '161', maxStake },
-                { name: 'free', loan: '350000', minPayment: '0', collateral: '101' },
+                { name: 'capped', loan: '300000', minPayment: '60', collateral: '1000', maxStake },
+                { name: 'free', loan: '350000', minPayment: '0', collateral: '102' },
             ])
             return { capped: must(staked.get('capped')), free: must(staked.get('free')) }
         })
         const [before, after] = runs
 
-        expect(after.capped.accrueAmount).toEqual(toNano('310000') - toNano('300000') - toNano('161'))
+        expect(after.capped.accrueAmount).toEqual(toNano('310000') - toNano('300000') - toNano('1000'))
         expect(after.capped.accrueAmount).toBeLessThan(before.capped.accrueAmount)
         const moved = before.capped.accrueAmount - after.capped.accrueAmount
         const gained = after.free.accrueAmount - before.free.accrueAmount
@@ -440,11 +443,11 @@ describe('Stake Cap', () => {
         const borrower = await blockchain.treasury('borrower')
         const loan = await treasury.getLoanAddress(borrower.address, round.until1)
         const request = async (maxStake: string) =>
-            treasury.sendRequestLoan(borrower.getSender(), {
+            treasury.sendRequestLoanV2(borrower.getSender(), {
                 value: toNano('501') + fees.requestLoanFee,
                 roundSince: round.until1,
                 loanAmount: '300000',
-                minPayment: '400',
+                seatFee: '400',
                 maxStake,
                 newStakeMsg: await createNewStakeMsg(loan, round.until1),
             })
@@ -453,7 +456,7 @@ describe('Stake Cap', () => {
         expect(refused.transactions).toHaveTransaction({
             from: borrower.address,
             to: treasury.address,
-            body: bodyOp(op.requestLoan),
+            body: bodyOp(op.requestLoanV2),
             success: false,
             exitCode: 109, // err::invalid_parameters
         })
@@ -466,7 +469,7 @@ describe('Stake Cap', () => {
         expect((await treasury.getTreasuryState()).totalBorrowersStake).toEqual(0n)
 
         const accepted = await request('300501')
-        expect(accepted.transactions).toHaveTransaction({ body: bodyOp(op.requestLoan), success: true })
+        expect(accepted.transactions).toHaveTransaction({ body: bodyOp(op.requestLoanV2), success: true })
 
         const since2 = nowSec() - round.times.participateSince + round.times.currentRoundSince
         setConfig(blockchain, config.currentValidators, createVset(since2, since2 + round.electedFor))
@@ -474,7 +477,7 @@ describe('Stake Cap', () => {
         await treasury.sendParticipateInElection({ roundSince: round.until1 })
         const staked = must((await treasury.getParticipation(round.until1)).staked?.get(idOf(borrower.address)))
         expect(staked.accrueAmount).toEqual(0n)
-        expect(staked.minPayment).toEqual(toNano('400'))
+        expect(staked.seatFee).toEqual(toNano('400'))
     })
 
     it('should refuse a request in the format before the cap, and bounce its collateral', async () => {
@@ -533,11 +536,11 @@ describe('Stake Cap', () => {
         const loan = await treasury.getLoanAddress(borrower.address, round.until1)
         const newStakeMsg = await createNewStakeMsg(loan, round.until1)
         const request = (value: bigint, maxStake?: string) =>
-            treasury.sendRequestLoan(borrower.getSender(), {
+            treasury.sendRequestLoanV2(borrower.getSender(), {
                 value,
                 roundSince: round.until1,
                 loanAmount: '300000',
-                minPayment: '400',
+                seatFee: '400',
                 maxStake: maxStake ?? '0',
                 newStakeMsg,
             })
@@ -551,7 +554,7 @@ describe('Stake Cap', () => {
         expect(await cap()).toEqual(toNano('350000'))
         // too low for the collateral already staked: refused, and the standing request is untouched
         const refused = await request(fees.requestLoanFee, '300000')
-        expect(refused.transactions).toHaveTransaction({ body: bodyOp(op.requestLoan), success: false })
+        expect(refused.transactions).toHaveTransaction({ body: bodyOp(op.requestLoanV2), success: false })
         expect(await cap()).toEqual(toNano('350000'))
         await request(fees.requestLoanFee, '0')
         expect(await cap()).toEqual(0n)
@@ -568,13 +571,28 @@ describe('Stake Cap', () => {
         const now = Math.floor(Date.now() / 1000)
         blockchain.now = now
         const round = await openRound()
+        // a pool floor of 400 GRAM on this loan (ceil(1333334 * 300000 / 10^9) = 400.0002), written into
+        // storage because the rate changes only in the fee-change window; the collateral leaves room for
+        // the loan to take the whole pool (formula 6 of docs/specs/2026-12-09-seat-fee-auction.md)
+        const floored = await treasury.getTreasuryState()
+        floored.poolFloorRate = 1333334n
+        await blockchain.setShardAccount(
+            treasury.address,
+            createShardAccount({
+                workchain: 0,
+                address: treasury.address,
+                code: treasuryCode,
+                data: treasuryConfigToCell(floored),
+                balance: await treasury.getBalance(),
+            }),
+        )
         const borrower = await blockchain.treasury('borrower')
         const loan = await treasury.getLoanAddress(borrower.address, round.until1)
-        await treasury.sendRequestLoan(borrower.getSender(), {
-            value: toNano('501') + fees.requestLoanFee,
+        await treasury.sendRequestLoanV2(borrower.getSender(), {
+            value: toNano('1100') + fees.requestLoanFee,
             roundSince: round.until1,
             loanAmount: '300000',
-            minPayment: '400',
+            seatFee: '0',
             maxStake: '400000',
             newStakeMsg: await createNewStakeMsg(loan, round.until1),
         })

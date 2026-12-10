@@ -154,14 +154,12 @@ describe('Soft Close', () => {
     const idOf = (a: Address) => BigInt('0x' + a.hash.toString('hex'))
     const G = (gram: number | string) => toNano(gram)
 
-    // request_sort_key, exactly as utils.fc computes it (payment >> 30, loan >> 40, smaller loan higher)
-    function keyOf(minPayment: bigint, loan: bigint, borrowerRewardShare: bigint) {
-        const pr = minPayment >> 30n
+    // request_sort_key, exactly as utils.fc computes it since the seat fee auction: the seat fee per GRAM,
+    // floor(F * 2^48 / L), in the top 40 bits, then 2^80 minus the loan in 2^40 nanoGRAM units (smaller
+    // loan higher). The reward share is no longer part of it.
+    function keyOf(seatFee: bigint, loan: bigint) {
         const lr = loan >> 40n > 1n ? loan >> 40n : 1n
-        const comp = (1n << 80n) - lr
-        let eff = (pr * 1000n) / lr
-        if (eff > (1n << 24n) - 1n) eff = (1n << 24n) - 1n
-        return (eff << 96n) + ((65535n - borrowerRewardShare) << 80n) + comp
+        return (((seatFee << 48n) / loan) << 80n) + ((1n << 80n) - lr)
     }
     const SHARE = 1799n // rewardShare the treasury is deployed with, snapshotted into every request
 
@@ -228,11 +226,11 @@ describe('Soft Close', () => {
         const loanAddress = await treasury.getLoanAddress(borrower.address, r.until1)
         const collateral = opts.collateral ?? String(Number(minPayment / G(1)) + 1500)
         const value = toNano(collateral) + fees.requestLoanFee
-        const result = await treasury.sendRequestLoan(borrower.getSender(), {
+        const result = await treasury.sendRequestLoanV2(borrower.getSender(), {
             value,
             roundSince: r.until1,
             loanAmount: loan,
-            minPayment,
+            seatFee: minPayment,
             maxStake: opts.maxStake ?? 0n,
             newStakeMsg: await createNewStakeMsg(loanAddress, r.until1),
         })
@@ -243,7 +241,7 @@ describe('Soft Close', () => {
         expect(result.transactions).toHaveTransaction({
             from: borrower,
             to: treasury.address,
-            body: bodyOp(op.requestLoan),
+            body: bodyOp(op.requestLoanV2),
             success: true,
         })
     }
@@ -252,7 +250,7 @@ describe('Soft Close', () => {
         expect(result.transactions).toHaveTransaction({
             from: borrower,
             to: treasury.address,
-            body: bodyOp(op.requestLoan),
+            body: bodyOp(op.requestLoanV2),
             success: false,
             exitCode: NOT_ACCEPTING,
         })
@@ -545,20 +543,21 @@ describe('Soft Close', () => {
 
     it('should accept a shrink with L1 < L0 and k1 <= k0, update the stake as a replacement does, and keep S', async () => {
         const r = await setup()
-        // 399500 and 400000 share a loan unit (>> 40), so the same payment gives the same key
+        // 399500 and 400000 share a loan unit (>> 40), so the same rate gives the same key
         const loan1 = G(399500)
-        expect(keyOf(P0, loan1, SHARE)).toEqual(keyOf(P0, L0, SHARE))
+        const pay1 = (P0 * loan1) / L0 // 599.25, exactly the rate of 600 on 400000
+        expect(keyOf(pay1, loan1)).toEqual(keyOf(P0, L0))
         const x = await req(r, 'x', L0, P0, early(r))
         accepted(x.result, x.borrower.address)
         const stakeBefore = (await treasury.getTreasuryState()).totalBorrowersStake
         const feesBefore = (await treasury.getTreasuryState()).totalRequestFees
         const Sbefore = await storedS(r)
 
-        const shrink = await req(r, 'x', loan1, P0, r.B + 10, { collateral: '1' })
+        const shrink = await req(r, 'x', loan1, pay1, r.B + 10, { collateral: '1' })
         accepted(shrink.result, shrink.borrower.address)
         const request = await treasury.getLoanRequest(r.until1, x.borrower.address)
         expect(request.loanAmount).toEqual(loan1)
-        expect(request.minPayment).toEqual(P0)
+        expect(request.seatFee).toEqual(pay1)
         const state = await treasury.getTreasuryState()
         expect(state.totalBorrowersStake).toEqual(stakeBefore + toNano('1'))
         expect(state.totalRequestFees).toEqual(feesBefore)
@@ -584,8 +583,8 @@ describe('Soft Close', () => {
         },
         {
             label: 'a key that rises past another request’s key',
-            // R sits strictly between k0 and k1
-            rivals: [{ who: 'hi', loan: L0, pay: 559n << 30n }],
+            // R sits strictly between k0 and k1: the same rate on a loan between L1 and L0
+            rivals: [{ who: 'hi', loan: G(350000), pay: G(525) }],
             shrink: { loan: L1, pay: P1 },
         },
         {
@@ -625,9 +624,9 @@ describe('Soft Close', () => {
                 accepted(rv.result, rv.borrower.address)
             }
             if (refusal.label.startsWith('a key that rises past')) {
-                const k0 = keyOf(P0, L0, SHARE)
-                const k1 = keyOf(P1, L1, SHARE)
-                const kr = keyOf(559n << 30n, L0, SHARE)
+                const k0 = keyOf(P0, L0)
+                const k1 = keyOf(P1, L1)
+                const kr = keyOf(G(525), G(350000))
                 expect(k0 < kr && kr < k1).toBe(true)
             }
             const before = await snapshotState()
@@ -640,7 +639,7 @@ describe('Soft Close', () => {
             // the old request stands
             const request = await treasury.getLoanRequest(r.until1, x.borrower.address)
             expect(request.loanAmount).toEqual(standing.loan)
-            expect(request.minPayment).toEqual(standing.pay)
+            expect(request.seatFee).toEqual(standing.pay)
         })
     }
 
@@ -658,16 +657,17 @@ describe('Soft Close', () => {
         await blockchain.loadFrom(book)
         setConfig(blockchain, config.currentValidators, createVset(r.since1, r.until1))
         blockchain.now = r.B
-        const floors = await treasury.sendSetAuctionFloors(governor.getSender(), {
+        // the pool floor rate stays 0, so no fee-change window is needed
+        const floors = await treasury.sendSetAuctionFloorsV2(governor.getSender(), {
             value: '1',
-            minEfficiency: 0n,
+            poolFloorRate: 0n,
             minRequestStake: 0n,
             stakeCapFloor: 460000n, // whole GRAM, above M0
         })
         expect(floors.transactions).toHaveTransaction({
             from: governor.address,
             to: treasury.address,
-            body: bodyOp(op.setAuctionFloors),
+            body: bodyOp(op.setAuctionFloorsV2),
             success: true,
         })
         const before = await snapshotState()
@@ -680,7 +680,7 @@ describe('Soft Close', () => {
     it('should accept a shrink at the exact price whose key rises but passes nobody', async () => {
         const r = await setup()
         const [name] = await namesByAddress()
-        expect(keyOf(P1, L1, SHARE) > keyOf(P0, L0, SHARE)).toBe(true)
+        expect(keyOf(P1, L1) > keyOf(P0, L0)).toBe(true)
         const x = await req(r, name, L0, P0, early(r))
         accepted(x.result, x.borrower.address)
         // one rival far above both keys, one far below
@@ -688,15 +688,15 @@ describe('Soft Close', () => {
         const lo = await req(r, 'lo', L0, G(300), early(r))
         accepted(hi.result, hi.borrower.address)
         accepted(lo.result, lo.borrower.address)
-        expect(keyOf(G(900), L0, SHARE) > keyOf(P1, L1, SHARE)).toBe(true)
-        expect(keyOf(G(300), L0, SHARE) < keyOf(P0, L0, SHARE)).toBe(true)
+        expect(keyOf(G(900), L0) > keyOf(P1, L1)).toBe(true)
+        expect(keyOf(G(300), L0) < keyOf(P0, L0)).toBe(true)
 
         const shrink = await req(r, name, L1, P1, r.B + 5, { collateral: '0' })
         accepted(shrink.result, shrink.borrower.address)
         const participation = await treasury.getParticipation(r.until1)
-        const k1 = keyOf(P1, L1, SHARE)
+        const k1 = keyOf(P1, L1)
         expect(participation.sorted?.get(k1)?.has(idOf(x.borrower.address))).toBe(true)
-        expect(participation.sorted?.has(keyOf(P0, L0, SHARE))).toBe(false)
+        expect(participation.sorted?.has(keyOf(P0, L0))).toBe(false)
         expect((await treasury.getLoanRequest(r.until1, x.borrower.address)).loanAmount).toEqual(L1)
     })
 
@@ -708,12 +708,12 @@ describe('Soft Close', () => {
         accepted(x.result, x.borrower.address)
         accepted(y.result, y.borrower.address)
         expect(idOf(x.borrower.address) < idOf(y.borrower.address)).toBe(true)
-        expect(keyOf(P1, L1, SHARE) > keyOf(P0, L0, SHARE)).toBe(true)
+        expect(keyOf(P1, L1) > keyOf(P0, L0)).toBe(true)
         const shrink = await req(r, lowName, L1, P1, r.B + 5, { collateral: '0' })
         accepted(shrink.result, shrink.borrower.address)
         const participation = await treasury.getParticipation(r.until1)
-        expect(participation.sorted?.get(keyOf(P1, L1, SHARE))?.has(idOf(x.borrower.address))).toBe(true)
-        expect(participation.sorted?.get(keyOf(P0, L0, SHARE))?.has(idOf(y.borrower.address))).toBe(true)
+        expect(participation.sorted?.get(keyOf(P1, L1))?.has(idOf(x.borrower.address))).toBe(true)
+        expect(participation.sorted?.get(keyOf(P0, L0))?.has(idOf(y.borrower.address))).toBe(true)
     })
 
     it('should keep the old share and request fee on a no-op shrink after the governor changed them', async () => {
@@ -748,7 +748,7 @@ describe('Soft Close', () => {
         expect(after.requestFee).toEqual(0n)
         expect(after.loanAmount).toEqual(L0)
         const participation = await treasury.getParticipation(r.until1)
-        expect(participation.sorted?.get(keyOf(P0, L0, SHARE))?.has(idOf(x.borrower.address))).toBe(true)
+        expect(participation.sorted?.get(keyOf(P0, L0))?.has(idOf(x.borrower.address))).toBe(true)
     })
 
     it('should accept a shrink after config 16 lowered max_validators below size, and evict nobody', async () => {
@@ -791,9 +791,9 @@ describe('Soft Close', () => {
         const LB = G(600000)
         const LC = G(400000)
         const PC = G(600)
-        expect(keyOf(PA0, A0, SHARE) > keyOf(PB, LB, SHARE)).toBe(true)
-        expect(keyOf(PB, LB, SHARE) > keyOf(PC, LC, SHARE)).toBe(true)
-        expect(keyOf(PA1, A1, SHARE) > keyOf(PB, LB, SHARE)).toBe(true) // the shrink does not pass B
+        expect(keyOf(PA0, A0) > keyOf(PB, LB)).toBe(true)
+        expect(keyOf(PB, LB) > keyOf(PC, LC)).toBe(true)
+        expect(keyOf(PA1, A1) > keyOf(PB, LB)).toBe(true) // the shrink does not pass B
 
         const r = await setup('1000000')
         const a = await req(r, 'a', A0, PA0, early(r), { collateral: '1500' })
@@ -811,7 +811,7 @@ describe('Soft Close', () => {
                 // no key rose past another's
                 const sorted = (await treasury.getParticipation(r.until1)).sorted
                 const keys = [...(sorted?.keys() ?? [])].sort((p, q) => (p < q ? 1 : -1))
-                expect(keys).toEqual([keyOf(PA1, A1, SHARE), keyOf(PB, LB, SHARE), keyOf(PC, LC, SHARE)])
+                expect(keys).toEqual([keyOf(PA1, A1), keyOf(PB, LB), keyOf(PC, LC)])
             }
             await participate(r, r.D)
             const staked = (await treasury.getParticipation(r.until1)).staked
@@ -844,8 +844,8 @@ describe('Soft Close', () => {
         const x = await req(r, highName, L0, P0, early(r))
         accepted(y.result, y.borrower.address)
         accepted(x.result, x.borrower.address)
-        const kx = keyOf(P0, L0, SHARE)
-        const kz = keyOf(P1, L1, SHARE)
+        const kx = keyOf(P0, L0)
+        const kz = keyOf(P1, L1)
         expect(kz > kx).toBe(true) // the snipe outranks both
         const z = await req(r, 'sniper', L1, P1, r.B - 300)
         accepted(z.result, z.borrower.address)
@@ -853,7 +853,7 @@ describe('Soft Close', () => {
 
         // X answers inside the new window with a higher price, a normal request
         const answerPay = G(610)
-        const ka = keyOf(answerPay, L0, SHARE)
+        const ka = keyOf(answerPay, L0)
         expect(ka > kz).toBe(true)
         const answer = await req(r, highName, L0, answerPay, r.B + 599, { collateral: '0' })
         accepted(answer.result, answer.borrower.address)
@@ -980,6 +980,7 @@ describe('Soft Close', () => {
         const shrunkLoan = G(700000)
         const shrunkPay = G(1050) // the same price per GRAM
         const standingBorrower = await bc.treasury('standing')
+        // the fixture's code takes the request_loan of its day
         const liveRequest = await live.sendRequestLoan(standingBorrower.getSender(), {
             value: G(1500) + G(2),
             roundSince,
@@ -1011,18 +1012,18 @@ describe('Soft Close', () => {
 
         bc.now = B + 100
         const newcomer = await bc.treasury('newcomer')
-        const refused = await live.sendRequestLoan(newcomer.getSender(), {
+        const refused = await live.sendRequestLoanV2(newcomer.getSender(), {
             value: G(1500) + G(2),
             roundSince,
             loanAmount: liveLoan,
-            minPayment: livePay,
+            seatFee: livePay,
             maxStake: 0n,
             newStakeMsg: emptyNewStakeMsg,
         })
         expect(refused.transactions).toHaveTransaction({
             from: newcomer.address,
             to: liveAddress,
-            body: bodyOp(op.requestLoan),
+            body: bodyOp(op.requestLoanV2),
             success: false,
             exitCode: NOT_ACCEPTING,
         })
@@ -1032,23 +1033,26 @@ describe('Soft Close', () => {
             inMessageBounced: true,
         })
 
-        // this blockchain has the sandbox's default prices, so the fee is the upgraded code's own
+        // this blockchain has the sandbox's default prices, so the fee is the upgraded code's own. The
+        // standing request carries no seat fee, so the shrink offers none; its min_payment is scaled at
+        // the price it was made at, ceil(1200 * 700000 / 800000) = 1050
         const liveFees = await live.getTreasuryFees(0n)
-        const shrink = await live.sendRequestLoan(standingBorrower.getSender(), {
+        const shrink = await live.sendRequestLoanV2(standingBorrower.getSender(), {
             value: liveFees.requestLoanFee,
             roundSince,
             loanAmount: shrunkLoan,
-            minPayment: shrunkPay,
+            seatFee: 0n,
             maxStake: 0n,
             newStakeMsg: emptyNewStakeMsg,
         })
         expect(shrink.transactions).toHaveTransaction({
             from: standingBorrower.address,
             to: liveAddress,
-            body: bodyOp(op.requestLoan),
+            body: bodyOp(op.requestLoanV2),
             success: true,
         })
-        expect((await live.getLoanRequest(roundSince, standingBorrower.address)).loanAmount).toEqual(shrunkLoan)
+        const shrunk = await live.getLoanRequest(roundSince, standingBorrower.address)
+        expect([shrunk.loanAmount, shrunk.minPayment, shrunk.seatFee]).toEqual([shrunkLoan, shrunkPay, 0n])
     })
 
     it('should keep the close and the book of an open round across a rollback to the live code and the upgrade back', async () => {
@@ -1166,7 +1170,7 @@ describe('Soft Close', () => {
             const q = await req(r, `rv${String(i)}`, L0, G(700 + i * 20), early(r))
             accepted(q.result, q.borrower.address)
         }
-        expect(keyOf(P1, L1, SHARE) > keyOf(P0, L0, SHARE)).toBe(true)
+        expect(keyOf(P1, L1) > keyOf(P0, L0)).toBe(true)
         const shrink = await req(r, name, L1, P1, r.B + 5, { collateral: '0' })
         accepted(shrink.result, shrink.borrower.address)
         const gas = computeGas(shrink.result, shrink.borrower.address)
@@ -1226,7 +1230,7 @@ describe('Soft Close', () => {
         // (a) a shrink with a key-rise check, in the full book
         await blockchain.loadFrom(snap)
         setConfig(blockchain, config.currentValidators, createVset(r.since1, r.until1))
-        expect(keyOf(P1, L1, SHARE) > keyOf(P0, L0, SHARE)).toBe(true)
+        expect(keyOf(P1, L1) > keyOf(P0, L0)).toBe(true)
         const shrink = await req(r, book[60].name, L1, P1, r.B + 5, { collateral: '0' })
         accepted(shrink.result, shrink.borrower.address)
         const shrinkGas = computeGas(shrink.result, shrink.borrower.address)
@@ -1240,7 +1244,7 @@ describe('Soft Close', () => {
         const r = await setup()
         setMaxValidators(100)
         const book = await fillBook(r, 'ob', 100, () => P0)
-        const bucket = (await treasury.getParticipation(r.until1)).sorted?.get(keyOf(P0, L0, SHARE))
+        const bucket = (await treasury.getParticipation(r.until1)).sorted?.get(keyOf(P0, L0))
         expect(bucket?.size).toEqual(100)
         const byAddress = [...book].sort((a, b) => (idOf(a.borrower.address) < idOf(b.borrower.address) ? -1 : 1))
         const snap = blockchain.snapshot()

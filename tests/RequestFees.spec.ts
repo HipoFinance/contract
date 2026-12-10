@@ -181,11 +181,11 @@ describe('Request fees', () => {
     }
 
     async function bid(borrower: SandboxContract<TreasuryContract>, until: bigint, minPayment: string) {
-        return treasury.sendRequestLoan(borrower.getSender(), {
+        return treasury.sendRequestLoanV2(borrower.getSender(), {
             value: toNano('101') + toNano(minPayment) + fees.requestLoanFee,
             roundSince: until,
             loanAmount: '300000',
-            minPayment,
+            seatFee: minPayment,
             maxStake: '0',
             newStakeMsg: emptyNewStakeMsg,
         })

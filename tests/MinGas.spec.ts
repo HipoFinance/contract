@@ -250,10 +250,10 @@ describe('Min Gas', () => {
         const maxPunishment = await treasury.getMaxPunishment(0n)
         const newStakeConfirmation = toNano('1')
 
-        const result5 = await treasury.sendRequestLoan(staker.getSender(), {
+        const result5 = await treasury.sendRequestLoanV2(staker.getSender(), {
             value: maxPunishment + fees.requestLoanFee - 1n,
             loanAmount: minStake - maxPunishment + newStakeConfirmation,
-            minPayment: 0n,
+            seatFee: 0n,
             maxStake: '0',
             newStakeMsg: emptyNewStakeMsg,
             roundSince: until,
@@ -262,16 +262,16 @@ describe('Min Gas', () => {
             from: staker.address,
             to: treasury.address,
             value: maxPunishment + fees.requestLoanFee - 1n,
-            body: bodyOp(op.requestLoan),
+            body: bodyOp(op.requestLoanV2),
             success: false,
             exitCode: err.insufficientFunds,
         })
         expect(result5.transactions).toHaveLength(3)
 
-        const result6 = await treasury.sendRequestLoan(staker.getSender(), {
+        const result6 = await treasury.sendRequestLoanV2(staker.getSender(), {
             value: maxPunishment + fees.requestLoanFee,
             loanAmount: minStake - maxPunishment + newStakeConfirmation,
-            minPayment: 0n,
+            seatFee: 0n,
             maxStake: '0',
             newStakeMsg: emptyNewStakeMsg,
             roundSince: until,
@@ -280,7 +280,7 @@ describe('Min Gas', () => {
             from: staker.address,
             to: treasury.address,
             value: maxPunishment + fees.requestLoanFee,
-            body: bodyOp(op.requestLoan),
+            body: bodyOp(op.requestLoanV2),
             success: true,
             outMessagesCount: 0,
         })

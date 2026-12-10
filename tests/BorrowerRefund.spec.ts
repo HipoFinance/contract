@@ -110,6 +110,8 @@ describe('BorrowerRefund', () => {
                     proposedGovernor: null,
                     governanceFee,
                     borrowerFee: 0n,
+                    // 60 GRAM of pool floor on each 300000 loan (docs/specs/2026-12-09-seat-fee-auction.md)
+                    poolFloorRate: 200000n,
                     rewardShare: 1799n,
                     collectionCodes: Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell()).set(
                         0n,
@@ -212,27 +214,30 @@ describe('BorrowerRefund', () => {
         const loan3 = blockchain.openContract(
             Loan.createFromAddress(await treasury.getLoanAddress(borrower3.address, until1)),
         )
-        await treasury.sendRequestLoan(borrower1.getSender(), {
-            value: toNano('151') + fees.requestLoanFee, // 101 (max punishment) + 50 (min payment) + fee
+        // No seat fees, so the three rank by loan size: borrower1's larger loan, in a higher 2^40 nanoGRAM
+        // bucket, comes last and does not fit. Each collateral covers 101 (max punishment) + 60 (pool
+        // floor) and leaves room for a top-up of up to 100000 (formula 6), more than the ~50000 each gets.
+        await treasury.sendRequestLoanV2(borrower1.getSender(), {
+            value: toNano('181') + fees.requestLoanFee,
             roundSince: until1,
-            loanAmount: '300000',
-            minPayment: '50',
+            loanAmount: '302000',
+            seatFee: '0',
             maxStake: '0',
             newStakeMsg: await createNewStakeMsg(loan1.address, until1),
         })
-        await treasury.sendRequestLoan(borrower2.getSender(), {
-            value: toNano('161') + fees.requestLoanFee, // 101 (max punishment) + 60 (min payment) + fee
+        await treasury.sendRequestLoanV2(borrower2.getSender(), {
+            value: toNano('181') + fees.requestLoanFee,
             roundSince: until1,
             loanAmount: '300000',
-            minPayment: '60',
+            seatFee: '0',
             maxStake: '0',
             newStakeMsg: await createNewStakeMsg(loan2.address, until1),
         })
-        await treasury.sendRequestLoan(borrower3.getSender(), {
-            value: toNano('171') + fees.requestLoanFee, // 101 (max punishment) + 70 (min payment) + fee
+        await treasury.sendRequestLoanV2(borrower3.getSender(), {
+            value: toNano('181') + fees.requestLoanFee,
             roundSince: until1,
             loanAmount: '300000',
-            minPayment: '70',
+            seatFee: '0',
             maxStake: '0',
             newStakeMsg: await createNewStakeMsg(loan3.address, until1),
         })
@@ -303,13 +308,12 @@ describe('BorrowerRefund', () => {
         // Both stakes come straight back, so the round settles at a small loss: the treasury advanced
         // recover_stake_fee and only the unspent part of proxy_new_stake_fee came back with the
         // stake. The collateral covers the ~0.02 difference, then min_payment is taken. Each loan
-        // accrued ~50000 on its 300000, so min_payment is scaled to the whole stake: 60 -> ~70 and
-        // 70 -> ~81.67. borrower2 keeps 161 - 0.02 - 70 = 90.978 and borrower3 171 - 0.02 - 81.67 =
-        // 89.312. Before the fix neither refund was sent at all.
+        // accrued ~50000 on its 300000, so the pool floor is scaled to the whole stake: 60 -> ~70.
+        // Each borrower keeps 181 - 0.02 - 70 = 110.98. Before the fix neither refund was sent at all.
         expect(result.transactions).toHaveTransaction({
             from: treasury.address,
             to: round.borrower2.address,
-            value: between('90.97', '90.98'),
+            value: between('110.97', '110.98'),
             body: bodyOp(op.loanResult),
             success: true,
             outMessagesCount: 0,
@@ -317,7 +321,7 @@ describe('BorrowerRefund', () => {
         expect(result.transactions).toHaveTransaction({
             from: treasury.address,
             to: round.borrower3.address,
-            value: between('89.31', '89.32'),
+            value: between('110.97', '110.98'),
             body: bodyOp(op.loanResult),
             success: true,
             outMessagesCount: 0,
@@ -358,7 +362,7 @@ describe('BorrowerRefund', () => {
         expect(result.transactions).toHaveTransaction({
             from: treasury.address,
             to: round.borrower2.address,
-            value: between('90.97', '90.98'),
+            value: between('110.97', '110.98'),
             body: bodyOp(op.loanResult),
             success: true,
             outMessagesCount: 0,
@@ -366,33 +370,21 @@ describe('BorrowerRefund', () => {
         expect(result.transactions).toHaveTransaction({
             from: treasury.address,
             to: round.borrower3.address,
-            value: between('89.31', '89.32'),
+            value: between('110.97', '110.98'),
             body: bodyOp(op.loanResult),
             success: true,
             outMessagesCount: 0,
         })
 
-        // ~70 * 4096 / 65535 = 4.3749 and ~81.67 * 4096 / 65535 = 5.1041 of governance fee on the
-        // scaled min_payments (60 and 70 as bid, each loan having accrued a sixth more), each now
-        // joined by the 0.2878 of recover_stake_fee that the branch used to keep reserved. That
-        // 0.2878 is the only thing the fix changes here: it used to leave through withdraw_surplus
-        // once the round was gone instead of through take_profit.
-        expect(result.transactions).toHaveTransaction({
-            from: treasury.address,
-            to: governor.address,
-            value: between('4.66', '4.67'),
-            body: bodyOp(op.takeProfit),
-            success: true,
-            outMessagesCount: 0,
-        })
-        expect(result.transactions).toHaveTransaction({
-            from: treasury.address,
-            to: governor.address,
-            value: between('5.38', '5.39'),
-            body: bodyOp(op.takeProfit),
-            success: true,
-            outMessagesCount: 0,
-        })
+        // ~70 * 4096 / 65535 = 4.3749 of governance fee on each scaled pool floor (60 as snapshotted,
+        // each loan having accrued a sixth more), each joined by the 0.2878 of recover_stake_fee that
+        // the branch used to keep reserved. That 0.2878 is the only thing the fix changes here: it used
+        // to leave through withdraw_surplus once the round was gone instead of through take_profit.
+        const takeProfits = takeProfitValues(result)
+        expect(takeProfits).toHaveLength(2)
+        for (const value of takeProfits) {
+            expect(value).toBeBetween('4.65', '4.67')
+        }
 
         const treasuryState = await treasury.getTreasuryState()
         expect(treasuryState.participations.size).toEqual(0)
@@ -406,8 +398,8 @@ describe('BorrowerRefund', () => {
         const round = await participate((roundSince) => roundSince)
         await treasury.sendParticipateInElection({ roundSince: round.roundSince })
 
-        // 349000 back against 350161 / 350171 staked: the loss is over 1000, far more than the 161 /
-        // 171 of collateral, so the whole collateral is taken and there is nothing left to refund.
+        // 349000 back against ~350181 staked: the loss is over 1000, far more than the 181 of
+        // collateral, so the whole collateral is taken and there is nothing left to refund.
         const result = await recoverWithCredits(round, toNano('349000'), toNano('349000'))
 
         expect(result.transactions).toHaveTransaction({

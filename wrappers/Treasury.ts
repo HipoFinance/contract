@@ -58,6 +58,10 @@ export enum ParticipationState {
 }
 
 export interface Request {
+    /**
+     * What the loan owes the pool at least. Since the seat fee auction it is the pool floor rate applied to
+     * the loan (rounded up), and once decided scaled to loan + accrue; before it, the borrower's bid.
+     */
     minPayment: bigint
     /** Out of 65535. A bid made on the old 0-255 scale is exactly this value divided by 257. */
     borrowerRewardShare: bigint
@@ -72,9 +76,11 @@ export interface Request {
      */
     maxStake?: bigint
     /**
-     * The seat fee snapshotted when the request was made, charged once if the loan is staked. Absent on a
-     * request packed before the field existed, which the treasury reads as no fee; leave it out here to
-     * build such a request. See docs/specs/2026-12-01-seat-fee.md.
+     * The seat fee charged once if the loan is staked. Since the seat fee auction it is the borrower's bid
+     * for `loanAmount`, and once decided scaled to loan + accrue
+     * (docs/specs/2026-12-09-seat-fee-auction.md); before it, the flat fee snapshotted from the config.
+     * Absent on a request packed before the field existed, which the treasury reads as no fee; leave it
+     * out here to build such a request. See docs/specs/2026-12-01-seat-fee.md.
      */
     seatFee?: bigint
     newStakeMsg: Cell
@@ -85,6 +91,7 @@ export interface LoanRequest {
     found: boolean
     /** The participation state the request is conceptually in. Meaningless unless `found`. */
     stage: ParticipationState
+    /** The pool floor of the loan: m while it stands, m' once decided (see `Request.minPayment`). */
     minPayment: bigint
     /** Out of 65535. */
     borrowerRewardShare: bigint
@@ -96,9 +103,9 @@ export interface LoanRequest {
     /** The borrower's cap on loan + accrue + collateral, 0n for none. */
     maxStake: bigint
     /**
-     * The seat fee snapshotted into the request, the one a shrink after the close must state
-     * (docs/specs/2026-12-02-explicit-seat-fee.md). 0n for a request stored before the seat fee release;
-     * -1n when read from a treasury that predates it (its getter returns 9 values).
+     * The seat fee of the request: the bid F while it stands, F' once decided (see `Request.seatFee`). 0n
+     * for a request stored before the seat fee release; -1n when read from a treasury that predates it
+     * (its getter returns 9 values).
      */
     seatFee: bigint
 }
@@ -232,6 +239,16 @@ export interface TreasuryConfig {
      */
     seatFee?: bigint
     seatFeeRecipient?: Address | null
+    /**
+     * The seat fee auction (docs/specs/2026-12-09-seat-fee-auction.md). `minSeatRate` is the least seat fee
+     * a normal bid may offer, and `poolFloorRate` what every loan owes the pool at least, both in nanoGRAM
+     * per GRAM lent (50,000 is 50 GRAM per million). In storage they sit in the slots of the flat seat fee
+     * and `minEfficiency`, which `get_treasury_state` now returns as 0 (indices 31 and 28); the rates are
+     * appended at 33 and 34. In a config, each takes precedence over the old field of its slot when set and
+     * not negative. Read from a treasury that predates them (33 values), both are -1.
+     */
+    minSeatRate?: bigint
+    poolFloorRate?: bigint
 }
 
 /** `get_treasury_state`'s tuple: the stored fields, and the instant-mint slot it keeps for positional readers. */
@@ -261,12 +278,21 @@ export function treasuryConfigToCell(config: TreasuryConfig): Cell {
         .storeUint(config.borrowerFee, 16)
         .storeUint(config.rewardShare, 16)
         .storeUint(config.roundsImbalance, 8)
-        .storeUint(config.minEfficiency ?? 0n, 24)
+        // the pool floor rate since the seat fee auction, min_efficiency before it: the same 24 bits
+        .storeUint(
+            config.poolFloorRate !== undefined && config.poolFloorRate >= 0n
+                ? config.poolFloorRate
+                : (config.minEfficiency ?? 0n),
+            24,
+        )
         .storeUint(config.minRequestStake ?? 0n, 32)
         .storeUint(config.stakeCapFloor ?? 0n, 32)
-    // -1 is what getTreasuryState reads from a treasury that predates the seat fee: write that back in
-    // the old layout, as it was, rather than throw on a negative coins value
-    if (config.seatFee !== undefined && config.seatFee >= 0n) {
+    // the minimum seat rate since the seat fee auction, the flat seat fee before it: the same slot. -1 is
+    // what getTreasuryState reads from a treasury that predates the seat fee: write that back in the old
+    // layout, as it was, rather than throw on a negative coins value
+    if (config.minSeatRate !== undefined && config.minSeatRate >= 0n) {
+        loanConfig.storeCoins(config.minSeatRate).storeAddress(config.seatFeeRecipient ?? null)
+    } else if (config.seatFee !== undefined && config.seatFee >= 0n) {
         loanConfig.storeCoins(config.seatFee).storeAddress(config.seatFeeRecipient ?? null)
     }
     loanConfig.storeRef(beginCell().storeDictDirect(config.loanCodes))
@@ -502,6 +528,10 @@ export class Treasury implements Contract {
         })
     }
 
+    /**
+     * The retired `request_loan` (a min_payment bid), for a treasury before the seat fee auction. The
+     * current code refuses it with invalid_op and bounces the collateral; use `sendRequestLoanV2`.
+     */
     async sendRequestLoan(
         provider: ContractProvider,
         via: Sender,
@@ -545,6 +575,49 @@ export class Treasury implements Contract {
             bounce: opts.bounce,
             sendMode: opts.sendMode,
             body: body.endCell(),
+        })
+    }
+
+    /**
+     * A bid in the seat fee auction (docs/specs/2026-12-09-seat-fee-auction.md): `seatFee` is the GRAM
+     * offered to Hipo for `loanAmount`, and bids rank by `seatFee / loanAmount`. It must be at least the
+     * minimum seat rate (`getTreasuryState().minSeatRate`, nanoGRAM per GRAM) times the loan, or the bid is
+     * refused with exit 114, and below 1/256 per GRAM. Collateral (`value` less the request fee) must cover
+     * the pool floor (`poolFloorRate` times the loan, rounded up), the burn floor, the seat fee and the max
+     * punishment of loan + collateral; more collateral lets the loan take more of the leftover top-up.
+     */
+    async sendRequestLoanV2(
+        provider: ContractProvider,
+        via: Sender,
+        opts: {
+            value: bigint | string
+            bounce?: boolean
+            sendMode?: SendMode
+            queryId?: bigint
+            roundSince: bigint
+            loanAmount: bigint | string
+            seatFee: bigint | string
+            /**
+             * The most this loan will stake in total -- loan + accrue + collateral, own stake included --
+             * or 0 for no cap. Required, as it is on the wire.
+             */
+            maxStake: bigint | string
+            newStakeMsg: Cell
+        },
+    ) {
+        await this.sendMessage(provider, via, {
+            value: opts.value,
+            bounce: opts.bounce,
+            sendMode: opts.sendMode,
+            body: beginCell()
+                .storeUint(op.requestLoanV2, 32)
+                .storeUint(opts.queryId ?? 0, 64)
+                .storeUint(opts.roundSince, 32)
+                .storeCoins(tonValue(opts.loanAmount))
+                .storeCoins(tonValue(opts.seatFee))
+                .storeCoins(tonValue(opts.maxStake))
+                .storeRef(opts.newStakeMsg)
+                .endCell(),
         })
     }
 
@@ -731,7 +804,8 @@ export class Treasury implements Contract {
     }
 
     /**
-     * Sets the three auction floors at once. `minRequestStake` and `stakeCapFloor` are in WHOLE GRAM;
+     * The retired `set_auction_floors`, for a treasury before the seat fee auction (refused with invalid_op
+     * since; use `sendSetAuctionFloorsV2`). Sets the three auction floors at once. `minRequestStake` and `stakeCapFloor` are in WHOLE GRAM;
      * a non-zero `stakeCapFloor` below `minRequestStake` is refused. 0 turns a floor off.
      */
     async sendSetAuctionFloors(
@@ -762,7 +836,8 @@ export class Treasury implements Contract {
     }
 
     /**
-     * Sets the flat fee per staked loan (nanoGRAM, at most 1,000 GRAM) and the basechain address it is
+     * The retired `set_seat_fee`, for a treasury before the seat fee auction (refused with invalid_op since;
+     * use `sendSetSeatRate`). Sets the flat fee per staked loan (nanoGRAM, at most 1,000 GRAM) and the basechain address it is
      * sent to, together. Requests snapshot the fee when made, so this never reprices a committed loan.
      */
     async sendSetSeatFee(
@@ -785,6 +860,68 @@ export class Treasury implements Contract {
                 .storeUint(op.setSeatFee, 32)
                 .storeUint(opts.queryId ?? 0, 64)
                 .storeCoins(opts.seatFee)
+                .storeAddress(opts.recipient)
+                .endCell(),
+        })
+    }
+
+    /**
+     * Sets the pool floor rate (nanoGRAM per GRAM lent) and the two stake floors (WHOLE GRAM) at once. The
+     * pool floor rate changes only in the fee-change window (exit 113 outside); the stake floors at any
+     * time. A non-zero `stakeCapFloor` below `minRequestStake` is refused.
+     */
+    async sendSetAuctionFloorsV2(
+        provider: ContractProvider,
+        via: Sender,
+        opts: {
+            value: bigint | string
+            bounce?: boolean
+            sendMode?: SendMode
+            queryId?: bigint
+            poolFloorRate: bigint
+            minRequestStake: bigint
+            stakeCapFloor: bigint
+        },
+    ) {
+        await this.sendMessage(provider, via, {
+            value: opts.value,
+            bounce: opts.bounce,
+            sendMode: opts.sendMode,
+            body: beginCell()
+                .storeUint(op.setAuctionFloorsV2, 32)
+                .storeUint(opts.queryId ?? 0, 64)
+                .storeUint(opts.poolFloorRate, 24)
+                .storeUint(opts.minRequestStake, 32)
+                .storeUint(opts.stakeCapFloor, 32)
+                .endCell(),
+        })
+    }
+
+    /**
+     * Sets the minimum seat rate (nanoGRAM per GRAM lent, at most 1,000,000) and the basechain address every
+     * seat fee is sent to, together. The rate changes only in the fee-change window (exit 113 outside); the
+     * recipient alone may change at any time.
+     */
+    async sendSetSeatRate(
+        provider: ContractProvider,
+        via: Sender,
+        opts: {
+            value: bigint | string
+            bounce?: boolean
+            sendMode?: SendMode
+            queryId?: bigint
+            minSeatRate: bigint
+            recipient: Address
+        },
+    ) {
+        await this.sendMessage(provider, via, {
+            value: opts.value,
+            bounce: opts.bounce,
+            sendMode: opts.sendMode,
+            body: beginCell()
+                .storeUint(op.setSeatRate, 32)
+                .storeUint(opts.queryId ?? 0, 64)
+                .storeUint(opts.minSeatRate, 32)
                 .storeAddress(opts.recipient)
                 .endCell(),
         })
@@ -1336,6 +1473,12 @@ export class Treasury implements Contract {
             // showState and the dry run both read the OLD contract before it.
             seatFee: stack.remaining > 0 ? stack.readBigNumber() : -1n,
             seatFeeRecipient: stack.remaining > 0 ? stack.readAddressOpt() : null,
+            // Appended by 2026-12-09-seat-fee-auction (indices 33 and 34; 28 and 31 now read 0). A
+            // treasury that has not been upgraded yet returns 33 values, and these read -1 -- ABSENT,
+            // which no upgraded treasury returns. Delete the branch once mainnet is upgraded: showState
+            // and the dry run both read the OLD contract before it.
+            minSeatRate: stack.remaining > 0 ? stack.readBigNumber() : -1n,
+            poolFloorRate: stack.remaining > 0 ? stack.readBigNumber() : -1n,
         }
     }
 

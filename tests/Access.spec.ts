@@ -250,10 +250,10 @@ describe('Access', () => {
         })
         expect(result3.transactions).toHaveLength(3)
 
-        const result4 = await treasury.sendRequestLoan(mainchainWallet.getSender(), {
+        const result4 = await treasury.sendRequestLoanV2(mainchainWallet.getSender(), {
             value: '1000',
             loanAmount: '350000',
-            minPayment: '100',
+            seatFee: '100',
             maxStake: '0',
             roundSince: 1n,
             newStakeMsg: await createNewStakeMsg(mainchainWallet.address, 1n),
@@ -262,7 +262,7 @@ describe('Access', () => {
             from: mainchainWallet.address,
             to: treasury.address,
             value: toNano('1000'),
-            body: bodyOp(op.requestLoan),
+            body: bodyOp(op.requestLoanV2),
             success: false,
             exitCode: err.accessDenied,
         })
@@ -279,11 +279,11 @@ describe('Access', () => {
         const loanAddress1 = await treasury.getLoanAddress(borrower1.address, until1)
         const loan1 = blockchain.openContract(Loan.createFromAddress(loanAddress1))
         const newStakeMsg1 = await createNewStakeMsg(loan1.address, until1)
-        await treasury.sendRequestLoan(borrower1.getSender(), {
+        await treasury.sendRequestLoanV2(borrower1.getSender(), {
             value: toNano('151') + fees.requestLoanFee, // 101 (max punishment) + 50 (min payment) + fee
             roundSince: until1,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '0',
             newStakeMsg: newStakeMsg1,
         })
@@ -1371,27 +1371,27 @@ describe('Access', () => {
         const newStakeMsg1 = await createNewStakeMsg(loan1.address, until1)
         const newStakeMsg2 = await createNewStakeMsg(loan2.address, until1)
         const newStakeMsg3 = await createNewStakeMsg(loan3.address, until1)
-        await treasury.sendRequestLoan(borrower1.getSender(), {
+        await treasury.sendRequestLoanV2(borrower1.getSender(), {
             value: toNano('151') + fees.requestLoanFee, // 101 (max punishment) + 50 (min payment) + fee
             roundSince: until1,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '0',
             newStakeMsg: newStakeMsg1,
         })
-        await treasury.sendRequestLoan(borrower2.getSender(), {
+        await treasury.sendRequestLoanV2(borrower2.getSender(), {
             value: toNano('161') + fees.requestLoanFee, // 101 (max punishment) + 60 (min payment) + fee
             roundSince: until1,
             loanAmount: '300000',
-            minPayment: '60',
+            seatFee: '60',
             maxStake: '0',
             newStakeMsg: newStakeMsg2,
         })
-        await treasury.sendRequestLoan(borrower3.getSender(), {
+        await treasury.sendRequestLoanV2(borrower3.getSender(), {
             value: toNano('171') + fees.requestLoanFee, // 101 (max punishment) + 70 (min payment) + fee
             roundSince: until1,
             loanAmount: '300000',
-            minPayment: '70',
+            seatFee: '70',
             maxStake: '0',
             newStakeMsg: newStakeMsg3,
         })

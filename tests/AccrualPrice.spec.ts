@@ -172,8 +172,25 @@ describe('Accrual Price', () => {
 
     const burner = burnerAddress()
     const idOf = (a: Address) => BigInt('0x' + a.hash.toString('hex'))
-    // min_payment scaled to the whole stake, exactly as decide_loan_requests computes it
+    // min_payment or F scaled to the whole stake, exactly as decide_loan_requests computes it
     const scaled = (minPayment: bigint, loan: bigint, accrue: bigint) => (minPayment * (loan + accrue)) / loan
+
+    // Writes the pool floor rate into storage: set_auction_floors_v2 changes it only in the fee-change
+    // window, which is not what these tests are about.
+    async function setPoolFloorRate(rate: bigint) {
+        const state = await treasury.getTreasuryState()
+        state.poolFloorRate = rate
+        await blockchain.setShardAccount(
+            treasury.address,
+            createShardAccount({
+                workchain: 0,
+                address: treasury.address,
+                code: treasuryCode,
+                data: treasuryConfigToCell(state),
+                balance: await treasury.getBalance(),
+            }),
+        )
+    }
 
     interface Bid {
         name: string
@@ -217,11 +234,11 @@ describe('Accrual Price', () => {
             const loan = await treasury.getLoanAddress(borrower.address, round.until1)
             borrowers.set(bid.name, borrower)
             loans.set(bid.name, loan)
-            await treasury.sendRequestLoan(borrower.getSender(), {
+            await treasury.sendRequestLoanV2(borrower.getSender(), {
                 value: toNano(bid.collateral) + fees.requestLoanFee,
                 roundSince: round.until1,
                 loanAmount: bid.loan,
-                minPayment: bid.minPayment,
+                seatFee: bid.minPayment,
                 maxStake: '0',
                 newStakeMsg: await createNewStakeMsg(loan, round.until1),
             })
@@ -303,11 +320,16 @@ describe('Accrual Price', () => {
         return value
     }
 
+    // Since the seat fee auction (docs/specs/2026-12-09-seat-fee-auction.md) a bid carries two amounts:
+    // m, the pool floor snapshotted at the pool floor rate, and F, the seat fee it offers. Both are scaled
+    // to the top-up at the bid's own rate, and the collateral bounds the top-up so that it covers both.
     it('should price the accrued amount at the rate the borrower bid', async () => {
+        // m = 60 GRAM on 300,000 and 70 GRAM on 350,000
+        await setPoolFloorRate(200000n)
         const round = await openRound()
         const { result, staked } = await stake(round, [
-            { name: 'priced', loan: '300000', minPayment: '60', collateral: '161' },
-            { name: 'free', loan: '350000', minPayment: '0', collateral: '101' },
+            { name: 'priced', loan: '300000', minPayment: '60', collateral: '400' },
+            { name: 'free', loan: '350000', minPayment: '0', collateral: '400' },
         ])
 
         const priced = must(staked.get('priced'))
@@ -318,13 +340,15 @@ describe('Accrual Price', () => {
         expect(priced.accrueAmount * 350000n - free.accrueAmount * 300000n).toBeLessThan(toNano('1') * 350000n)
         expect(priced.accrueAmount * 350000n - free.accrueAmount * 300000n).toBeGreaterThan(-toNano('1') * 350000n)
 
-        // what changed: the promise follows the stake
+        // the pool floor and the seat fee follow the stake
+        expect(priced.seatFee).toEqual(scaled(toNano('60'), priced.loanAmount, priced.accrueAmount))
+        expect(priced.seatFee).toBeGreaterThan(toNano('60'))
         expect(priced.minPayment).toEqual(scaled(toNano('60'), priced.loanAmount, priced.accrueAmount))
-        expect(priced.minPayment).toBeGreaterThan(toNano('60'))
-        // a zero promise stays zero
-        expect(free.minPayment).toEqual(0n)
+        expect(free.minPayment).toEqual(scaled(toNano('70'), free.loanAmount, free.accrueAmount))
+        // a zero seat fee stays zero
+        expect(free.seatFee).toEqual(0n)
 
-        // and the loan log reports the scaled amount, since that is what the borrower owes
+        // and the loan log reports the scaled pool floor, since that is what the borrower owes the pool
         const logged = result.externals
             .map((e) => e.body.beginParse())
             .map((s) => {
@@ -338,7 +362,8 @@ describe('Accrual Price', () => {
         expect(logged?.minPayment).toEqual(priced.minPayment)
     })
 
-    it('should leave min_payment as bid when nothing accrues', async () => {
+    it('should leave the seat fee and the pool floor as bid when nothing accrues', async () => {
+        await setPoolFloorRate(200000n)
         // time is pinned so both runs pay identical storage fees and see an identical pool
         const now = Math.floor(Date.now() / 1000)
         blockchain.now = now
@@ -346,29 +371,33 @@ describe('Accrual Price', () => {
         const before = blockchain.snapshot()
 
         // learn exactly what the pool lends a lone borrower, then ask for all of it from the same state
-        const probe = await stake(round, [{ name: 'borrower', loan: '300000', minPayment: '400', collateral: '501' }])
+        const probe = await stake(round, [{ name: 'borrower', loan: '300000', minPayment: '400', collateral: '2000' }])
         const probed = must(probe.staked.get('borrower'))
         const whole = probed.loanAmount + probed.accrueAmount
+        expect(probed.accrueAmount).toBeGreaterThan(toNano('399000'))
         await blockchain.loadFrom(before)
         // the snapshot restores accounts, not the network config the probe's election advanced
         setConfig(blockchain, config.currentValidators, createVset(round.until1 - round.electedFor, round.until1))
         blockchain.now = now
 
         const { staked } = await stake(round, [
-            { name: 'borrower', loan: (Number(whole) / 1e9).toFixed(9), minPayment: '400', collateral: '501' },
+            { name: 'borrower', loan: (Number(whole) / 1e9).toFixed(9), minPayment: '400', collateral: '2000' },
         ])
         const request = must(staked.get('borrower'))
         expect(request.loanAmount).toEqual(whole)
         expect(request.accrueAmount).toEqual(0n)
-        expect(request.minPayment).toEqual(toNano('400'))
+        expect(request.seatFee).toEqual(toNano('400'))
+        expect(request.minPayment).toEqual((200000n * whole + 999_999_999n) / 1_000_000_000n)
     })
 
     it('should collect the scaled payment out of collateral when the reward falls short of it', async () => {
-        // A lone 300000 loan takes the whole 700000 pool: 400 as bid becomes ~933 on the whole stake.
-        // The reward of ~500 does not cover it; the collateral makes up the difference.
+        // A lone 300000 loan takes the whole 700000 pool: a pool floor of 400 becomes ~933 on the whole
+        // stake. The reward of ~500 does not cover it; the collateral, which formula 6 sized for it, makes
+        // up the difference.
+        await setPoolFloorRate(1333334n)
         const round = await openRound()
         const { borrowers, loans, staked } = await stake(round, [
-            { name: 'borrower', loan: '300000', minPayment: '400', collateral: '501' },
+            { name: 'borrower', loan: '300000', minPayment: '0', collateral: '1100' },
         ])
         const request = must(staked.get('borrower'))
         const owed = request.minPayment
@@ -388,27 +417,29 @@ describe('Accrual Price', () => {
         expect(after.totalBorrowersStake).toEqual(0n)
     })
 
-    it('should collect at most the reward and the collateral, and still settle the round', async () => {
-        // The same ~933 promise against a reward of ~100: reward plus collateral is ~601. Unbounded, the
-        // borrower's balance would go negative and store_coins would throw, wedging the round.
+    it('should collect at most what a punished loan brings back, and still settle the round', async () => {
+        // The same ~933 promise, and the elector keeps 600 of the stake: ~500 comes back above the loan.
+        // Unbounded, the borrower's balance would go negative and store_coins would throw, wedging the
+        // round. Since formula 6 the collateral covers the scaled promise, so only a punishment gets here.
         await treasury.sendSetBorrowerFee(governor.getSender(), { value: '0.1', newBorrowerFee: 32767n })
+        await setPoolFloorRate(1333334n)
         const round = await openRound()
         const { borrowers, loans, staked } = await stake(round, [
-            { name: 'borrower', loan: '300000', minPayment: '400', collateral: '502' },
+            { name: 'borrower', loan: '300000', minPayment: '0', collateral: '1100' },
         ])
         const request = must(staked.get('borrower'))
         expect(request.minPayment).toBeBetween('933', '934')
 
-        const { result, before, after } = await recover(round.until1, loans, staked, '100')
+        const { result, before, after } = await recover(round.until1, loans, staked, '-600')
 
         expect(result.transactions).toHaveTransaction({ body: bodyOp(op.recoverStakeResult), success: true })
         // nothing is left for the borrower, and the burner is paid from what is left -- nothing
         expect(result.transactions).not.toHaveTransaction({ to: must(borrowers.get('borrower')).address })
         expect(paidTo(result, burner)).toEqual(0n)
-        // the pool collects the whole reward and the whole collateral, less the governance fee
+        // the pool collects everything that came back above the loan, less the governance fee
         const collected = after.totalCoins - before.totalCoins
-        // (~100.85 + 502) * (1 - 4096/65535); the 0.85 is the harness's, as in the test above
-        expect(collected).toBeBetween('564.5', '565.5')
+        // (1100 - 600 + ~0.85) * (1 - 4096/65535); the 0.85 is the harness's, as in the test above
+        expect(collected).toBeBetween('469', '470')
         expect(after.totalBorrowersStake).toEqual(0n)
         expect(after.participations.get(round.until1)?.state).not.toEqual(ParticipationState.Recovering)
     })

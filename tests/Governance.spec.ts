@@ -352,11 +352,11 @@ describe('Governance', () => {
         setConfig(blockchain, config.currentValidators, vset)
 
         const borrower = await blockchain.treasury('borrower')
-        const result3 = await treasury.sendRequestLoan(borrower.getSender(), {
+        const result3 = await treasury.sendRequestLoanV2(borrower.getSender(), {
             value: toNano('151') + fees.requestLoanFee, // 101 (max punishment) + 50 (min payment) + fee
             roundSince: until,
             loanAmount: '300000',
-            minPayment: '50',
+            seatFee: '50',
             maxStake: '0',
             newStakeMsg: emptyNewStakeMsg,
         })
@@ -365,7 +365,7 @@ describe('Governance', () => {
             from: borrower.address,
             to: treasury.address,
             value: toNano('151') + fees.requestLoanFee,
-            body: bodyOp(op.requestLoan),
+            body: bodyOp(op.requestLoanV2),
             success: false,
             outMessagesCount: 1,
         })
@@ -538,7 +538,8 @@ describe('Governance', () => {
                     borrowerFee: state.borrowerFee,
                     rewardShare: state.rewardShare,
                     roundsImbalance: state.roundsImbalance,
-                    floors: [state.minEfficiency, state.minRequestStake, state.stakeCapFloor],
+                    floors: [state.poolFloorRate, state.minRequestStake, state.stakeCapFloor],
+                    seat: [state.minSeatRate, state.seatFeeRecipient?.toString() ?? null],
                 },
                 loanCodes: beginCell().storeDictDirect(state.loanCodes).endCell().hash().toString('hex'),
                 extension: [state.governor.toString(), state.halter.toString(), state.currentRate, state.midRound],
@@ -569,14 +570,26 @@ describe('Governance', () => {
             ],
             [
                 'auction_floors',
+                // the pool floor rate stays: a change of it is taken only in the fee-change window
                 () =>
-                    treasury.sendSetAuctionFloors(governor.getSender(), {
+                    treasury.sendSetAuctionFloorsV2(governor.getSender(), {
                         value: '0.1',
-                        minEfficiency: 16777215n,
+                        poolFloorRate: 0n,
                         minRequestStake: 1n,
                         stakeCapFloor: 4294967295n,
                     }),
-                () => (expected.floors = [16777215n, 1n, 4294967295n]),
+                () => (expected.floors = [0n, 1n, 4294967295n]),
+            ],
+            [
+                // a recipient change alone needs no window
+                'seat_rate',
+                () =>
+                    treasury.sendSetSeatRate(governor.getSender(), {
+                        value: '0.1',
+                        minSeatRate: 0n,
+                        recipient: halter.address,
+                    }),
+                () => (expected.seat = [0n, halter.address.toString()]),
             ],
         ]
         for (const [name, send, apply] of steps) {

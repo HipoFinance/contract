@@ -1,0 +1,262 @@
+#include "../../contracts/imports/stdlib.fc";
+#include "../../contracts/imports/constants.fc";
+
+;; One-off migrator for the seat fee auction (docs/specs/2026-12-09-seat-fee-auction.md, Decision 10). The
+;; storage layout does not change; what changes is the meaning of three slots, so two values are rewritten
+;; and every bid made under the old meaning is refunded:
+;;
+;;   1. Every request in every OPEN participation is refunded: its collateral (stake_amount) goes back to
+;;      the borrower in a request_rejected, as the max_validators eviction sends it, and the participation
+;;      is removed. Such a request was ranked on min_payment and holds a flat seat fee; the new code ranks
+;;      on the seat fee per GRAM and reads min_payment as the pool floor, so it must never decide one.
+;;      total_borrowers_stake falls by each refund, and total_request_fees by the request fee the LIVE code
+;;      charged for each request (its gas constants are copied below, not read from constants.fc, which
+;;      may carry re-measured ones), clamped at 0 as the eviction clamps it. Borrowers bid again with
+;;      request_loan_v2, which creates the participation anew.
+;;   2. loan_config: the 24 bits of min_efficiency become the pool floor rate, 585,938 nanoGRAM per GRAM
+;;      lent (about 586 GRAM per million, today's min_efficiency 600 converted), and the seat_fee slot
+;;      becomes the minimum seat rate, 50,000 nanoGRAM per GRAM lent (50 GRAM per million). The recipient
+;;      is kept; a config packed before the seat fee fields existed gets recipient addr_none.
+;;
+;; Loans already staked, validating, held or recovering are copied untouched: their min_payment is the old
+;; bid and their seat_fee the old flat snapshot, and the unchanged settlement code settles them exactly as
+;; the old code would. Rounds in ready_to_burn and burning are copied untouched too.
+;;
+;; It throws, and the upgrade reverts whole, in three cases:
+;;   0xa101  a participation is distributing, so the upgrade cannot land inside a decide chain (accepted
+;;           would hold requests keyed the old way, decided by the new code);
+;;   0xa102  now >= participate_since - auction::base_close_before - 1 hour, for the round get_times names
+;;           as next. Later, an upgrade signed late could land after participate_since (the open round
+;;           would be refunded with nobody able to bid again, leaving it unlent) or after the base close
+;;           (the first new bid would open a 15-minute window that locks out everyone slower). The multisig
+;;           executes whenever its last signer signs, so the guard is here and not only in the script;
+;;   0xa103  the refunds would exceed 250 messages: the action list holds 255, and the upgrade also queues
+;;           its set_code and its excess.
+;; Refunds are sent without ignore_errors, so a refund that cannot be sent fails the action phase, and the
+;; whole upgrade (code, data and every other refund) reverts with it.
+;;
+;; Gas grows with the number of open requests; measured in tests/SeatAuctionUpgrade.spec.ts with 50
+;; requests in each of two open participations, 100 refunds in all (309,370 gas).
+;;
+;; This is never deployed. It rides inside the upgrade message as `migrate_code`, and the treasury blesses
+;; the cell and enters it at 0x6d67 for the duration of one transaction. See `run_migrator` in
+;; contracts/treasury.fc and the procedure in scripts/upgrade_treasury.md.
+;;
+;; The same three rules as every migrator, enforced by tests/TreasuryMigration.spec.ts: no COMMIT, no
+;; SETCODE, everything inlined so the compiled cell holds exactly method ids 0 and 0x6d67. It parses the
+;; layout by hand.
+
+const int start::pool_floor_rate = 585938; ;; nanoGRAM per GRAM lent
+const int start::min_seat_rate = 50000; ;; nanoGRAM per GRAM lent
+const int guard_margin = 3600; ;; one hour before the base close
+
+;; The gas constants of the live code (b8a49e87), which charged the request fees being released here.
+const int live::request_loan = 50000;
+const int live::participate_in_election = 29000;
+const int live::decide_loan_requests = 24000;
+const int live::process_loan_requests = 32000;
+const int live::vset_changed = 11000;
+const int live::finish_participation = 13000;
+const int live::recover_stakes = 22000;
+const int live::recover_stake_result = 56000;
+const int live::burn_all = 8000;
+const int live::last_bill_burned = 19000;
+const int live::proxy_new_stake = 8000;
+const int live::new_stake = 18000;
+const int live::new_stake_error = 6000;
+const int live::new_stake_ok = 2000;
+const int live::proxy_recover_stake = 5000;
+const int live::recover_stake = 11000;
+const int live::recover_stake_ok = 6000;
+
+;; validators_elected_for and elections_end_before of config 15
+(int, int) election_times() inline {
+    slice cs = config_param(config::election).begin_parse();
+    int validators_elected_for = cs~load_uint(32);
+    cs~skip_bits(32); ;; elections_start_before
+    int elections_end_before = cs~load_uint(32);
+    return ( validators_elected_for, elections_end_before );
+}
+
+;; The first value of request_loan_fee() in the live code's contracts/imports/utils.fc, with its constants.
+int live_request_fee() inline {
+    ( int validators_elected_for, _ ) = election_times();
+    int duration = 4 * validators_elected_for;
+    int mc_storage_fee = get_storage_fee(1, 267 + 267 + 267 + 32, duration, true);
+    int cells2 = 1 + 1 + 1 + 2 + 4 + 2;
+    int bits2 = 124 + 8 + 124 + 124 + 124 + 256 + 32 + 32 + 256 + 512 +
+            32 + 4 + 16 + 1 + 112 + 256 + 6 + 256 + 124 + 124 + 256 + 32 + 32;
+    int storage_fee = get_storage_fee(cells2, bits2, duration, false);
+
+    int compute_gas =
+        live::request_loan +
+        live::participate_in_election +
+        live::decide_loan_requests +
+        live::process_loan_requests +
+        live::vset_changed +
+        live::vset_changed +
+        live::finish_participation +
+        live::recover_stakes +
+        live::recover_stake_result +
+        live::burn_all +
+        live::last_bill_burned;
+    int mc_compute_gas =
+        live::proxy_new_stake +
+        live::new_stake +
+        live::new_stake_error +
+        live::new_stake_ok +
+        live::proxy_recover_stake +
+        live::recover_stake +
+        live::recover_stake_ok;
+    int compute_fee = get_compute_fee(compute_gas, false) + get_compute_fee(mc_compute_gas, true);
+
+    int s_fwd_fee = get_forward_fee(0, 0, false);
+    int l_fwd_fee = get_forward_fee(1 + 3, 1023 * 2, false);
+    int mc_s_fwd_fee = get_forward_fee(0, 0, true);
+    int mc_m_fwd_fee = get_forward_fee(2, 1023 * 2, true);
+    int mc_l_fwd_fee = get_forward_fee(2 + 3, 1023 * 2, true);
+    int forward_fee =
+        s_fwd_fee + ;; participate_in_election
+        s_fwd_fee + ;; decide_loan_requests
+        s_fwd_fee + ;; process_loan_requests
+        mc_l_fwd_fee + ;; proxy_new_stake
+        mc_m_fwd_fee + ;; new_stake
+        mc_s_fwd_fee + ;; new_stake_error or new_stake_ok
+        s_fwd_fee + ;; vset_changed
+        s_fwd_fee + ;; vset_changed
+        s_fwd_fee + ;; finish_participation
+        s_fwd_fee + ;; recover_stakes
+        mc_s_fwd_fee + ;; proxy_recover_stake
+        mc_s_fwd_fee + ;; recover_stake
+        mc_s_fwd_fee + ;; recover_stake_ok
+        mc_m_fwd_fee + ;; recover_stake_result
+        s_fwd_fee + ;; loan_result
+        s_fwd_fee + ;; take_borrower_fee
+        s_fwd_fee + ;; take_profit
+        l_fwd_fee + ;; burn_all
+        s_fwd_fee; ;; last_bill_burned
+
+    return mc_storage_fee + storage_fee + compute_fee + forward_fee;
+}
+
+;; participate_since of the round get_times names as next, computed as get_times computes it
+int next_participate_since() inline {
+    slice cs = config_param(config::current_validators).begin_parse();
+    throw_unless(err::unexpected_validator_set_format, cs~load_uint(8) == 0x12);
+    cs~skip_bits(32); ;; utime_since
+    int next_round_since = cs~load_uint(32);
+    ( _, int elections_end_before ) = election_times();
+    return next_round_since - elections_end_before - 900;
+}
+
+() migrate() impure method_id(0x6d67) {
+    slice root = get_data().begin_parse();
+    int total_coins = root~load_coins();
+    int total_tokens = root~load_coins();
+    int total_staking = root~load_coins();
+    int total_unstaking = root~load_coins();
+    int total_borrowers_stake = root~load_coins();
+    int total_request_fees = root~load_coins();
+    int deficit = root~load_coins();
+    slice parent = root~load_msg_addr();
+    cell participations = root~load_dict();
+    int stopped? = root~load_int(1);
+    cell loan_config = root~load_ref();
+    cell extension = root~load_ref();
+    root.end_parse();
+
+    throw_if(0xa102, now() >= next_participate_since() - auction::base_close_before - guard_margin);
+
+    int request_fee = live_request_fee();
+    int refunds = 0;
+    cell new_participations = participations;
+    int k = -1;
+    do {
+        ( k, slice v, int f? ) = participations.udict_get_next?(32, k);
+        if f? {
+            int state = v~load_uint(4);
+            throw_if(0xa101, state == participation::distributing);
+            if state == participation::open {
+                v~skip_bits(16); ;; size
+                v~load_dict(); ;; sorted
+                cell requests = v~load_dict();
+                int a = -1;
+                do {
+                    ( a, slice request, int e? ) = requests.udict_get_next?(256, a);
+                    if e? {
+                        request~load_coins(); ;; min_payment
+                        request~skip_bits(16); ;; borrower_reward_share
+                        request~load_coins(); ;; loan_amount
+                        request~load_coins(); ;; accrue_amount
+                        int stake_amount = request~load_coins();
+                        total_borrowers_stake -= stake_amount;
+                        total_request_fees -= min(total_request_fees, request_fee);
+                        refunds += 1;
+                        ;; non-bounceable, to the borrower's basechain address, like the eviction's
+                        cell msg = begin_cell()
+                            .store_uint(0x10, 6) ;; int_msg_info$0 ihr_disabled bounce:0 bounced:0 src:addr_none
+                            .store_uint(4, 3) ;; addr_std$10, no anycast
+                            .store_int(chain::base, 8)
+                            .store_uint(a, 256)
+                            .store_coins(stake_amount)
+                            .store_uint(0, 1 + 4 + 4 + 64 + 32 + 1 + 1) ;; no init, body inline
+                            .store_uint(op::request_rejected, 32)
+                            .store_uint(0, 64) ;; query_id
+                            .end_cell();
+                        send_raw_message(msg, send::pay_gas_separately);
+                    }
+                } until ~ e?;
+                new_participations~udict_delete?(32, k);
+            }
+        }
+    } until ~ f?;
+    throw_if(0xa103, refunds > 250);
+
+    slice c = loan_config.begin_parse();
+    int governance_fee = c~load_uint(16);
+    int borrower_fee = c~load_uint(16);
+    int reward_share = c~load_uint(16);
+    int rounds_imbalance = c~load_uint(8);
+    int auction_floors = c~load_uint(24 + 32 + 32);
+    slice recipient = begin_cell().store_uint(0, 2).end_cell().begin_parse(); ;; addr_none
+    if c.slice_bits() {
+        c~load_coins(); ;; the flat seat fee, replaced by the minimum seat rate
+        recipient = c~load_msg_addr();
+    }
+    cell loan_codes = c~load_ref();
+    c.end_parse();
+    ;; min_efficiency's 24 bits become the pool floor rate; the two stake floors are kept
+    auction_floors = (start::pool_floor_rate << 64) + (auction_floors & 0xffffffffffffffff);
+    cell new_loan_config = begin_cell()
+        .store_uint(governance_fee, 16)
+        .store_uint(borrower_fee, 16)
+        .store_uint(reward_share, 16)
+        .store_uint(rounds_imbalance, 8)
+        .store_uint(auction_floors, 24 + 32 + 32)
+        .store_coins(start::min_seat_rate)
+        .store_slice(recipient)
+        .store_ref(loan_codes)
+        .end_cell();
+
+    begin_cell()
+        .store_coins(total_coins)
+        .store_coins(total_tokens)
+        .store_coins(total_staking)
+        .store_coins(total_unstaking)
+        .store_coins(total_borrowers_stake)
+        .store_coins(total_request_fees)
+        .store_coins(deficit)
+        .store_slice(parent)
+        .store_dict(new_participations)
+        .store_int(stopped?, 1)
+        .store_ref(new_loan_config)
+        .store_ref(extension)
+        .end_cell()
+        .set_data();
+}
+
+;; A migrator is never deployed and never receives a message. This exists only because a compiled
+;; contract needs an entry point, and it is the other half of the two-method-id rule above.
+() recv_internal(cell in_msg_full, slice in_msg_body) impure {
+    throw(0xffff);
+}

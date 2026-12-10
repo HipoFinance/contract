@@ -198,12 +198,13 @@ export async function run(provider: NetworkProvider) {
     console.info()
 
     // The auction: everything a borrower needs to price a bid, and the floors a bid must clear. All
-    // of it is the protocol's; borrowers bid only min_payment, loan and max_stake.
-    // -1 when the treasury predates the floors, which no eff is below.
-    const minEfficiency = treasuryState.minEfficiency ?? -1n
+    // of it is the protocol's; borrowers bid only a seat fee, loan and max_stake. Rates are in nanoGRAM
+    // per GRAM lent in the treasury and shown here in GRAM per million lent, which is 1,000 times fewer.
+    // -1 when the treasury predates the seat fee auction (its getter has no indices 33 and 34).
+    const minSeatRate = treasuryState.minSeatRate ?? -1n
     console.info('    %s', c.bold('Auction'))
     console.info('    %s', c.grey('-------'))
-    // The borrower's contractual share of every loan's reward, and therefore the pool's floor.
+    // The borrower's contractual share of every loan's reward, and therefore the pool's share.
     // Borrowers cannot bid it, so this is the number they have to read to price a bid at all --
     // setRewardShare.ts tells the operator to verify it here after changing it.
     console.info(
@@ -249,16 +250,20 @@ export async function run(provider: NetworkProvider) {
         roundsImbalancePercent,
         c.grey('(the most one round may lend, of what both round chains hold)'),
     )
-    // The auction floors (set_auction_floors); the two stakes are stored in whole GRAM. Each row of
-    // the requests below shows its eff, the number min_efficiency is compared with.
+    // The pool floor rate (set_auction_floors_v2): what every loan owes the pool at least, per GRAM lent.
+    // A request stores it applied to its loan as its min_payment.
+    console.info(
+        '        %s %s   %s',
+        c.grey('pool_floor_rate:'),
+        absentOr(treasuryState.poolFloorRate, (v) =>
+            v > 0n ? c.yellow(perMillion(v) + ' GRAM per million lent') : c.grey('off'),
+        ),
+        c.grey('(what every loan owes the pool at least)'),
+    )
+    // The auction floors; the two stakes are stored in whole GRAM. Each row of the requests below shows
+    // its seat fee rate, the number min_seat_rate is compared with.
     const floor = (v: bigint | undefined, text: string) =>
         v == null || v < 0n ? c.grey('absent (treasury predates the floors)') : v > 0n ? c.yellow(text) : c.grey('off')
-    console.info(
-        '           %s %s   %s',
-        c.grey('min_efficiency:'),
-        floor(treasuryState.minEfficiency, String(treasuryState.minEfficiency)),
-        c.grey('(a bid whose eff is below this is refused)'),
-    )
     console.info(
         '        %s %s   %s',
         c.grey('min_request_stake:'),
@@ -271,20 +276,18 @@ export async function run(provider: NetworkProvider) {
         floor(treasuryState.stakeCapFloor, (treasuryState.stakeCapFloor ?? 0n).toLocaleString() + ' GRAM'),
         c.grey('(a non-zero max_stake below this is raised to it)'),
     )
-    // The flat fee per staked loan (set_seat_fee) and where it goes. A request snapshots it when made and
-    // must state it, so a change shows here at once but a request already stored keeps its own: the
-    // seat column of each row below.
+    // The least seat fee rate a normal bid may offer (set_seat_rate), and where every seat fee goes. A
+    // bid's seat fee is stored in its request, so a change shows here at once but a request already
+    // stored keeps its own: the rate column of each row below.
     console.info(
-        '                 %s %s   %s',
-        c.grey('seat_fee:'),
-        treasuryState.seatFee == null || treasuryState.seatFee < 0n
-            ? c.grey('absent (treasury predates the seat fee)')
-            : treasuryState.seatFee > 0n
-              ? c.yellow(formatNano(treasuryState.seatFee) + ' GRAM')
-              : c.grey('off'),
-        treasuryState.seatFee == null || treasuryState.seatFee <= 0n
+        '          %s %s   %s',
+        c.grey('min_seat_rate:'),
+        absentOr(treasuryState.minSeatRate, (v) =>
+            v > 0n ? c.yellow(perMillion(v) + ' GRAM per million lent') : c.grey('off'),
+        ),
+        treasuryState.minSeatRate == null || treasuryState.minSeatRate < 0n
             ? ''
-            : c.grey('(per staked loan, to ') +
+            : c.grey('(a normal bid below it is refused; fees go to ') +
                   c.cyan(treasuryState.seatFeeRecipient?.toString({ testOnly, bounceable: false }) ?? 'none') +
                   c.grey(')'),
     )
@@ -445,14 +448,14 @@ export async function run(provider: NetworkProvider) {
         if (open && participation.requests != null && participation.requests.size > 0) {
             console.info('    %s', c.bold('Requests'))
             console.info('    %s', c.grey('--------'))
-            showRequests(participation.requests, testOnly, c, minEfficiency, rankOrder(participation.sorted))
+            showRequests(participation.requests, testOnly, c, minSeatRate, rankOrder(participation.sorted))
             console.info()
         }
 
         if (participation.staked != null && participation.staked.size > 0) {
             console.info('    %s', c.bold('Staked'))
             console.info('    %s', c.grey('--------'))
-            showRequests(participation.staked, testOnly, c, minEfficiency)
+            showRequests(participation.staked, testOnly, c, minSeatRate)
             console.info()
         }
     }
@@ -522,10 +525,13 @@ function rankOrder(sorted: Dictionary<bigint, Dictionary<bigint, unknown>> | und
 // (staked, recovering): the bid's request_sort_key, highest first, and the smaller address first
 // on a tie, exactly as rankOrder reads an open round. Built from the bid, so a decided loan's scaled
 // min_payment does not lift it above where it ranked.
-function bidOrder(dict: Dictionary<bigint, Request>): bigint[] {
+function bidOrder(dict: Dictionary<bigint, Request>, minSeatRate: bigint): bigint[] {
     const keyed = dict.keys().map((address) => {
         const request = dict.get(address)
-        return { address, key: request == null ? -1n : bidSortKey(request) }
+        return {
+            address,
+            key: request == null ? -1n : minSeatRate < 0n ? legacyBidSortKey(request) : bidSortKey(request),
+        }
     })
     keyed.sort((a, b) =>
         a.key !== b.key ? (a.key > b.key ? -1 : 1) : a.address < b.address ? -1 : a.address > b.address ? 1 : 0,
@@ -539,12 +545,12 @@ function showRequests(
     dict: Dictionary<bigint, Request>,
     testOnly: boolean,
     c: Palette,
-    minEfficiency: bigint,
+    minSeatRate: bigint,
     order: bigint[] = [],
 ) {
     if (dict.size > 0) {
         const first = order.filter((k) => dict.has(k))
-        const rest = bidOrder(dict).filter((k) => !first.includes(k))
+        const rest = bidOrder(dict, minSeatRate).filter((k) => !first.includes(k))
         for (const req of [...first, ...rest]) {
             const request = dict.get(req)
             // No share or fee here: both are the protocol's, snapshotted from reward_share and borrower_fee
@@ -553,14 +559,29 @@ function showRequests(
             // Whole GRAM, right-aligned, so the columns line up down the list: the fractions are noise at
             // these sizes. A max of 0 is no cap, and a request stored before the stake-cap release has none.
             const maxStake = request?.maxStake ?? 0n
-            // eff is what the auction ranked the bid on and what min_efficiency is checked against. Red
-            // when below a floor that is on: a request stored before the floor, or one the floor now
-            // refuses if it is sent again.
-            const eff = request == null ? 0n : bidEfficiency(request)
-            const effText = String(eff).padStart(4)
+            // rate is what the auction ranks the bid on: its seat fee per GRAM lent, in GRAM per million, and
+            // what min_seat_rate is compared with. Red when below a minimum that is on: a request stored
+            // before it, a shrink, or one the minimum now refuses if it is sent again. min is the pool floor
+            // of the loan. A treasury before the seat fee auction shows the old bid columns instead.
+            if (minSeatRate < 0n) {
+                const eff = request == null ? 0n : legacyBidEfficiency(request)
+                console.info(
+                    '        eff: %s   min: %s   loan: %s   max: %s   stake: %s   seat: %s   borrower: %s',
+                    String(eff).padStart(4),
+                    formatWhole(request?.minPayment ?? 0n).padStart(6),
+                    formatWhole(request?.loanAmount ?? 0n).padStart(9),
+                    (maxStake > 0n ? formatWhole(maxStake) : 'none').padStart(9),
+                    formatWhole(request?.stakeAmount ?? 0n).padStart(6),
+                    formatNano(request?.seatFee ?? 0n).padStart(3),
+                    c.cyan(Address.parseRaw('0:' + req.toString(16).padStart(64, '0')).toString({ testOnly })),
+                )
+                continue
+            }
+            const rate = request == null ? 0n : bidRate(request)
+            const rateText = perMillion(rate).padStart(9)
             console.info(
-                '        eff: %s   min: %s   loan: %s   max: %s   stake: %s   seat: %s   borrower: %s',
-                minEfficiency > 0n && eff < minEfficiency ? c.red(effText) : effText,
+                '        rate: %s   floor: %s   loan: %s   max: %s   stake: %s   seat: %s   borrower: %s',
+                minSeatRate > 0n && rate < minSeatRate ? c.red(rateText) : rateText,
                 formatWhole(request?.minPayment ?? 0n).padStart(6),
                 formatWhole(request?.loanAmount ?? 0n).padStart(9),
                 (maxStake > 0n ? formatWhole(maxStake) : 'none').padStart(9),
@@ -572,32 +593,62 @@ function showRequests(
     }
 }
 
-// The efficiency the auction ranks a bid on: request_sort_key's top 24 bits, computed exactly as
-// utils.fc does, min_payment and loan rounded down to units of 2^30 and 2^40 nanoGRAM. A decided loan
-// that was given accrual carries min_payment scaled by (loan + accrue) / loan, so that is undone first:
-// the row shows the rate that was bid, not one it never ranked on. Rounding up recovers the bid exactly,
-// since the scaling rounded down.
-function bidEfficiency(request: Request): bigint {
-    const minPaymentRound = bidMinPayment(request) >> 30n
+// The seat fee the borrower bid for its loan. A decided loan that was given accrual carries its seat fee
+// scaled by (loan + accrue) / loan, so that is undone first: the row shows the rate that was bid, not one
+// it never ranked on. Rounding up recovers the bid exactly, since the scaling rounded down.
+function bidSeatFee(request: Request): bigint {
+    const accrue = request.accrueAmount
+    if (accrue > 0n && request.loanAmount > 0n) {
+        const total = request.loanAmount + accrue
+        return ((request.seatFee ?? 0n) * request.loanAmount + total - 1n) / total
+    }
+    return request.seatFee ?? 0n
+}
+
+// The bid's seat fee rate, in nanoGRAM per GRAM lent.
+function bidRate(request: Request): bigint {
+    return request.loanAmount > 0n ? (bidSeatFee(request) * 1_000_000_000n) / request.loanAmount : 0n
+}
+
+// The whole of request_sort_key, as utils.fc builds it: the seat fee rate in the top 40 bits, as
+// floor(fee × 2^48 / loan), then the loan amount's complement, so the smaller loan ranks first on a tie.
+function bidSortKey(request: Request): bigint {
+    const loan = request.loanAmount > 0n ? request.loanAmount : 1n
+    return (((bidSeatFee(request) << 48n) / loan) << 80n) + ((1n << 80n) - loanRound(request))
+}
+
+// The ranking of a treasury before the seat fee auction, which bid min_payment: its efficiency, the
+// top 24 bits of the key, computed as utils.fc did, min_payment and loan rounded down to units of 2^30
+// and 2^40 nanoGRAM, and the pool's share below it.
+function legacyBidEfficiency(request: Request): bigint {
+    const minPaymentRound = legacyBidMinPayment(request) >> 30n
     const eff = (minPaymentRound * 1000n) / loanRound(request)
     const max = (1n << 24n) - 1n
     return eff > max ? max : eff
 }
 
-// The whole of request_sort_key, as utils.fc builds it: efficiency, then the pool's share, then the loan
-// amount's complement, so the smaller loan ranks first on a tie.
-function bidSortKey(request: Request): bigint {
+function legacyBidSortKey(request: Request): bigint {
     const treasuryShare = 65535n - request.borrowerRewardShare
-    return (bidEfficiency(request) << 96n) + (treasuryShare << 80n) + ((1n << 80n) - loanRound(request))
+    return (legacyBidEfficiency(request) << 96n) + (treasuryShare << 80n) + ((1n << 80n) - loanRound(request))
 }
 
-function bidMinPayment(request: Request): bigint {
+function legacyBidMinPayment(request: Request): bigint {
     const accrue = request.accrueAmount
     if (accrue > 0n && request.loanAmount > 0n) {
         const total = request.loanAmount + accrue
         return (request.minPayment * request.loanAmount + total - 1n) / total
     }
     return request.minPayment
+}
+
+// A rate in nanoGRAM per GRAM lent as GRAM per million lent, which is the same number over 1,000.
+function perMillion(rate: bigint): string {
+    return `${(rate / 1000n).toString()}.${(rate % 1000n).toString().padStart(3, '0')}`
+}
+
+// -1 is what the wrapper reads from a treasury that predates the field.
+function absentOr(v: bigint | undefined, show: (v: bigint) => string): string {
+    return v == null || v < 0n ? 'absent (treasury predates the seat fee auction)' : show(v)
 }
 
 function loanRound(request: Request): bigint {
