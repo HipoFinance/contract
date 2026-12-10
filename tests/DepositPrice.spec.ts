@@ -33,10 +33,6 @@ import { buildBlockchainLibraries, exportLibCode } from '../wrappers/Librarian'
 // agreed take: tokens = coins * total_tokens / (total_coins + P_net), where P is the sum of min_payment
 // over the loans of every round that still owes its reward, and P_net is P less the governance fee that
 // recover_stake_result will take from it. Deposits are refused while a round is distributing.
-//
-// The baseline runs the same sequences on the code before this change, the soft-close release captured
-// from mainnet on 2026-11-27 (tests/fixtures/treasury-live-code.boc, 5f22ab65...), with instant_mint on as
-// it is on mainnet.
 
 const GOVERNANCE_FEE = 4096n // what the other specs run with
 const TEN_PERCENT = 6554n // 6554 / 65535 = 10.0008%

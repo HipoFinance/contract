@@ -104,8 +104,7 @@ export interface LoanRequest {
     maxStake: bigint
     /**
      * The seat fee of the request: the bid F while it stands, F' once decided (see `Request.seatFee`). 0n
-     * for a request stored before the seat fee release; -1n when read from a treasury that predates it
-     * (its getter returns 9 values).
+     * for a request stored before the seat fee release.
      */
     seatFee: bigint
 }
@@ -225,8 +224,7 @@ export interface TreasuryConfig {
      * refuses a bid whose efficiency (the first part of the sort key) is below `minEfficiency`, or whose
      * loan + collateral is below `minRequestStake`, and raises a non-zero `max_stake` below
      * `stakeCapFloor` to it. The two stakes are in WHOLE GRAM, not nanoGRAM. Appended to
-     * `get_treasury_state`; see `docs/specs/2026-09-28-auction-floors-and-forced-accrual.md`. -1 when
-     * read from a treasury that predates them.
+     * `get_treasury_state`; see `docs/specs/2026-09-28-auction-floors-and-forced-accrual.md`.
      */
     minEfficiency?: bigint
     minRequestStake?: bigint
@@ -235,7 +233,6 @@ export interface TreasuryConfig {
      * The flat fee per staked loan and the address it is sent to, both set by `set_seat_fee`. Appended to
      * `get_treasury_state` (indices 31-32); see docs/specs/2026-12-01-seat-fee.md. In a config, leave both
      * out to build a loan_config packed before the fields existed (it reads as no fee, recipient none).
-     * Read from a treasury that predates them, `seatFee` is -1 and `seatFeeRecipient` null.
      */
     seatFee?: bigint
     seatFeeRecipient?: Address | null

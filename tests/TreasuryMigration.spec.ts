@@ -594,6 +594,39 @@ describe('Treasury Migration', () => {
         expect(formatDryRun(result, makePalette(false)).includes(esc)).toBe(false)
     })
 
+    it('should fail the dry run when the new code cannot read the participation records', async () => {
+        // A test-only treasury whose records carry one more coins field after pending_take. Its
+        // load_data() reads the root, which is unchanged, so the upgrade itself succeeds, and only the
+        // getters that unpack a record fail. That is the shape of a migrator that rewrites the root but
+        // forgets the records, so the dry run has to refuse it rather than report a partial diff.
+        const original = 'int pending_take = s~load_coins();\n    s.end_parse();'
+        const longer = 'int pending_take = s~load_coins();\n    s~load_coins();\n    s.end_parse();'
+        const compiled = await compileFunc({
+            targets: ['contracts/treasury.fc'],
+            sources: (path: string) => {
+                const text = readFileSync(__dirname + '/../' + path, 'utf8')
+                if (path !== 'contracts/treasury.fc') return text
+                expect(text.split(original)).toHaveLength(2)
+                return text.replace(original, longer)
+            },
+        })
+        if (compiled.status === 'error') throw new Error(compiled.message)
+        const longerCode = Cell.fromBase64(compiled.codeBoc)
+
+        const env = await stand()
+        const upgraded = await env.treasury.sendUpgradeCode(env.blockchain.sender(env.governor), {
+            value: toNano('1'),
+            newCode: longerCode,
+            migrateCode: seatAuctionCode,
+        })
+        expect(upgraded.transactions).toHaveTransaction({ to: treasuryAddress, success: true })
+
+        const result = await dryRun(env, { newCode: longerCode })
+        expect(result.ok).toBe(false)
+        expect(result.failure).toMatch(/get_participation\(\d+\) fails with exit code/)
+        expect(formatDryRun(result, makePalette(false))).toContain('Do not send this upgrade')
+    })
+
     it('should refuse a migrator that would corrupt storage, in the dry run', async () => {
         const result = await dryRun(await stand(), { migrateCode: beginCell().storeUint(0xdeadbeef, 32).endCell() })
 
