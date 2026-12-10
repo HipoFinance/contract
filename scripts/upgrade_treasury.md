@@ -547,10 +547,8 @@ holders are not diluted and the treasury balance does not change. Run it in the 
 > it: the migrator ends its parses with `end_parse()`, so a second run throws and reverts the whole
 > upgrade.
 >
-> The code this released is captured as `tests/fixtures/treasury-borrower-fee-era-code.boc`, hash
-> `200e562398228a563957dbac54f6c8fc869b5b93f247d4f6e5b32059b4bd626e`. That is what a treasury on
-> chain should be running until the round-duration upgrade below lands; check it with
-> `showCodeHashes.ts`.
+> The code this released has hash `200e562398228a563957dbac54f6c8fc869b5b93f247d4f6e5b32059b4bd626e`.
+> Its fixture was deleted with the migrator, once later releases landed.
 
 Adds the borrower fee, widens `borrower_reward_share` to 16 bits, and snapshots the fee rate into
 each loan request. Three stored layouts change together and the migrator converts all three in one
@@ -1431,7 +1429,8 @@ does two things in one rewrite:
 It **throws, and the upgrade reverts whole, unless `total_staking` is 0**: no deposit bill may still be
 waiting for `mint_tokens`. It has been 0 since `instant_mint` was turned on on 2026-08-15. Its `end_parse`
 calls are the re-run guard: against storage that already has the new layout it throws. Its reverse,
-`remove_pending_take.fc`, goes back to the Soft Close layout (`5f22ab65…`) if a rollback is ever needed.
+`remove_pending_take.fc`, went back to the Soft Close layout (`5f22ab65…`). Both were deleted on
+2026-12-10, after two later releases.
 
 The live treasury ran the Soft Close code, `5f22ab65…`. If the live hash is not that when you send, stop:
 the starting point is different.
@@ -1506,7 +1505,8 @@ returns 10 (the request's `seat_fee` last).
 **No migrator.** `loan_config` and every request read their new trailing fields tolerantly, so the live
 storage parses unchanged: the dry run showed the data hash unchanged and only `seat_fee` (0) and
 `seat_fee_recipient` (none) appearing in the state. The fee starts at 0, so nothing changed for anyone on
-the day. Rollback: `upgrade-code-test/StripSeatFee` back to `e968bebe…` (`tests/SeatFeeRollback.spec.ts`).
+the day. Rollback was `upgrade-code-test/StripSeatFee` back to `e968bebe…`, deleted on 2026-12-10. The seat fee
+auction's rollback, `StripSeatAuction`, returns to this release.
 
 ### Before sending
 

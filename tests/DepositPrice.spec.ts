@@ -1,7 +1,6 @@
 import { compile } from '@ton/blueprint'
 import { Blockchain, BlockchainTransaction, SandboxContract, TreasuryContract, createShardAccount } from '@ton/sandbox'
 import { Address, Cell, Dictionary, beginCell, external, toNano } from '@ton/core'
-import { readFileSync } from 'fs'
 import {
     accumulateFees,
     bodyOp,
@@ -45,7 +44,6 @@ const TEN_PERCENT = 6554n // 6554 / 65535 = 10.0008%
 describe('Deposit Price', () => {
     let electorCode: Cell
     let treasuryCode: Cell
-    let previousCode: Cell
     let parentCode: Cell
     let walletCode: Cell
     let collectionCode: Cell
@@ -56,7 +54,6 @@ describe('Deposit Price', () => {
     beforeAll(async () => {
         electorCode = await compile('elector-test/Elector')
         treasuryCode = await compile('Treasury')
-        previousCode = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-live-code.boc'))[0]
         parentCode = await compile('Parent')
         const mainWalletCode = await compile('Wallet')
         const mainCollectionCode = await compile('Collection')
@@ -67,7 +64,6 @@ describe('Deposit Price', () => {
         billCode = exportLibCode(mainBillCode)
         loanCode = exportLibCode(mainLoanCode)
         blockchainLibs = buildBlockchainLibraries([mainWalletCode, mainCollectionCode, mainBillCode, mainLoanCode])
-        expect(previousCode.hash().toString('hex').startsWith('5f22ab65')).toBe(true)
     })
 
     let blockchain: Blockchain
@@ -79,30 +75,14 @@ describe('Deposit Price', () => {
     let electorAddress: Address
     let code: Cell
 
-    // The storage of the code before this change: the same root with the instant_mint bit after stopped.
-    // A fresh treasury has no participations, so nothing else differs.
-    function previousLayout(data: Cell): Cell {
-        const s = data.beginParse()
-        const b = beginCell()
-        for (let i = 0; i < 7; i++) b.storeCoins(s.loadCoins())
-        b.storeAddress(s.loadMaybeAddress())
-        b.storeMaybeRef(s.loadMaybeRef())
-        b.storeBit(s.loadBit()) // stopped
-        b.storeBit(true) // instant_mint
-        b.storeRef(s.loadRef())
-        b.storeRef(s.loadRef())
-        s.endParse()
-        return b.endCell()
-    }
-
-    async function deploy(opts: { previous?: boolean; governanceFee?: bigint } = {}) {
+    async function deploy(opts: { governanceFee?: bigint } = {}) {
         blockchain = await Blockchain.create()
         blockchain.libs = blockchainLibs
         blockchain.now = Math.floor(Date.now() / 1000)
         updateFeeConfig(blockchain)
         halter = await account('halter')
         governor = await account('governor')
-        code = opts.previous === true ? previousCode : treasuryCode
+        code = treasuryCode
         const treasuryConfig: TreasuryConfig = {
             totalCoins: toNano('10'), // dead shares
             totalTokens: toNano('10'), // dead shares
@@ -136,14 +116,13 @@ describe('Deposit Price', () => {
             midRound: 0n,
             // Since the seat fee auction the pool's minimum is the pool floor, a rate for every bid: here
             // ceil(1333334 * 300000 / 10^9) = 400.0002 GRAM on each 300000 loan, the minimum the bids below
-            // used to state. The code before has no such rate, and is given none.
-            poolFloorRate: opts.previous === true ? undefined : POOL_FLOOR_RATE,
+            // used to state.
+            poolFloorRate: POOL_FLOOR_RATE,
         }
         const fresh = Treasury.createFromConfig(treasuryConfig, code)
         const init = fresh.init
         if (init == null) throw new Error('no init')
-        const data = opts.previous === true ? previousLayout(init.data) : init.data
-        // same address either way, so both runs see the same loan and collection addresses
+        const data = init.data
         await blockchain.setShardAccount(
             fresh.address,
             createShardAccount({ workchain: 0, address: fresh.address, code, data, balance: toNano('1') }),
@@ -245,18 +224,6 @@ describe('Deposit Price', () => {
             round.loans.set(b.name, loan)
             const newStakeMsg = b.unsigned === true ? emptyNewStakeMsg : await createNewStakeMsg(loan, round.until)
             const value = toNano(b.collateral) + fees.requestLoanFee
-            if (code === previousCode) {
-                const result = await treasury.sendRequestLoan(borrower.getSender(), {
-                    value,
-                    roundSince: round.until,
-                    loanAmount: b.loan,
-                    minPayment: b.minPayment,
-                    maxStake: '0',
-                    newStakeMsg,
-                })
-                expect(result.transactions).toHaveTransaction({ body: bodyOp(op.requestLoan), success: true })
-                continue
-            }
             const result = await treasury.sendRequestLoanV2(borrower.getSender(), {
                 value,
                 roundSince: round.until,
@@ -438,19 +405,6 @@ describe('Deposit Price', () => {
         expect(await treasury.getPendingTake()).toEqual({ pendingTake: 0n, deciding: false })
         const second = await deposit(staker, toNano('12345.678901234'))
         expect(second.tokens).toEqual((second.coins * second.before.totalTokens) / second.before.totalCoins)
-
-        // the same deposit on the code before this change mints the same tokens, to the nano
-        await deploy({ previous: true })
-        const previousStaker = await account('staker')
-        const previousFirst = await deposit(previousStaker, toNano('700000'))
-        expect(previousFirst.tokens).toEqual(
-            (previousFirst.coins * previousFirst.before.totalTokens) / previousFirst.before.totalCoins,
-        )
-        expect(previousFirst.tokens).toEqual(first.tokens)
-        const previousRound = await openRound()
-        await bid(previousRound, [lone])
-        const previousSecond = await deposit(previousStaker, toNano('12345.678901234'))
-        expect(previousSecond.tokens).toEqual(second.tokens)
     })
 
     it('should mint at total_coins + pending take while a round owes, net of a 10% governance fee', async () => {
@@ -600,7 +554,9 @@ describe('Deposit Price', () => {
         const staker = await account('staker')
         await deposit(staker, toNano('1000'))
         const round = await openRound()
-        await bid(round, [{ name: 'first', loan: '300000', minPayment: '50', seatFee: '0.5', collateral: '600', unsigned: true }])
+        await bid(round, [
+            { name: 'first', loan: '300000', minPayment: '50', seatFee: '0.5', collateral: '600', unsigned: true },
+        ])
 
         const state = await treasury.getTreasuryState()
         const participation = must(state.participations.get(round.until))
@@ -799,8 +755,8 @@ describe('Deposit Price', () => {
 
     // Deposits 1M right before finish_participation, settles the round with each loan paying
     // `reward(request)` on top of its stake, and unstakes at once. Returns the gain and what it rests on.
-    async function roundTrip(previous: boolean, reward: (r: Request) => bigint) {
-        await deploy({ previous })
+    async function roundTrip(reward: (r: Request) => bigint) {
+        await deploy()
         const staker = await account('staker')
         await deposit(staker, toNano('700000'))
         const round = await openRound()
@@ -820,31 +776,22 @@ describe('Deposit Price', () => {
     }
 
     it('should return the deposit on a round trip across a settlement at the agreed minimum', async () => {
-        const now = await roundTrip(false, (r) => r.minPayment)
+        const now = await roundTrip((r) => r.minPayment)
         const pNet = net(now.P, GOVERNANCE_FEE)
         expect(now.booked).toEqual(pNet) // the take was the agreed minimum
         // the depositor gets back what was deposited, to the rounding
         expect(now.gain).toBeLessThanOrEqual(toNano('1'))
         expect(now.gain).toBeBetween(-10n, 10n)
-
-        // the code before this change, the same sequence: the gain is c * P_net / (C + c)
-        const before = await roundTrip(true, (r) => r.minPayment)
-        const pNetBefore = net(before.P, GOVERNANCE_FEE) // the same to a few nano: the balances, and so the accrual, differ by the fees
-        expect(before.booked).toEqual(pNetBefore)
-        const expected = (before.c * pNetBefore) / (before.C + before.c)
-        expect(expected).toBeGreaterThan(toNano('500'))
-        expect(before.gain).toBeBetween(expected - expected / 100n, expected + expected / 100n)
         console.info(
-            'round trip of 1M across a settlement at the agreed minimum (P_net %s GRAM): gain %s GRAM now, %s GRAM before',
+            'round trip of 1M across a settlement at the agreed minimum (P_net %s GRAM): gain %s GRAM',
             (Number(pNet) / 1e9).toFixed(3),
             (Number(now.gain) / 1e9).toFixed(9),
-            (Number(before.gain) / 1e9).toFixed(3),
         )
     })
 
     it('should share only the take above the agreed minimum on a round trip', async () => {
         // a reward of three times the minimum: the pool takes 97.255% of it, about 2.9 times the minimum
-        const trip = await roundTrip(false, (r) => r.minPayment * 3n)
+        const trip = await roundTrip((r) => r.minPayment * 3n)
         const pNet = net(trip.P, GOVERNANCE_FEE)
         const E = trip.booked - pNet
         expect(E).toBeGreaterThan(pNet)

@@ -9,16 +9,7 @@ import {
 } from '@ton/sandbox'
 import { Address, Cell, Dictionary, beginCell, external, toNano } from '@ton/core'
 import { readFileSync } from 'fs'
-import {
-    bodyOp,
-    createNewStakeMsg,
-    createVset,
-    emptyNewStakeMsg,
-    getElector,
-    logTotalFees,
-    setConfig,
-    updateFeeConfig,
-} from './helper'
+import { bodyOp, createNewStakeMsg, createVset, getElector, logTotalFees, setConfig, updateFeeConfig } from './helper'
 import { config, op } from '../wrappers/common'
 import { Treasury, TreasuryFees, emptyDictionaryValue, participationDictionaryValue } from '../wrappers/Treasury'
 import { createElectionConfig, electorConfigToCell } from '../wrappers/elector-test/Elector'
@@ -37,8 +28,6 @@ jest.setTimeout(TIMEOUT)
 describe('Soft Close', () => {
     let electorCode: Cell
     let treasuryCode: Cell
-    let migratorCode: Cell
-    let reverseCode: Cell
     let parentCode: Cell
     let walletCode: Cell
     let collectionCode: Cell
@@ -53,8 +42,6 @@ describe('Soft Close', () => {
     beforeAll(async () => {
         electorCode = await compile('elector-test/Elector')
         treasuryCode = await compile('Treasury')
-        migratorCode = await compile('upgrade-code-test/AddPendingTake')
-        reverseCode = await compile('upgrade-code-test/RemovePendingTake')
         parentCode = await compile('Parent')
         const mainWalletCode = await compile('Wallet')
         const mainCollectionCode = await compile('Collection')
@@ -929,180 +916,6 @@ describe('Soft Close', () => {
             expect(rest.some((t) => bodyOp(op.decideLoanRequests)(t.inMessage?.body ?? Cell.EMPTY))).toBe(false)
             expect(rest.some((t) => bodyOp(op.processLoanRequests)(t.inMessage?.body ?? Cell.EMPTY))).toBe(true)
         })
-    })
-
-    it('should refuse a new borrower and accept a valid shrink after an upgrade from the live fixture, with its migrator', async () => {
-        // The live treasury (soft-close release, captured 2026-11-27) is given an open round with a
-        // standing request; it is upgraded to this code with the real migrator, and the soft close
-        // still governs it.
-        const liveCode = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-live-code.boc'))[0]
-        const liveData = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-live-state.boc'))[0]
-        const liveAddress = Address.parse('EQCLyZHP4Xe8fpchQz76O-_RmUhaVc_9BAoGyJrwJrcbz2eZ')
-        const bc = await Blockchain.create()
-        await bc.setShardAccount(
-            liveAddress,
-            createShardAccount({
-                workchain: 0,
-                address: liveAddress,
-                code: liveCode,
-                data: liveData,
-                balance: toNano('100'),
-            }),
-        )
-        const live = bc.openContract(Treasury.createFromAddress(liveAddress))
-        const liveGovernor = (() => {
-            const ext = liveData.refs[liveData.refs.length - 1].beginParse()
-            ext.loadCoins()
-            ext.loadCoins()
-            ext.loadUint(32)
-            ext.loadUint(32)
-            ext.loadCoins()
-            ext.loadUint(32)
-            ext.loadAddress() // halter
-            return ext.loadAddress()
-        })()
-
-        bc.now = Math.floor(Date.now() / 1000)
-        const times0 = await live.getTimes()
-        const electedFor = times0.nextRoundSince - times0.currentRoundSince
-        const since1 = BigInt(bc.now)
-        setConfig(bc, config.currentValidators, createVset(since1, since1 + electedFor))
-        const times = await live.getTimes()
-        const D = Number(times.participateSince)
-        const B = D - FOUR_HOURS
-        expect(B).toBeGreaterThan(bc.now + 1000)
-        const roundSince = times.nextRoundSince
-
-        // the live min_request_stake is 680,000 GRAM, which every request (a shrink too) must meet, so this
-        // round bids larger than the others do
-        const liveLoan = G(800000)
-        const livePay = G(1200)
-        const shrunkLoan = G(700000)
-        const shrunkPay = G(1050) // the same price per GRAM
-        const standingBorrower = await bc.treasury('standing')
-        // the fixture's code takes the request_loan of its day
-        const liveRequest = await live.sendRequestLoan(standingBorrower.getSender(), {
-            value: G(1500) + G(2),
-            roundSince,
-            loanAmount: liveLoan,
-            minPayment: livePay,
-            maxStake: 0n,
-            newStakeMsg: emptyNewStakeMsg,
-        })
-        expect(liveRequest.transactions).toHaveTransaction({
-            from: standingBorrower.address,
-            to: liveAddress,
-            body: bodyOp(op.requestLoan),
-            success: true,
-        })
-
-        const upgrade = await live.sendUpgradeCode(bc.sender(liveGovernor), {
-            value: toNano('1'),
-            newCode: treasuryCode,
-            migrateCode: migratorCode,
-        })
-        expect(upgrade.transactions).toHaveTransaction({
-            to: liveAddress,
-            body: bodyOp(op.upgradeCode),
-            success: true,
-        })
-        const close = await live.getAuctionClose(roundSince)
-        expect([close.status, close.close]).toEqual([1n, BigInt(B)])
-        expect((await live.getParticipation(roundSince)).stakeHeldUntil).toEqual(0n)
-
-        bc.now = B + 100
-        const newcomer = await bc.treasury('newcomer')
-        const refused = await live.sendRequestLoanV2(newcomer.getSender(), {
-            value: G(1500) + G(2),
-            roundSince,
-            loanAmount: liveLoan,
-            seatFee: livePay,
-            maxStake: 0n,
-            newStakeMsg: emptyNewStakeMsg,
-        })
-        expect(refused.transactions).toHaveTransaction({
-            from: newcomer.address,
-            to: liveAddress,
-            body: bodyOp(op.requestLoanV2),
-            success: false,
-            exitCode: NOT_ACCEPTING,
-        })
-        expect(refused.transactions).toHaveTransaction({
-            from: liveAddress,
-            to: newcomer.address,
-            inMessageBounced: true,
-        })
-
-        // this blockchain has the sandbox's default prices, so the fee is the upgraded code's own. The
-        // standing request carries no seat fee, so the shrink offers none; its min_payment is scaled at
-        // the price it was made at, ceil(1200 * 700000 / 800000) = 1050
-        const liveFees = await live.getTreasuryFees(0n)
-        const shrink = await live.sendRequestLoanV2(standingBorrower.getSender(), {
-            value: liveFees.requestLoanFee,
-            roundSince,
-            loanAmount: shrunkLoan,
-            seatFee: 0n,
-            maxStake: 0n,
-            newStakeMsg: emptyNewStakeMsg,
-        })
-        expect(shrink.transactions).toHaveTransaction({
-            from: standingBorrower.address,
-            to: liveAddress,
-            body: bodyOp(op.requestLoanV2),
-            success: true,
-        })
-        const shrunk = await live.getLoanRequest(roundSince, standingBorrower.address)
-        expect([shrunk.loanAmount, shrunk.minPayment, shrunk.seatFee]).toEqual([shrunkLoan, shrunkPay, 0n])
-    })
-
-    it('should keep the close and the book of an open round across a rollback to the live code and the upgrade back', async () => {
-        const liveCode = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-live-code.boc'))[0]
-        expect(liveCode.hash().toString('hex').startsWith('5f22ab65')).toBe(true)
-        const r = await setup()
-
-        const x = await req(r, 'x', L0, P0, early(r))
-        accepted(x.result, x.borrower.address)
-        expect((await treasury.getParticipation(r.until1)).stakeHeldUntil).toEqual(0n)
-
-        // back to the live code, with the reverse migrator, and forward again with the migrator
-        blockchain.now = early(r) + 10
-        const rollback = await treasury.sendUpgradeCode(governor.getSender(), {
-            value: '1',
-            newCode: liveCode,
-            migrateCode: reverseCode,
-        })
-        expect(rollback.transactions).toHaveTransaction({
-            to: treasury.address,
-            body: bodyOp(op.upgradeCode),
-            success: true,
-        })
-        expect((await treasury.getTreasuryState()).instantMint).toBe(true)
-        const upgrade = await treasury.sendUpgradeCode(governor.getSender(), {
-            value: '1',
-            newCode: treasuryCode,
-            migrateCode: migratorCode,
-        })
-        expect(upgrade.transactions).toHaveTransaction({
-            to: treasury.address,
-            body: bodyOp(op.upgradeCode),
-            success: true,
-        })
-        const after = await blockchain.getContract(treasury.address)
-        const afterState = after.account.account?.storage.state
-        expect(afterState?.type === 'active' ? afterState.state.code?.hash().toString('hex') : 'none').toEqual(
-            treasuryCode.hash().toString('hex'),
-        )
-
-        expect((await treasury.getParticipation(r.until1)).stakeHeldUntil).toEqual(0n)
-        expect((await treasury.getTreasuryState()).participations.get(r.until1)?.pendingTake).toEqual(0n)
-        const close = await treasury.getAuctionClose(r.until1)
-        expect([close.status, close.close]).toEqual([1n, BigInt(r.B)])
-
-        const newcomer = await req(r, 'newcomer', L0, P0, r.B + 100)
-        expectRefused(newcomer.result, newcomer.borrower.address)
-        const shrink = await req(r, 'x', L1, P1, r.B + 200, { collateral: '0' })
-        accepted(shrink.result, shrink.borrower.address)
-        expect((await treasury.getLoanRequest(r.until1, x.borrower.address)).loanAmount).toEqual(L1)
     })
 
     // ---------------------------------------------------------------------------------------------

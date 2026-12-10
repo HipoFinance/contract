@@ -243,7 +243,7 @@ function printMigratorSource(name: string) {
     console.info()
 }
 
-// 'upgrade-code-test/AddPendingTake' -> wrappers/upgrade-code-test/add_pending_take.fc
+// 'upgrade-code-test/SeatAuction' -> wrappers/upgrade-code-test/seat_auction.fc
 function migratorSourcePath(name: string): string {
     const cut = name.lastIndexOf('/')
     const dir = cut === -1 ? '' : name.slice(0, cut)

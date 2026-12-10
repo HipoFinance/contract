@@ -43,19 +43,17 @@ export async function run(provider: NetworkProvider) {
             read(() => treasury.getMaxBurnableTokens()),
             read(() => treasury.getSurplus()),
             read(() => treasury.getTreasuryFees(0n)),
-            // null on a treasury that predates get_pending_take
-            read(() => treasury.getPendingTake().catch(() => null)),
+            read(() => treasury.getPendingTake()),
             parentAddress != null
                 ? read(() => provider.open(Parent.createFromAddress(parentAddress)).getJettonData())
                 : Promise.resolve(null),
             Promise.all(collectionKeys.map((key) => read(() => treasury.getCollectionAddress(key)))),
-            // null on a treasury that predates the soft close and its get_auction_close
-            Promise.all(openKeys.map((key) => read(() => treasury.getAuctionClose(key).catch(() => null)))),
+            Promise.all(openKeys.map((key) => read(() => treasury.getAuctionClose(key)))),
         ])
     const collectionAddresses = new Map<bigint, Address>(
         collectionKeys.map((key, i) => [key, collectionAddressList[i]]),
     )
-    const auctionCloses = new Map<bigint, AuctionClose | null>(openKeys.map((key, i) => [key, closeList[i]]))
+    const auctionCloses = new Map<bigint, AuctionClose>(openKeys.map((key, i) => [key, closeList[i]]))
 
     // What reserve_tokens and burn_tokens actually spend from, mirrored here so the number on screen is
     // the one the contract uses. It deliberately does not subtract total_staking: that would hide
@@ -120,36 +118,25 @@ export async function run(provider: NetworkProvider) {
     console.info('            %s %s GRAM', c.grey('total_staking:'), formatNano(treasuryState.totalStaking))
     console.info('          %s %s hGRAM', c.grey('total_unstaking:'), formatNano(treasuryState.totalUnstaking))
     console.info('    %s %s GRAM', c.grey('total_borrowers_stake:'), formatNano(treasuryState.totalBorrowersStake))
-    console.info(
-        '       %s %s',
-        c.grey('total_request_fees:'),
-        treasuryState.totalRequestFees < 0n
-            ? c.grey('absent (treasury predates the field)')
-            : formatNano(treasuryState.totalRequestFees) + ' GRAM',
-    )
+    console.info('       %s %s GRAM', c.grey('total_request_fees:'), formatNano(treasuryState.totalRequestFees))
     console.info('                  %s %s', c.grey('deficit:'), formatDeficit(treasuryState.deficit, c))
     console.info('                  %s %s', c.grey('stopped:'), formatBoolean(treasuryState.stopped, c, false))
     // Always true since instant minting became the only mode; the getter keeps the slot.
     console.info('             %s %s', c.grey('instant_mint:'), formatBoolean(treasuryState.instantMint, c, true))
-    if (pendingTake == null) {
-        console.info('             %s %s', c.grey('pending_take:'), c.grey('absent (treasury predates the getter)'))
-    } else {
-        // What a deposit is priced with: c coins mint c * total_tokens / (total_coins + pending_take).
-        const depositRate =
-            Number(treasuryState.totalCoins + pendingTake.pendingTake) / Number(treasuryState.totalTokens)
-        console.info(
-            '             %s %s GRAM   %s %s',
-            c.grey('pending_take:'),
-            formatNano(pendingTake.pendingTake),
-            c.grey('Deposit rate:'),
-            c.green(formatExchangeRate(depositRate)),
-        )
-        console.info(
-            '                 %s %s',
-            c.grey('deciding:'),
-            pendingTake.deciding ? c.yellow('yes, deposits are refused until the round is decided') : 'no',
-        )
-    }
+    // What a deposit is priced with: c coins mint c * total_tokens / (total_coins + pending_take).
+    const depositRate = Number(treasuryState.totalCoins + pendingTake.pendingTake) / Number(treasuryState.totalTokens)
+    console.info(
+        '             %s %s GRAM   %s %s',
+        c.grey('pending_take:'),
+        formatNano(pendingTake.pendingTake),
+        c.grey('Deposit rate:'),
+        c.green(formatExchangeRate(depositRate)),
+    )
+    console.info(
+        '                 %s %s',
+        c.grey('deciding:'),
+        pendingTake.deciding ? c.yellow('yes, deposits are refused until the round is decided') : 'no',
+    )
     console.info()
 
     console.info('    %s', c.bold('APY'))
@@ -210,18 +197,14 @@ export async function run(provider: NetworkProvider) {
     console.info(
         '             %s %s %s',
         c.grey('reward_share:'),
-        treasuryState.rewardShare < 0n
-            ? c.grey('absent (treasury predates the field)')
-            : c.yellow(String(treasuryState.rewardShare)),
-        treasuryState.rewardShare < 0n
-            ? ''
-            : c.grey(
-                  '(borrower ' +
-                      formatPercent(Number(treasuryState.rewardShare) / 65535) +
-                      ', pool ' +
-                      formatPercent(Number(65535n - treasuryState.rewardShare) / 65535) +
-                      ')',
-              ),
+        c.yellow(String(treasuryState.rewardShare)),
+        c.grey(
+            '(borrower ' +
+                formatPercent(Number(treasuryState.rewardShare) / 65535) +
+                ', pool ' +
+                formatPercent(Number(65535n - treasuryState.rewardShare) / 65535) +
+                ')',
+        ),
     )
     // Of each borrower's contractual share of a round's reward, charged on top of the pool's take.
     // Zero disables it, floor included, so it is worth reading as on/off before reading as a rate.
@@ -262,8 +245,7 @@ export async function run(provider: NetworkProvider) {
     )
     // The auction floors; the two stakes are stored in whole GRAM. Each row of the requests below shows
     // its seat fee rate, the number min_seat_rate is compared with.
-    const floor = (v: bigint | undefined, text: string) =>
-        v == null || v < 0n ? c.grey('absent (treasury predates the floors)') : v > 0n ? c.yellow(text) : c.grey('off')
+    const floor = (v: bigint | undefined, text: string) => ((v ?? 0n) > 0n ? c.yellow(text) : c.grey('off'))
     console.info(
         '        %s %s   %s',
         c.grey('min_request_stake:'),
@@ -436,9 +418,7 @@ export async function run(provider: NetworkProvider) {
             console.info(
                 '           %s %s',
                 c.grey('pending_take:'),
-                participation.pendingTake == null
-                    ? c.grey('absent (record predates the field)')
-                    : formatNano(participation.pendingTake) + ' GRAM',
+                formatNano(participation.pendingTake ?? 0n) + ' GRAM',
             )
             console.info('     %s %s', c.grey('collection address:'), c.cyan(String(collectionAddress)))
         }
@@ -466,10 +446,9 @@ export async function run(provider: NetworkProvider) {
 // only shrinks of a standing request from the close until participate_since, and nothing after it.
 // The contract compares with the time of the block that takes the message, so near a boundary a message
 // sent now may land on the other side of it.
-function showAuctionClose(auction: AuctionClose | null | undefined, c: Palette) {
+function showAuctionClose(auction: AuctionClose | undefined, c: Palette) {
     const label = c.grey('auction:')
     if (auction == null) {
-        console.info('                %s %s', label, c.grey('absent (treasury predates the soft close)'))
         return
     }
     if (auction.status !== 1n) {

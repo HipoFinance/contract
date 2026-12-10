@@ -47,6 +47,11 @@ borrowers outbid each other. Stakers keep their reward share and get a governor-
 - **Accepted:** a winner that posts collateral at the exact minimum gets no top-up, so leftover capital
   the others can't absorb waits a round. The rollback can't land while a round is deciding, so a fault
   that leaves a round stuck there is fixed forward.
+- **Cleanup (2026-12-10, no contract change).** The migrators of releases already on mainnet
+  (`AddPendingTake`, `RemovePendingTake`, `DropInstantMintBit`, `StripSeatFee`) and their tests and
+  fixtures are deleted. `tests/fixtures/treasury-live-*.boc` are re-captured from b8a49e87, and
+  `TreasuryMigration.spec.ts` now rehearses `SeatAuction` and `StripSeatAuction` on that state. The
+  wrapper and `showState.ts` no longer carry fallbacks for getter shapes older than 33 values.
 
 ---
 

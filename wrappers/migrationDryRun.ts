@@ -44,11 +44,6 @@ export interface DryRunResult {
     refunds?: { count: number; total: bigint }
 }
 
-// An auction floor, or `absent` when the getter predates them (the wrapper reads those as -1).
-function floor(value: bigint | undefined): string {
-    return value == null || value < 0n ? 'absent (getter predates the field)' : String(value)
-}
-
 function dictSize(dict: Dictionary<bigint, unknown> | undefined): string {
     return dict == null ? 'absent' : `${String(dict.size)} entries`
 }
@@ -114,19 +109,11 @@ async function snapshot(treasury: SandboxContract<Treasury>, code: Cell, data: C
         ['governance_fee', String(s.governanceFee)],
         ['borrower_fee', String(s.borrowerFee)],
         ['reward_share', String(s.rewardShare)],
-        ['min_efficiency', floor(s.minEfficiency)],
-        ['min_request_stake', floor(s.minRequestStake)],
-        ['stake_cap_floor', floor(s.stakeCapFloor)],
-        // -1 / null from a treasury that predates the seat fee; 0 / none once upgraded, until set_seat_fee
-        ['seat_fee', s.seatFee === undefined || s.seatFee < 0n ? 'absent' : String(s.seatFee)],
-        [
-            'seat_fee_recipient',
-            s.seatFeeRecipient != null
-                ? s.seatFeeRecipient.toString()
-                : s.seatFee === undefined || s.seatFee < 0n
-                  ? 'absent'
-                  : 'none',
-        ],
+        ['min_efficiency', String(s.minEfficiency)],
+        ['min_request_stake', String(s.minRequestStake)],
+        ['stake_cap_floor', String(s.stakeCapFloor)],
+        ['seat_fee', String(s.seatFee)],
+        ['seat_fee_recipient', s.seatFeeRecipient?.toString() ?? 'none'],
         // the seat fee auction's two rates, -1 from a treasury before it (docs/specs/2026-12-09-seat-fee-auction.md)
         ['min_seat_rate', s.minSeatRate === undefined || s.minSeatRate < 0n ? 'absent' : String(s.minSeatRate)],
         ['pool_floor_rate', s.poolFloorRate === undefined || s.poolFloorRate < 0n ? 'absent' : String(s.poolFloorRate)],

@@ -405,10 +405,7 @@ export const participationDictionaryValue: DictionaryValue<Participation> = {
             stakeHeldFor: src.loadUintBig(32),
             stakeHeldUntil: src.loadUintBig(32),
         }
-        // read when present: a record stored before the field existed ends at stake_held_until
-        if (src.remainingBits > 0) {
-            participation.pendingTake = src.loadCoins()
-        }
+        participation.pendingTake = src.loadCoins()
         return participation
     },
 }
@@ -1458,21 +1455,13 @@ export class Treasury implements Contract {
             // OLD contract.
             rewardShare: stack.readBigNumber(),
             totalRequestFees: stack.readBigNumber(),
-            // Appended by 2026-09-28-auction-floors-and-forced-accrual. A treasury that has not been
-            // upgraded yet returns 28 values, and these read -1 -- ABSENT, a value no upgraded treasury
-            // can hold. Not 0, although 0 is what such a treasury does (every floor off): the migrator
-            // seeds 0, and a fallback equal to the seed makes the dry run show the migrated fields
-            // unchanged, which is the mistake the reward-share release made first. Delete the branch
-            // once mainnet is upgraded: showState and the dry run both read the OLD contract before it.
-            minEfficiency: stack.remaining > 0 ? stack.readBigNumber() : -1n,
-            minRequestStake: stack.remaining > 0 ? stack.readBigNumber() : -1n,
-            stakeCapFloor: stack.remaining > 0 ? stack.readBigNumber() : -1n,
-            // Appended by 2026-12-01-seat-fee. A treasury that has not been upgraded yet returns 31
-            // values, and these read -1 / null -- ABSENT, which no upgraded treasury returns (it reads
-            // 0 and addr_none until set_seat_fee runs). Delete the branch once mainnet is upgraded:
-            // showState and the dry run both read the OLD contract before it.
-            seatFee: stack.remaining > 0 ? stack.readBigNumber() : -1n,
-            seatFeeRecipient: stack.remaining > 0 ? stack.readAddressOpt() : null,
+            // Appended by 2026-09-28-auction-floors-and-forced-accrual.
+            minEfficiency: stack.readBigNumber(),
+            minRequestStake: stack.readBigNumber(),
+            stakeCapFloor: stack.readBigNumber(),
+            // Appended by 2026-12-01-seat-fee.
+            seatFee: stack.readBigNumber(),
+            seatFeeRecipient: stack.readAddressOpt(),
             // Appended by 2026-12-09-seat-fee-auction (indices 33 and 34; 28 and 31 now read 0). A
             // treasury that has not been upgraded yet returns 33 values, and these read -1 -- ABSENT,
             // which no upgraded treasury returns. Delete the branch once mainnet is upgraded: showState
@@ -1506,7 +1495,7 @@ export class Treasury implements Contract {
             stakeAmount: stack.readBigNumber(),
             requestFee: stack.readBigNumber(),
             maxStake: stack.readBigNumber(),
-            seatFee: stack.remaining > 0 ? stack.readBigNumber() : -1n,
+            seatFee: stack.readBigNumber(),
         }
     }
 
