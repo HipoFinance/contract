@@ -13,7 +13,7 @@ import { join } from 'path'
 // in the same transaction, before checking that the migrated storage still parses and still names the
 // same governor. It is code, not data: it runs with the treasury's full authority. Read it before you
 // sign, and read scripts/upgrade_treasury.md.
-const migratorName: string | null = null
+const migratorName: string | null = null // e.g. 'upgrade-code-test/SeatAuction'
 
 // The migrators that carry the time guard, and the guard's two numbers: auction::base_close_before
 // (4 hours) and the margin the migrators keep before it (1 hour), in seconds.
@@ -99,7 +99,8 @@ export async function run(provider: NetworkProvider) {
     // The seat auction migrators refuse to run (exit 0xa102) from one hour before the base close of the
     // next round's bidding, which is participate_since - 4 h - 1 h of the round get_times names as next.
     // A multisig can execute whenever its last signer signs, so this is the time everyone must sign by.
-    if (migrator != null && seatAuctionMigrators.includes(migrator.name)) {
+    // migratorName is a compile path such as 'upgrade-code-test/SeatAuction', so match its last part.
+    if (migrator != null && seatAuctionMigrators.includes(migrator.name.split('/').pop() ?? '')) {
         const times = await treasury.getTimes()
         const deadline = times.participateSince - auctionBaseCloseBefore - seatAuctionGuardMargin
         const now = BigInt(Math.floor(Date.now() / 1000))
