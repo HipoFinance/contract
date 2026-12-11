@@ -13,7 +13,7 @@ import { join } from 'path'
 // in the same transaction, before checking that the migrated storage still parses and still names the
 // same governor. It is code, not data: it runs with the treasury's full authority. Read it before you
 // sign, and read scripts/upgrade_treasury.md.
-const migratorName: string | null = null // e.g. 'upgrade-code-test/SeatAuction'
+const migratorName: string | null = 'upgrade-code-test/SeatAuction' // null for an upgrade without a migration
 
 // The migrators that carry the time guard, and the guard's two numbers: auction::base_close_before
 // (4 hours) and the margin the migrators keep before it (1 hour), in seconds.
