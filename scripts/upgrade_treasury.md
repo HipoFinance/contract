@@ -222,6 +222,9 @@ so. This was accepted on 2026-12-10.
 4. A bid with `request_loan_v2` lands, and an old `request_loan` bounces with exit 107.
 5. A deposit after it succeeded. `poker`, `gauge` and `fleet-borrower` read the new state without errors.
 6. The first settled round under the new code pays the seat fee `F′` to the recipient.
+7. Set `migratorName` in `scripts/upgradeCode.ts` back to `null`, so the next upgrade does not carry the
+   migrator again. A second run lands: it resets both rates to 50,000 and 585,938 and refunds every
+   open bid, and the dry run does not stop it once the getter already has 35 values.
 
 ## Changing the shape of a getter
 
