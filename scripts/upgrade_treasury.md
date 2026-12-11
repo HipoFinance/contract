@@ -184,6 +184,11 @@ about 7.5 hours of every round. If a fault in the new code leaves a round stuck 
 the rollback can never run: fix forward instead, with new code that fixes the fault, sent without
 this migrator. This limit was accepted on 2026-12-09.
 
+After the rollback lands, restart every borrower that runs the seat auction code (`fleet-borrower` and the
+public `borrower` v3). Once a borrower has seen the 35-value getter it stays in seat mode and reads a
+shorter tuple as a lagging liteserver, so it bids nothing until restarted. Its `getter-length` alert says
+so. This was accepted on 2026-12-10.
+
 ### Before sending
 
 1. **Borrowers first.** Every borrower must send `request_loan_v2`. `fleet-borrower` sizes collateral with
