@@ -227,7 +227,12 @@ cell create_loan_data(slice treasury, builder borrower, int round_since) inline 
         .end_cell();
 }
 
-(builder, builder, int) create_collection_address(slice treasury, int round_since, cell bill_code, cell code) inline_ref {
+(builder, builder, int) create_collection_address
+( slice treasury
+, int round_since
+, cell bill_code
+, cell code
+) inline_ref {
     cell collection_data = create_collection_data(treasury, round_since, bill_code);
     builder state_init = create_state_init(code, collection_data);
     int addr = state_init.end_cell().cell_hash();
@@ -251,7 +256,12 @@ cell create_loan_data(slice treasury, builder borrower, int round_since) inline 
     return (wallet, state_init, addr);
 }
 
-(builder, builder, int) create_loan_address(slice treasury, builder borrower, int round_since, cell loan_code) inline_ref {
+(builder, builder, int) create_loan_address
+( slice treasury
+, builder borrower
+, int round_since
+, cell loan_code
+) inline_ref {
     cell loan_data = create_loan_data(treasury, borrower, round_since);
     builder state_init = create_state_init(loan_code, loan_data);
     int addr = state_init.end_cell().cell_hash();
@@ -343,7 +353,7 @@ int max_recommended_punishment_for_validator_misbehaviour(int stake) inline_ref 
 
     cell cp = config_param(config::misbehaviour_punishment);
     if cell_null?(cp) {
-        ;; 101 GRAM - https://github.com/ton-blockchain/ton/blob/b38d227a469666d83ac535ad2eea80cb49d911b8/lite-client/lite-client.cpp#L3678
+        ;; 101 GRAM - https://github.com/ton-blockchain/ton/blob/b38d227/lite-client/lite-client.cpp#L3678
         return 101000000000;
     }
 
@@ -375,7 +385,7 @@ int max_recommended_punishment_for_validator_misbehaviour(int stake) inline_ref 
     fine_part *= long_proportional_mult;
     fine_part >>= 8;
 
-    ;; https://github.com/ton-blockchain/ton/blob/b38d227a469666d83ac535ad2eea80cb49d911b8/crypto/smartcont/elector-code.fc#L529
+    ;; https://github.com/ton-blockchain/ton/blob/b38d227/crypto/smartcont/elector-code.fc#L529
     return min(stake, fine + muldiv(stake, fine_part, 1 << 32));
 }
 
