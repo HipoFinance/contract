@@ -47,9 +47,9 @@ network pays, which let a timed deposit take part of a reward.
 - **The upgrade is one batch.** Upgrade, `set_assumed_fine(2^32 − 1)` for the upgrade round and
   `set_deposit_pricing`. `set_auction_floors_v2(585938, 680000, 0)` follows in a second order once the
   new code is confirmed, since the old code would read its 0 as no cap floor if the upgrade were refused.
-  The governor resets the assumed fine to 0 once the upgrade round has left `distributing`. The guard migrator refuses while a
-  round is `distributing`. The rollback to `7cc86109` needs `StripBundle202612`; without it the live code
-  cannot parse the new storage.
+  The governor resets the assumed fine to 0 once the upgrade round has left `distributing`. The guard
+  migrator refuses while a round is `distributing`. The rollback to `7cc86109` needs `StripBundle202612`;
+  without it the live code cannot parse the new storage.
 - **Getters append.** `get_treasury_state` returns 39 values, the new ones at indices 35 to 38 (the two
   rates, the margin, the assumed fine), and its participation records gain a tail. Index 29 now means the
   minimum loan.
@@ -61,9 +61,10 @@ network pays, which let a timed deposit take part of a reward.
 
 ---
 
-## Unreleased: the seat fee auction
+## 2026-12-11 — The seat fee auction
 
-**Not deployed** · Migrator `upgrade-code-test/SeatAuction`, rollback `StripSeatAuction` · Spec
+**Treasury code** `7cc8610979975320ace5b6500b2ab43874104f0d2f04449e33755942b645ace2`
+· Migrator `upgrade-code-test/SeatAuction`, rollback `StripSeatAuction` · Spec
 [`2026-12-09-seat-fee-auction.md`](docs/specs/2026-12-09-seat-fee-auction.md)
 
 Borrowers now compete on the seat fee they offer Hipo, so the winner of a seat is the borrower that pays
