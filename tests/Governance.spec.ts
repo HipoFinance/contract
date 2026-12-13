@@ -114,6 +114,7 @@ describe('Governance', () => {
                     governor: governor.address,
                     proposedGovernor: null,
                     governanceFee: 4096n,
+                    minRequestStake: 300000n,
                     borrowerFee: 0n,
                     rewardShare: 1799n,
                     collectionCodes: Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell()).set(
@@ -575,10 +576,10 @@ describe('Governance', () => {
                     treasury.sendSetAuctionFloorsV2(governor.getSender(), {
                         value: '0.1',
                         poolFloorRate: 0n,
-                        minRequestStake: 1n,
-                        stakeCapFloor: 4294967295n,
+                        minRequestStake: 300001n,
+                        stakeCapFloor: 0n,
                     }),
-                () => (expected.floors = [0n, 1n, 4294967295n]),
+                () => (expected.floors = [0n, 300001n, 0n]),
             ],
             [
                 // a recipient change alone needs no window

@@ -1,0 +1,127 @@
+#include "../../contracts/imports/stdlib.fc";
+#include "../../contracts/imports/constants.fc";
+
+;; The rollback from the December 2026 bundle (deposit pricing, leftover top-up, loan size limits) to
+;; the code before it, 7cc86109..., kept ready and used only for that rollback. The old code ends
+;; unpack_loan_config and unpack_participation with end_parse, so it cannot read what the new code
+;; appends. This migrator removes it:
+;;
+;;   1. loan_config: the two optional blocks after the recipient, [rate_last u24, rate_prev u24,
+;;      margin u16] and [assumed_fine u32], if present. Everything before them and the loan_codes ref
+;;      are kept.
+;;   2. every participation record: the optional tail [part_rate u24, part_w coins, part_g coins] after
+;;      pending_take, if present.
+;;
+;; Nothing else changes. pending_take stays as stored: the old code reads it as it reads any record, and
+;; recover_stake_result clamps it at 0 (docs/specs/2026-12-12-leftover-top-up-share-only.md,
+;; Compatibility). The measured rates and the assumed fine are lost, and the governor can set them
+;; again after a later upgrade.
+;;
+;; It throws 0xa101 while a participation is distributing, since a decide chain must not straddle a
+;; code change either.
+;;
+;; The same three rules as every migrator, enforced by tests/TreasuryMigration.spec.ts: no COMMIT, no
+;; SETCODE, everything inlined so the compiled cell holds exactly method ids 0 and 0x6d67. It parses the
+;; layout by hand.
+
+() migrate() impure method_id(0x6d67) {
+    slice root = get_data().begin_parse();
+    int total_coins = root~load_coins();
+    int total_tokens = root~load_coins();
+    int total_staking = root~load_coins();
+    int total_unstaking = root~load_coins();
+    int total_borrowers_stake = root~load_coins();
+    int total_request_fees = root~load_coins();
+    int deficit = root~load_coins();
+    slice parent = root~load_msg_addr();
+    cell participations = root~load_dict();
+    int stopped? = root~load_int(1);
+    cell loan_config = root~load_ref();
+    cell extension = root~load_ref();
+    root.end_parse();
+
+    cell new_participations = participations;
+    int k = -1;
+    do {
+        ( k, slice v, int f? ) = participations.udict_get_next?(32, k);
+        if f? {
+            int state = v~load_uint(4);
+            throw_if(0xa101, state == participation::distributing);
+            int size = v~load_uint(16);
+            cell sorted = v~load_dict();
+            cell requests = v~load_dict();
+            cell rejected = v~load_dict();
+            cell accepted = v~load_dict();
+            cell accrued = v~load_dict();
+            cell staked = v~load_dict();
+            cell recovering = v~load_dict();
+            int total_staked = v~load_coins();
+            int total_recovered = v~load_coins();
+            int current_vset_hash = v~load_uint(256);
+            int stake_held_for = v~load_uint(32);
+            int stake_held_until = v~load_uint(32);
+            int pending_take = v~load_coins();
+            ;; whatever remains is the tail (or nothing): dropped
+            new_participations~udict_set_builder(32, k, begin_cell()
+                .store_uint(state, 4)
+                .store_uint(size, 16)
+                .store_dict(sorted)
+                .store_dict(requests)
+                .store_dict(rejected)
+                .store_dict(accepted)
+                .store_dict(accrued)
+                .store_dict(staked)
+                .store_dict(recovering)
+                .store_coins(total_staked)
+                .store_coins(total_recovered)
+                .store_uint(current_vset_hash, 256)
+                .store_uint(stake_held_for, 32)
+                .store_uint(stake_held_until, 32)
+                .store_coins(pending_take));
+        }
+    } until ~ f?;
+
+    slice c = loan_config.begin_parse();
+    int governance_fee = c~load_uint(16);
+    int borrower_fee = c~load_uint(16);
+    int reward_share = c~load_uint(16);
+    int rounds_imbalance = c~load_uint(8);
+    int auction_floors = c~load_uint(24 + 32 + 32);
+    ;; the minimum seat rate and the recipient are read together, as the code does
+    builder head = begin_cell()
+        .store_uint(governance_fee, 16)
+        .store_uint(borrower_fee, 16)
+        .store_uint(reward_share, 16)
+        .store_uint(rounds_imbalance, 8)
+        .store_uint(auction_floors, 24 + 32 + 32);
+    if c.slice_bits() {
+        int seat_rate = c~load_coins();
+        slice recipient = c~load_msg_addr();
+        head = head.store_coins(seat_rate).store_slice(recipient);
+    }
+    ;; the optional blocks, if present, are whatever bits remain before the ref: dropped
+    cell loan_codes = c~load_ref();
+    cell new_loan_config = head.store_ref(loan_codes).end_cell();
+
+    begin_cell()
+        .store_coins(total_coins)
+        .store_coins(total_tokens)
+        .store_coins(total_staking)
+        .store_coins(total_unstaking)
+        .store_coins(total_borrowers_stake)
+        .store_coins(total_request_fees)
+        .store_coins(deficit)
+        .store_slice(parent)
+        .store_dict(new_participations)
+        .store_int(stopped?, 1)
+        .store_ref(new_loan_config)
+        .store_ref(extension)
+        .end_cell()
+        .set_data();
+}
+
+;; A migrator is never deployed and never receives a message. This exists only because a compiled
+;; contract needs an entry point, and it is the other half of the two-method-id rule above.
+() recv_internal(cell in_msg_full, slice in_msg_body) impure {
+    throw(0xffff);
+}

@@ -35,7 +35,7 @@ loan is enough for any top-up, and the leftover is lent out up to each borrower'
 - **Borrowers:** they pay the floor and seat fee they bid, on the loan they asked for, and no more.
   A top-up they did not ask for can no longer cost them a floor their collateral can't pay. They
   get their own share of the reward on the top-up. A bid with no stake cap is now capped at the
-  governor's stake cap floor, so one wallet can't soak up the whole leftover.
+  stake ceiling (the loan size limits spec), so one wallet can't soak up the whole leftover.
 - **Hipo:** no seat fee on the top-up. Today almost no top-up pays one (rivals take none, and ours
   is a wash), so revenue barely changes.
 - **Integrators:** no change to the bid. `get_treasury_state` gains one value at the end (the fine
@@ -275,7 +275,11 @@ Decision.
   stake of the current set under the minimum loan (loan size limits spec). The alerts and pages exist before the upgrade lands.
   The rollback section of `scripts/upgrade_treasury.md` says that once a setter has written the
   appended `loan_config` fields, the live code (7cc86109) can't read them (its
-  `unpack_loan_config` ends with `end_parse`), so a rollback needs a migrator that strips them. Every
+  `unpack_loan_config` ends with `end_parse`, and so does its `unpack_participation`), so a rollback
+  needs a migrator that strips the new fields from `loan_config` and from every participation
+  (owner, 2026-12-13). It leaves each owing round's `pending_take` as stored (k, not the sum of
+  floors), so deposits are priced slightly high, in stakers' favour, until those rounds settle.
+  After it, the governor sets `stake_cap_floor` back to 2,500,000 (loan size limits spec). Every
   getter consumer of the deposit pricing spec's list takes 39 values.
 
 ## Invariants
@@ -349,7 +353,7 @@ All in `tests/LeftoverTopUp.spec.ts` unless named.
 - [ ] A water-fill with three loans, one limited by collateral under f_g > 0, one by its cap and
       one by A ≤ L, leaves nothing idle while a loan has room.
 - [ ] A `loan_config` packed by the live code (and one with the deposit pricing fields but not f_g)
-      reads f_g = 0. `get_treasury_state` returns 39 values with f_g last (`tests/Treasury.spec.ts`,
+      reads f_g = 0. `get_treasury_state` returns 39 values with f_g last (`tests/Getters.spec.ts`,
       `wrappers/Treasury.ts`).
 - [ ] Config 40 raised between decide messages: the room is recomputed with it, so later loans
       get less or no top-up and none is short of coverage; a loan whose check fails even at A = 0

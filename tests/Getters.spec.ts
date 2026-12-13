@@ -104,6 +104,7 @@ describe('Getters', () => {
                     governor: governor.address,
                     proposedGovernor: null,
                     governanceFee: 4096n,
+                    minRequestStake: 300000n,
                     borrowerFee: 0n,
                     rewardShare: 1799n,
                     collectionCodes: Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell()).set(
@@ -364,7 +365,7 @@ describe('Getters', () => {
             value: '1',
             poolFloorRate: 585938n,
             minRequestStake: 800000n,
-            stakeCapFloor: 2760000n,
+            stakeCapFloor: 0n,
         })
         const contract = await blockchain.getContract(treasury.address)
         const stack = new TupleReader((await contract.get('get_treasury_state')).stack)
@@ -408,6 +409,10 @@ describe('Getters', () => {
             'seat_fee_recipient',
             'min_seat_rate',
             'pool_floor_rate',
+            'rate_last',
+            'rate_prev',
+            'margin',
+            'assumed_fine',
         ]
         expect(stack.remaining).toEqual(positions.length)
 
@@ -443,17 +448,21 @@ describe('Getters', () => {
         expect(stack.readBigNumber()).toEqual(0n) // total_request_fees
         expect(stack.readBigNumber()).toEqual(0n) // min_efficiency: "no floor" to an old reader
         expect(stack.readBigNumber()).toEqual(800000n) // min_request_stake, whole GRAM
-        expect(stack.readBigNumber()).toEqual(2760000n) // stake_cap_floor, whole GRAM
+        expect(stack.readBigNumber()).toEqual(0n) // stake_cap_floor, retired: always 0
         expect(stack.readBigNumber()).toEqual(0n) // seat_fee: "no fee" to an old reader
         expect(stack.readAddress()).toEqualAddress(governor.address) // seat_fee_recipient
         expect(stack.readBigNumber()).toEqual(50000n) // min_seat_rate, nanoGRAM per GRAM lent
         expect(stack.readBigNumber()).toEqual(585938n) // pool_floor_rate, nanoGRAM per GRAM lent
+        expect(stack.readBigNumber()).toEqual(0n) // rate_last
+        expect(stack.readBigNumber()).toEqual(0n) // rate_prev
+        expect(stack.readBigNumber()).toEqual(1311n) // margin, 2%
+        expect(stack.readBigNumber()).toEqual(0n) // assumed_fine
         expect(stack.remaining).toEqual(0)
     })
 
-    // The wrapper reads the live code's 33 values (before the seat fee auction) and the new 35, so that
-    // showState and the migration dry run work on both sides of the upgrade.
-    it('should read both the 33-value and the 35-value get_treasury_state shapes', async () => {
+    // The wrapper reads the 33 values (before the seat fee auction), the 35 (after it) and the new 39, so
+    // that showState and the migration dry run work on both sides of the upgrade.
+    it('should read the 33-value and the 39-value get_treasury_state shapes', async () => {
         const previousCode = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-b8a49e87-code.boc'))[0]
         expect(previousCode.hash().toString('hex').startsWith('b8a49e87')).toBe(true)
         const state = await treasury.getTreasuryState()
@@ -478,6 +487,11 @@ describe('Getters', () => {
         state.poolFloorRate = -1n
         state.minSeatRate = -1n
         state.seatFeeRecipient = governor.address
+        // the old code knows none of the deposit pricing blocks: leave them out of the cell
+        state.rateLast = -1n
+        state.ratePrev = -1n
+        state.margin = -1n
+        state.assumedFine = -1n
         await rewrite(previousCode)
         const contract = await blockchain.getContract(treasury.address)
         expect(new TupleReader((await contract.get('get_treasury_state')).stack).remaining).toEqual(33)
@@ -489,9 +503,10 @@ describe('Getters', () => {
             -1n,
         ])
         expect(old.seatFeeRecipient).toEqualAddress(governor.address)
+        expect([old.rateLast, old.ratePrev, old.margin, old.assumedFine]).toEqual([-1n, -1n, -1n, -1n])
 
         await rewrite(treasuryCode)
-        expect(new TupleReader((await contract.get('get_treasury_state')).stack).remaining).toEqual(35)
+        expect(new TupleReader((await contract.get('get_treasury_state')).stack).remaining).toEqual(39)
         const now = await treasury.getTreasuryState()
         expect([now.minEfficiency, now.seatFee, now.minSeatRate, now.poolFloorRate]).toEqual([
             0n,
@@ -500,8 +515,150 @@ describe('Getters', () => {
             600n,
         ])
         expect(now.seatFeeRecipient).toEqualAddress(governor.address)
-        // and a state read from either writes back the same storage
+        expect([now.rateLast, now.ratePrev, now.margin, now.assumedFine]).toEqual([0n, 0n, 1311n, 0n])
+        // and a state read from either writes back the same storage, once the blocks the old code
+        // cannot hold are given their absent-block values
+        state.rateLast = 0n
+        state.ratePrev = 0n
+        state.margin = 1311n
+        state.assumedFine = 0n
         expect(treasuryConfigToCell(now).hash()).toEqual(treasuryConfigToCell(state).hash())
+    })
+
+    // The live 7cc86109 layout has none of the new loan_config blocks or participation tails: the old
+    // code returns 35 values, and the new code reads the same storage with the absent-block values.
+    it('should read the live 7cc86109 storage with 35 values before and 39 after', async () => {
+        const liveCode = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-live-code.boc'))[0]
+        const liveData = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-live-state.boc'))[0]
+        expect(liveCode.hash().toString('hex').startsWith('7cc86109')).toBe(true)
+        const rewrite = async (code: Cell) => {
+            await blockchain.setShardAccount(
+                treasury.address,
+                createShardAccount({
+                    workchain: 0,
+                    address: treasury.address,
+                    code,
+                    data: liveData,
+                    balance: toNano('1000'),
+                }),
+            )
+        }
+        const contract = await blockchain.getContract(treasury.address)
+
+        await rewrite(liveCode)
+        expect(new TupleReader((await contract.get('get_treasury_state')).stack).remaining).toEqual(35)
+        const before = await treasury.getTreasuryState()
+        expect([before.rateLast, before.ratePrev, before.margin, before.assumedFine]).toEqual([-1n, -1n, -1n, -1n])
+
+        await rewrite(treasuryCode)
+        expect(new TupleReader((await contract.get('get_treasury_state')).stack).remaining).toEqual(39)
+        const after = await treasury.getTreasuryState()
+        expect([after.rateLast, after.ratePrev, after.margin, after.assumedFine]).toEqual([0n, 0n, 1311n, 0n])
+        // every other value reads as it did under the live code
+        expect(after.minSeatRate).toEqual(before.minSeatRate)
+        expect(after.poolFloorRate).toEqual(before.poolFloorRate)
+        expect(after.totalCoins).toEqual(before.totalCoins)
+        // the live records end at pending_take: no tail, which the contract reads as 0, 0, 0
+        const participations = after.participations
+        for (const key of participations.keys()) {
+            expect(participations.get(key)?.rateP).toBeUndefined()
+        }
+        // and the live-layout config writes back byte-exact when the blocks are left out
+        const asLive = { ...after, rateLast: -1n, ratePrev: -1n, margin: -1n, assumedFine: -1n }
+        expect(treasuryConfigToCell(asLive).hash()).toEqual(liveData.hash())
+    })
+
+    it('should round-trip the deposit pricing blocks of loan_config and the participation tail', async () => {
+        const state = await treasury.getTreasuryState()
+        const withBlocks = { ...state, rateLast: 700000n, ratePrev: 650000n, margin: 2000n, assumedFine: 123456n }
+        await blockchain.setShardAccount(
+            treasury.address,
+            createShardAccount({
+                workchain: 0,
+                address: treasury.address,
+                code: treasuryCode,
+                data: treasuryConfigToCell(withBlocks),
+                balance: await treasury.getBalance(),
+            }),
+        )
+        const read = await treasury.getTreasuryState()
+        expect([read.rateLast, read.ratePrev, read.margin, read.assumedFine]).toEqual([
+            700000n,
+            650000n,
+            2000n,
+            123456n,
+        ])
+        // a setter packs the config again and carries the values through
+        await treasury.sendSetRewardShare(governor.getSender(), { value: '1', newRewardShare: 1800n })
+        const after = await treasury.getTreasuryState()
+        expect(after.rewardShare).toEqual(1800n)
+        expect([after.rateLast, after.ratePrev, after.margin, after.assumedFine]).toEqual([
+            700000n,
+            650000n,
+            2000n,
+            123456n,
+        ])
+
+        // the participation tail survives the wrapper's serialize and parse; left out, it stays absent
+        const tail = { state: ParticipationState.Open, rateP: 12345n, weightW: toNano('3'), gainG: 77n }
+        const cell = beginCell()
+            .store((b) => {
+                participationDictionaryValue.serialize(tail, b)
+            })
+            .endCell()
+        const parsed = participationDictionaryValue.parse(cell.beginParse())
+        expect([parsed.rateP, parsed.weightW, parsed.gainG]).toEqual([12345n, toNano('3'), 77n])
+        const bare = beginCell()
+            .store((b) => {
+                participationDictionaryValue.serialize({ state: ParticipationState.Open }, b)
+            })
+            .endCell()
+        expect(participationDictionaryValue.parse(bare.beginParse()).rateP).toBeUndefined()
+    })
+
+    // get_pending_take reads each record's pending take without unpacking it; the deposit pricing tail
+    // after it must not move that read, and a record with or without the tail sums the same
+    // (docs/specs/2026-12-12-deposit-price-from-recent-rewards.md).
+    it('should sum the pending take of records with and without the deposit pricing tail', async () => {
+        const state = await treasury.getTreasuryState()
+        state.participations = Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue)
+            .set(1000n, {
+                state: ParticipationState.Staked,
+                pendingTake: toNano('123.456'),
+                rateP: 614520n,
+                weightW: toNano('97000'),
+                gainG: toNano('70'),
+            })
+            .set(2000n, { state: ParticipationState.Recovering, pendingTake: toNano('7') })
+            .set(3000n, {
+                state: ParticipationState.ReadyToBurn,
+                pendingTake: toNano('5'),
+                rateP: 1n,
+                weightW: 1n,
+                gainG: 1n,
+            })
+        await blockchain.setShardAccount(
+            treasury.address,
+            createShardAccount({
+                workchain: 0,
+                address: treasury.address,
+                code: treasuryCode,
+                data: treasuryConfigToCell(state),
+                balance: await treasury.getBalance(),
+            }),
+        )
+        const pending = toNano('130.456')
+        expect(await treasury.getPendingTake()).toEqual({
+            pendingTake: pending - (pending * 4096n) / 65535n,
+            deciding: false,
+        })
+        const read = await treasury.getTreasuryState()
+        expect(read.participations.get(1000n)).toMatchObject({
+            rateP: 614520n,
+            weightW: toNano('97000'),
+            gainG: toNano('70'),
+        })
+        expect(read.participations.get(2000n)?.rateP).toBeUndefined()
     })
 
     it('should return wallet state', async () => {

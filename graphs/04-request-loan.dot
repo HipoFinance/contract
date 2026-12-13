@@ -1,5 +1,5 @@
 digraph {
-    label="borrowers bid a seat fee for a loan (ranked by seat fee per GRAM lent, refused below min_seat_rate with exit 114 or below min_request_stake; a cap below stake_cap_floor is raised to it; new bids stop at the soft close, 4 h before participate_since and moved 15 min past any bid in its last 15 min; after it only shrinks of a standing request)"
+    label="borrowers bid a seat fee for a loan (ranked by seat fee per GRAM lent, refused below min_seat_rate with exit 114, below the minimum loan (min_request_stake) with exit 102, above the stake ceiling T = max_stake_factor x minimum loan with exit 109, or with a signed max_factor below config 17's; a non-zero cap below T is raised to T; new bids stop at the soft close, 4 h before participate_since and moved 15 min past any bid in its last 15 min; after it only shrinks of a standing request)"
     node [ colorscheme=pastel19 style=filled ]
 
     /* Entities */

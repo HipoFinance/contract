@@ -96,6 +96,7 @@ describe('Min Gas', () => {
                     governor: governor.address,
                     proposedGovernor: null,
                     governanceFee: 4096n,
+                    minRequestStake: 200000n,
                     borrowerFee: 0n,
                     rewardShare: 1799n,
                     // The seat fee fields are present (fee 0), so every handler that opens loan_config pays

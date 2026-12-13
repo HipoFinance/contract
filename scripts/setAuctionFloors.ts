@@ -3,7 +3,9 @@ import { NetworkProvider } from '@ton/blueprint'
 import { Treasury } from '../wrappers/Treasury'
 import { makePalette } from '../wrappers/colors'
 
-// Sets the three auction floors that request_loan_v2 enforces. Each is 0 for off.
+// Sets the auction floors that request_loan_v2 enforces: the pool floor rate (0 for off) and the minimum
+// loan. The third value of the message, once stake_cap_floor, is retired: this script always sends 0 for
+// it, and the treasury refuses anything else. It is not asked for.
 //
 //   - pool floor rate: what every loan owes the pool at least, per GRAM lent, the same for every loan. A
 //     loan the elector returns unelected still pays the pool this much, so it is what makes holding capacity
@@ -12,20 +14,22 @@ import { makePalette } from '../wrappers/colors'
 //     little under the pool's contractual share at current yield. It changes only in the fee-change window
 //     (exit 113 outside), like the minimum seat rate. Do not type a min_efficiency here: 600 would be read
 //     as 600 GRAM per million, and the prompt asks for the number back to catch it.
-//   - min_request_stake: the least loan + collateral a request may carry, in WHOLE GRAM. Keep it a
-//     little under the smallest stake the elector elects, so a request that could never be elected is
-//     refused and one that could is not.
-//   - stake_cap_floor: the lowest max_stake honoured, in WHOLE GRAM; a lower non-zero cap is raised to
-//     it. Keep it a little under the elector's per-validator limit (max_factor times the smallest
-//     elected stake), so a cap still stops stake that would earn nothing but cannot leave the leftover
-//     unlent. It must be 0 or at least min_request_stake; the contract refuses anything else.
+//   - minimum loan (min_request_stake in the getter and the message): the least loan_amount a bid may ask
+//     for, in WHOLE GRAM. The stake ceiling T, the most a borrower may stake (loan + collateral), follows
+//     from it: T = min(minimum loan x config 17 max_stake_factor / 65536, config 17 max_stake), which is 4.5
+//     times the minimum on mainnet. Keep the minimum at, or a little above, the lowest stake a newcomer
+//     could be elected with, and review it monthly. It must be above 0, and T must be at least config 17's
+//     min_stake plus 1 GRAM; the contract refuses anything else. Before the loan size limits release
+//     this was the least loan + collateral; the value stored then is the same number now read as the
+//     minimum loan.
+//   - the retired value: always 0.
 //
-// The pool floor rate is snapshotted into each request as an amount when it arrives, and the stake floors
-// are checked then, so a change applies to the requests sent after it. The cap floor is written into the
-// request then too. Revisit the values when the election's floor or limit moves.
+// The pool floor rate is snapshotted into each request as an amount when it arrives, and the minimum loan
+// and T are checked then, so a change applies to the requests sent after it. A request already standing is
+// decided as usual, even above a lowered T. Revisit the minimum when the election's limits move.
 //
-// See docs/specs/2026-09-28-auction-floors-and-forced-accrual.md and
-// docs/specs/2026-12-09-seat-fee-auction.md.
+// See docs/specs/2026-12-12-loan-size-limits.md, docs/specs/2026-09-28-auction-floors-and-forced-accrual.md
+// and docs/specs/2026-12-09-seat-fee-auction.md.
 
 export async function run(provider: NetworkProvider) {
     const ui = provider.ui()
@@ -47,7 +51,6 @@ export async function run(provider: NetworkProvider) {
     const current = {
         poolFloorRate: state.poolFloorRate ?? 0n,
         minRequestStake: state.minRequestStake ?? 0n,
-        stakeCapFloor: state.stakeCapFloor ?? 0n,
     }
 
     console.info()
@@ -97,27 +100,16 @@ export async function run(provider: NetworkProvider) {
         current.poolFloorRate,
     )
     if (poolFloorRate == null) return
-    const minRequestStake = await read(
-        'Minimum loan + collateral, whole GRAM',
-        current.minRequestStake,
-        (1n << 32n) - 1n,
-    )
+    const minRequestStake = await read('Minimum loan, whole GRAM', current.minRequestStake, (1n << 32n) - 1n)
     if (minRequestStake == null) return
-    const stakeCapFloor = await read('Stake cap floor, whole GRAM', current.stakeCapFloor, (1n << 32n) - 1n)
-    if (stakeCapFloor == null) return
-
-    if (stakeCapFloor > 0n && stakeCapFloor < minRequestStake) {
-        ui.write(
-            c.red('The cap floor must be 0 or at least the minimum stake; the contract refuses it. Nothing was sent.'),
-        )
+    if (minRequestStake === 0n) {
+        ui.write(c.red('The minimum loan must be above 0; the contract refuses 0. Nothing was sent.'))
         return
     }
-    const next = { poolFloorRate, minRequestStake, stakeCapFloor }
-    if (
-        next.poolFloorRate === current.poolFloorRate &&
-        next.minRequestStake === current.minRequestStake &&
-        next.stakeCapFloor === current.stakeCapFloor
-    ) {
+
+    // The third value is retired and must be 0.
+    const next = { poolFloorRate, minRequestStake, stakeCapFloor: 0n }
+    if (next.poolFloorRate === current.poolFloorRate && next.minRequestStake === current.minRequestStake) {
         ui.write(c.grey('Already set to those values. Nothing was sent.'))
         return
     }
@@ -132,21 +124,16 @@ export async function run(provider: NetworkProvider) {
     }
 
     await treasury.sendSetAuctionFloorsV2(provider.sender(), { value: '0.1', ...next })
-    ui.write(c.green('Sent. Check with showState that the floors read as above.'))
+    ui.write(c.green('Sent. Check with showState that the pool floor rate and the minimum loan read as above.'))
 }
 
-function show(
-    c: ReturnType<typeof makePalette>,
-    label: string,
-    v: { poolFloorRate: bigint; minRequestStake: bigint; stakeCapFloor: bigint },
-) {
+function show(c: ReturnType<typeof makePalette>, label: string, v: { poolFloorRate: bigint; minRequestStake: bigint }) {
     const floor = (x: bigint, unit: string) => (x > 0n ? c.yellow(x.toLocaleString() + unit) : c.grey('off'))
     console.info(
-        '  %s pool_floor_rate %s   min_request_stake %s   stake_cap_floor %s',
+        '  %s pool_floor_rate %s   minimum loan (min_request_stake) %s   retired value 0 (always sent)',
         c.grey(label + ':'),
         v.poolFloorRate > 0n ? c.yellow(perMillion(v.poolFloorRate) + ' GRAM per million lent') : c.grey('off'),
         floor(v.minRequestStake, ' GRAM'),
-        floor(v.stakeCapFloor, ' GRAM'),
     )
 }
 

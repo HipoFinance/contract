@@ -109,6 +109,7 @@ describe('BorrowerRefund', () => {
                     governor: governor.address,
                     proposedGovernor: null,
                     governanceFee,
+                    minRequestStake: 300000n,
                     borrowerFee: 0n,
                     // 60 GRAM of pool floor on each 300000 loan (docs/specs/2026-12-09-seat-fee-auction.md)
                     poolFloorRate: 200000n,
@@ -308,12 +309,12 @@ describe('BorrowerRefund', () => {
         // Both stakes come straight back, so the round settles at a small loss: the treasury advanced
         // recover_stake_fee and only the unspent part of proxy_new_stake_fee came back with the
         // stake. The collateral covers the ~0.02 difference, then min_payment is taken. Each loan
-        // accrued ~50000 on its 300000, so the pool floor is scaled to the whole stake: 60 -> ~70.
-        // Each borrower keeps 181 - 0.02 - 70 = 110.98. Before the fix neither refund was sent at all.
+        // accrued ~50000 on its 300000, and the top-up is share-only, so the pool floor stays 60.
+        // Each borrower keeps 181 - 0.02 - 60 = 120.98. Before the fix neither refund was sent at all.
         expect(result.transactions).toHaveTransaction({
             from: treasury.address,
             to: round.borrower2.address,
-            value: between('110.97', '110.98'),
+            value: between('120.97', '120.98'),
             body: bodyOp(op.loanResult),
             success: true,
             outMessagesCount: 0,
@@ -321,7 +322,7 @@ describe('BorrowerRefund', () => {
         expect(result.transactions).toHaveTransaction({
             from: treasury.address,
             to: round.borrower3.address,
-            value: between('110.97', '110.98'),
+            value: between('120.97', '120.98'),
             body: bodyOp(op.loanResult),
             success: true,
             outMessagesCount: 0,
@@ -358,11 +359,11 @@ describe('BorrowerRefund', () => {
 
         // The refunds are the same as at governance_fee = 0: the governance fee is carved out of the
         // treasury's min_payment, never out of the borrower's collateral.
-        // (Both are the scaled min_payment: see the test above.)
+        // (Both are the unscaled min_payment: see the test above.)
         expect(result.transactions).toHaveTransaction({
             from: treasury.address,
             to: round.borrower2.address,
-            value: between('110.97', '110.98'),
+            value: between('120.97', '120.98'),
             body: bodyOp(op.loanResult),
             success: true,
             outMessagesCount: 0,
@@ -370,20 +371,20 @@ describe('BorrowerRefund', () => {
         expect(result.transactions).toHaveTransaction({
             from: treasury.address,
             to: round.borrower3.address,
-            value: between('110.97', '110.98'),
+            value: between('120.97', '120.98'),
             body: bodyOp(op.loanResult),
             success: true,
             outMessagesCount: 0,
         })
 
-        // ~70 * 4096 / 65535 = 4.3749 of governance fee on each scaled pool floor (60 as snapshotted,
-        // each loan having accrued a sixth more), each joined by the 0.2878 of recover_stake_fee that
+        // 60 * 4096 / 65535 = 3.7501 of governance fee on each pool floor (60 as snapshotted, which the
+        // share-only top-up leaves as it is), each joined by the 0.2878 of recover_stake_fee that
         // the branch used to keep reserved. That 0.2878 is the only thing the fix changes here: it used
         // to leave through withdraw_surplus once the round was gone instead of through take_profit.
         const takeProfits = takeProfitValues(result)
         expect(takeProfits).toHaveLength(2)
         for (const value of takeProfits) {
-            expect(value).toBeBetween('4.65', '4.67')
+            expect(value).toBeBetween('4.03', '4.05')
         }
 
         const treasuryState = await treasury.getTreasuryState()

@@ -275,8 +275,9 @@ request_loan_v2#77d54089
 // max_stake is REQUIRED since the stake-cap release, 0 for no cap. It caps loan + accrue + collateral,
 // where collateral is everything sent less the request fee, own stake included: accrual stops there,
 // and since the auction-floors release the excess goes on to the other accepted loans that still have
-// room. A non-zero cap below the treasury's stake_cap_floor is raised to it, and the bid is refused
-// below min_efficiency or with loan + collateral below min_request_stake (see set_auction_floors).
+// room. A non-zero cap below the treasury's stake ceiling T is raised to it. The bid is refused with a
+// loan below the minimum loan, loan + collateral above T, or a signed max_factor below config 17's
+// (see set_auction_floors_v2).
 // A cap below loan_amount + collateral (after the raise) is refused. BREAKING: a
 // body without it has no bits left for it and is refused and bounced. The treasury code before this
 // release refuses a body WITH it, so senders switch on the treasury's code hash. See
@@ -377,14 +378,36 @@ set_reward_share#5e2c7a08
 
 // The auction floors since the seat fee auction, all 0 for off. pool_floor_rate is what every loan owes
 // the pool at least, in nanoGRAM per GRAM lent (585938 is about 586 GRAM per million); it changes only
-// in the fee-change window (exit 113 outside it). min_request_stake and stake_cap_floor are as in
-// set_auction_floors below, in WHOLE GRAM, and may change at any time. See
-// docs/specs/2026-12-09-seat-fee-auction.md.
+// in the fee-change window (exit 113 outside it). min_request_stake is the minimum loan, in WHOLE GRAM,
+// above 0, and may change at any time; the stake ceiling follows from it and config 17. stake_cap_floor
+// is retired and must be 0. Both are refused with exit 109 otherwise. See
+// docs/specs/2026-12-12-loan-size-limits.md and docs/specs/2026-12-09-seat-fee-auction.md.
 set_auction_floors_v2#233420ab
     query_id:uint64
     pool_floor_rate:uint24
     min_request_stake:uint32
     stake_cap_floor:uint32
+        = InternalMsgBody;
+
+// The fine part f_g that decide_loan_requests assumes, out of 2^32, for the top-up room (see
+// docs/specs/2026-12-12-leftover-top-up-share-only.md). The governor may set any value; the halter only
+// a value above the stored one, so a reaction does not wait for a multisig. 2^32 - 1 turns top-ups off.
+// Anyone else, and the halter with a value not above, is refused (exit 103) and nothing changes.
+set_assumed_fine#e1438da8
+    query_id:uint64
+    fine_part:uint32
+        = InternalMsgBody;
+
+// The deposit pricing's margin (out of 65535, at most 6554, 10%), its two measured rates (nanoGRAM per
+// GRAM of weighted lent amount, any uint24), or both. A part left out keeps its stored value, and the two
+// rates are always set together. Only the governor; anyone else is refused with exit 103, a margin above
+// 6554 with exit 109, and a refused message changes nothing. A round already open keeps its pricing rate.
+// See docs/specs/2026-12-12-deposit-price-from-recent-rewards.md.
+deposit_rates$_ rate_last:uint24 rate_prev:uint24 = DepositRates;
+set_deposit_pricing#6046542a
+    query_id:uint64
+    margin:(Maybe uint16)
+    rates:(Maybe DepositRates)
         = InternalMsgBody;
 
 // RETIRED by the seat fee auction: refused with exit 107 (invalid_op), so a transaction built with
@@ -865,11 +888,19 @@ participation#_
     current_vset_hash:bits256
     stake_held_for:uint32
     stake_held_until:uint32
-    // the min_payment of this round's loans that are decided but not yet recovered: 0 while open,
-    // + each loan's min_payment as it enters accrued, - it as the loan is recovered. A deposit mints
-    // at total_tokens / (total_coins + the sum of this over the rounds that owe their reward, less
-    // the governance fee); get_pending_take returns that sum.
+    // the pending take k of this round's loans that are decided but not yet recovered: 0 while open,
+    // + each loan's k as it enters accrued, - the same k as the loan is recovered. k is
+    // max(min_payment, ceil(rate_p x (loan + accrue) x (65535 - share) / (65535 x 10^9))). A deposit
+    // mints at total_tokens / (total_coins + the sum of this over the rounds that owe their reward,
+    // less the governance fee); get_pending_take returns that sum.
     pending_take:Coins
+    // the deposit pricing's tail, absent on a record packed before it (read as 0, 0, 0); every pack
+    // writes it. rate_p is the round's pricing rate, set once in distribute; weight_w and gain_g are the
+    // weighted lent amount and the pool's net gain of its measured loans, added at each recovery. See
+    // docs/specs/2026-12-12-deposit-price-from-recent-rewards.md.
+    rate_p:uint24
+    weight_w:Coins
+    gain_g:Coins
         = Participation;
 
 extension#_
@@ -901,6 +932,13 @@ loan_config#_
     // every pack writes both. See docs/specs/2026-12-01-seat-fee.md.
     seat_fee:Coins
     seat_fee_recipient:MsgAddress
+    // optional blocks, each absent on a config packed before it (read as 0, 0, 1311 and 0); every pack
+    // writes both. The deposit pricing's two measured rates (nanoGRAM per GRAM of weighted lent amount)
+    // and its margin (out of 65535), then the assumed fine part (out of 2^32).
+    rate_last:uint24
+    rate_prev:uint24
+    margin:uint16
+    assumed_fine:uint32
     loan_codes:^(Hashmap 32 ^Cell)
         = LoanConfig;
 

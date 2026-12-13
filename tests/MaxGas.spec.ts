@@ -2,7 +2,14 @@
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import { compile } from '@ton/blueprint'
-import { Blockchain, BlockchainTransaction, SandboxContract, TreasuryContract, createShardAccount } from '@ton/sandbox'
+import {
+    Blockchain,
+    BlockchainTransaction,
+    EmulationError,
+    SandboxContract,
+    TreasuryContract,
+    createShardAccount,
+} from '@ton/sandbox'
 import '@ton/test-utils'
 import { Address, Cell, Dictionary, beginCell, toNano } from '@ton/core'
 import {
@@ -20,11 +27,14 @@ import {
 import { config, op } from '../wrappers/common'
 import {
     Participation,
+    Request,
     ParticipationState,
     Treasury,
     TreasuryFees,
     emptyDictionaryValue,
     participationDictionaryValue,
+    requestDictionaryValue,
+    sortedDictionaryValue,
     treasuryConfigToCell,
 } from '../wrappers/Treasury'
 import { Parent, parentConfigToCell } from '../wrappers/Parent'
@@ -221,6 +231,7 @@ describe('Max Gas', () => {
                     governor: governor.address,
                     proposedGovernor: null,
                     governanceFee: 4096n,
+                    minRequestStake: 300000n,
                     borrowerFee: 0n,
                     rewardShare: 1799n,
                     // The seat fee fields are present (minimum seat rate 0), so every handler that opens
@@ -1887,6 +1898,98 @@ describe('Max Gas', () => {
         },
         6000 * 1000,
     )
+
+    // An external message runs on a 10,000 gas credit until accept_message. The routes reject before it, so
+    // a rejection must fit the credit with room to spare on the largest state mainnet can hold. The balance
+    // is set high here, so only the credit caps it. Gas is read from the VM log of the failed run
+    // ('vm_logs_gas' prints "gas remaining" after each instruction); a rejected external has no transaction
+    // in the sandbox result, only an EmulationError carrying that log.
+    it('should keep the gas of rejected external messages under the credit with a 20% margin', async () => {
+        const externalGasLimit = 8000n // 80% of the 10,000 credit
+        const maxValidators = beginCell().storeUint(count, 16).storeUint(count, 16).storeUint(count, 16).endCell()
+        setConfig(blockchain, config.validators, maxValidators)
+
+        const times = await treasury.getTimes()
+        const electedFor = times.nextRoundSince - times.currentRoundSince
+        const now = BigInt(Math.floor(Date.now() / 1000))
+        const until1 = now + electedFor / 2n
+        const vset1 = createVset(now - electedFor / 2n, until1)
+        setConfig(blockchain, config.currentValidators, vset1)
+
+        const state = await treasury.getTreasuryState()
+        const sorted = Dictionary.empty<bigint, Dictionary<bigint, unknown>>(
+            Dictionary.Keys.BigUint(120),
+            sortedDictionaryValue,
+        )
+        const requests = Dictionary.empty<bigint, Request>(Dictionary.Keys.BigUint(256), requestDictionaryValue)
+        const request = {
+            minPayment: toNano('50'),
+            borrowerRewardShare: 26214n,
+            loanAmount: toNano('300000'),
+            accrueAmount: 0n,
+            stakeAmount: toNano('151'),
+            requestFee: 0n,
+            newStakeMsg: emptyNewStakeMsg,
+        }
+        for (const i of Array(count).keys()) {
+            const bucketSingle = Dictionary.empty(Dictionary.Keys.BigUint(256), Dictionary.Values.Buffer(0))
+            bucketSingle.set(BigInt(i), Buffer.from([]))
+            sorted.set(BigInt(i), bucketSingle)
+            requests.set(BigInt(i), request)
+        }
+        const big = { size: BigInt(count), sorted, requests }
+        const open = until1 + 100000n // too soon to participate
+        const validating = until1 + 100010n
+        const held = until1 + 100020n
+        state.participations.set(open, { ...big, state: ParticipationState.Open })
+        state.participations.set(validating, { ...big, state: ParticipationState.Validating })
+        state.participations.set(held, { ...big, state: ParticipationState.Held, stakeHeldUntil: now + 1000000n })
+        // the vset hash of a validating participation equals the live one, so vset_changed rejects after hashing
+        const vsetHash = BigInt('0x' + vset1.hash().toString('hex'))
+        const validatingParticipation = state.participations.get(validating)
+        if (validatingParticipation == null) {
+            throw new Error('unexpected empty participation')
+        }
+        validatingParticipation.currentVsetHash = vsetHash
+        await blockchain.setShardAccount(
+            treasury.address,
+            createShardAccount({
+                workchain: 0,
+                address: treasury.address,
+                code: treasuryCode,
+                data: treasuryConfigToCell(state),
+                balance: toNano('100000'),
+            }),
+        )
+
+        const measure = async (send: () => Promise<unknown>) => {
+            const previous = blockchain.verbosity
+            blockchain.verbosity = { ...previous, vmLogs: 'vm_logs_gas', print: false }
+            try {
+                await send()
+            } catch (e) {
+                const logs = (e as EmulationError).vmLogs ?? ''
+                const remaining = [...logs.matchAll(/gas remaining: (-?\d+)/g)].map((m) => BigInt(m[1]))
+                if (remaining.length === 0) {
+                    throw e
+                }
+                return { exitCode: (e as EmulationError).exitCode, used: 10000n - remaining[remaining.length - 1] }
+            } finally {
+                blockchain.verbosity = previous
+            }
+            throw new Error('the external message was accepted')
+        }
+
+        const routes = {
+            participate_in_election: await measure(() => treasury.sendParticipateInElection({ roundSince: open })),
+            vset_changed: await measure(() => treasury.sendVsetChanged({ roundSince: validating })),
+            finish_participation: await measure(() => treasury.sendFinishParticipation({ roundSince: held })),
+        }
+        for (const [name, { exitCode, used }] of Object.entries(routes)) {
+            console.log(`external gas before accept, ${name}: ${String(used)} (exit code ${String(exitCode)})`)
+            expect(used).toBeLessThan(externalGasLimit)
+        }
+    })
 
     it('should increase gas fees of loans by 10%', () => {
         for (const [key, value] of Object.entries(gasUsed)) {

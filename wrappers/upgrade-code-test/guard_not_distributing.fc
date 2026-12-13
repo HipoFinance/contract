@@ -1,0 +1,42 @@
+#include "../../contracts/imports/stdlib.fc";
+#include "../../contracts/imports/constants.fc";
+
+;; The guard-only migrator of the December 2026 bundle (deposit pricing, leftover top-up, loan size
+;; limits). The new code reads the live storage as it is: loan_config's two new blocks and each
+;; participation's tail are optional and read as absent. So the upgrade rewrites nothing, and this
+;; migrator only refuses to run inside a decide chain, which a code change must not straddle (see
+;; docs/specs/2026-12-12-deposit-price-from-recent-rewards.md, Compatibility).
+;;
+;; It throws 0xa101 while any participation is distributing. Otherwise it returns with the storage
+;; untouched: it never calls set_data, so the data cell stays the very cell it was.
+;;
+;; The same three rules as every migrator, enforced by tests/TreasuryMigration.spec.ts: no COMMIT, no
+;; SETCODE, everything inlined so the compiled cell holds exactly method ids 0 and 0x6d67. It parses the
+;; layout by hand.
+
+() migrate() impure method_id(0x6d67) {
+    slice root = get_data().begin_parse();
+    root~load_coins(); ;; total_coins
+    root~load_coins(); ;; total_tokens
+    root~load_coins(); ;; total_staking
+    root~load_coins(); ;; total_unstaking
+    root~load_coins(); ;; total_borrowers_stake
+    root~load_coins(); ;; total_request_fees
+    root~load_coins(); ;; deficit
+    root~load_msg_addr(); ;; parent
+    cell participations = root~load_dict();
+
+    int k = -1;
+    do {
+        ( k, slice v, int f? ) = participations.udict_get_next?(32, k);
+        if f? {
+            throw_if(0xa101, v~load_uint(4) == participation::distributing);
+        }
+    } until ~ f?;
+}
+
+;; A migrator is never deployed and never receives a message. This exists only because a compiled
+;; contract needs an entry point, and it is the other half of the two-method-id rule above.
+() recv_internal(cell in_msg_full, slice in_msg_body) impure {
+    throw(0xffff);
+}

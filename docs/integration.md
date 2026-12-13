@@ -208,9 +208,9 @@ Use the get method `get_treasury_state` of **treasury** with no parameters, whic
 
 1. `min_efficiency`: Retired. It reads 0 since the seat fee auction, and the 24 bits behind it hold the pool floor rate (index 34). Before that release it was the auction's rate floor: `request_loan` refused a bid whose efficiency, the first part of its sort key, `(min_payment >> 30) × 1000 / (loan_amount >> 40)`, was below it.
 
-1. `min_request_stake`: The least `loan_amount` + collateral a request may carry, in **whole GRAM** (not nanoGRAM). 0 is off.
+1. `min_request_stake`: The minimum loan `L_min`, in **whole GRAM** (not nanoGRAM). `request_loan_v2` refuses a bid whose `loan_amount` is below it (exit code 102). The stake ceiling `T`, the most a borrower may stake (loan + collateral), is computed from it: `T = min(floor(L_min × 10^9 × max_stake_factor / 65536), max_stake)`, with `max_stake_factor` and `max_stake` from network config 17. On mainnet `T` is 4.5 × `L_min`. Before the loan size limits release this was the least loan + collateral; the slot and the name are the same, the meaning changed.
 
-1. `stake_cap_floor`: The lowest `max_stake` the treasury honours, in **whole GRAM**. A non-zero `max_stake` below it is raised to it when the request is made. 0 is off.
+1. `stake_cap_floor`: Retired since the loan size limits release. Nothing reads it, and the governor's setter requires 0. It returns the stored bits: 2,500,000 until the first `set_auction_floors_v2` call after the upgrade, then 0. A non-zero `max_stake` below `T` is now raised to `T`.
 
 1. `seat_fee`: Retired. It reads 0 since the seat fee auction, and the slot behind it holds the minimum seat rate (index 33). Before that release it was the flat fee, in nanoGRAM, a borrower paid per staked loan.
 
@@ -220,7 +220,15 @@ Use the get method `get_treasury_state` of **treasury** with no parameters, whic
 
 1. `pool_floor_rate`: What every loan owes the pool at least, in nanoGRAM per GRAM lent, the same for every loan. Each request stores it applied to its loan, rounded up, as the pool floor (`get_loan_request`'s third value). Appended at index 34.
 
-> **This list is append-only.** A field is never inserted into it and never moved, so an index that means something today means the same thing forever. That rule is newer than the list: `deficit`, `round_duration` and `last_settled_round` were once *inserted* at their positions above so the list would mirror the treasury's storage layout, which shifted every reader indexing by position and broke several. `mid_rate` and `mid_round` were therefore **appended** — the list went from 24 values to 26, positions 0–23 are exactly what they were, and a reader that divides by the interval field keeps working with no change and simply sees a steadier number. `reward_share`, `total_request_fees`, the three auction floors, the two seat fee fields and the two seat auction rates were appended the same way, one release at a time. `get_treasury_state` has 35 values since the seat fee auction, and a reader that checks the length must expect 35 (a treasury before it returns 33). The list is also complete: everything the treasury stores is here, which is why the `get_deficit` method was removed when `deficit` joined it.
+1. `rate_last`: The deposit pricing's last measured rate: what the loans of the most recently settled round paid the pool, in nanoGRAM per GRAM of weighted lent amount (`(loan_amount + accrue_amount) × (65535 − borrower_reward_share) / 65535`), before the governance fee. 0 when none is known. Appended at index 35.
+
+1. `rate_prev`: The measured rate of the round before. Appended at index 36.
+
+1. `margin`: The markup the deposit price adds to the higher of the two measured rates, out of 65535. 1311 (2%) by default, at most 6554 (10%). Appended at index 37.
+
+1. `assumed_fine`: The governor's floor under config 40's proportional fine part, in 2^-32 per nanoGRAM, used only to size top-ups. 0 by default, 2^32 − 1 turns top-ups off. Appended at index 38.
+
+> **This list is append-only.** A field is never inserted into it and never moved, so an index that means something today means the same thing forever. That rule is newer than the list: `deficit`, `round_duration` and `last_settled_round` were once *inserted* at their positions above so the list would mirror the treasury's storage layout, which shifted every reader indexing by position and broke several. `mid_rate` and `mid_round` were therefore **appended** — the list went from 24 values to 26, positions 0–23 are exactly what they were, and a reader that divides by the interval field keeps working with no change and simply sees a steadier number. `reward_share`, `total_request_fees`, the three auction floors, the two seat fee fields and the two seat auction rates were appended the same way, one release at a time. `get_treasury_state` has 39 values since the loan size limits, share-only top-up and deposit pricing release, and a reader that checks the length must expect 39 (a treasury before it returns 35, and one before the seat fee auction 33). The list is also complete: everything the treasury stores is here, which is why the `get_deficit` method was removed when `deficit` joined it.
 
 ## Reading Times
 
@@ -271,8 +279,8 @@ A shrink keeps the reward share, fee rate and pool floor rate of the request it 
 refused after the close with exit code 201. Send every `request_loan_v2` with bounce = true: a
 refused request's value comes back only by bounce. Every existing check runs again on a shrink, so
 these changes after the close can make one fail:
-- a raised `stake_cap_floor` raises a non-zero `max_stake`;
-- a raised `min_request_stake`;
+- a raised `min_request_stake` (the minimum loan), or a lowered stake ceiling `T` (a lowered `min_request_stake` or config 17);
+- a raised config 17 `max_stake_factor`: the signed `max_factor` must be at least config 17's;
 - a raised election `min_stake` (config 17), or a higher punishment for the same stake
   (config 40).
 A lowered max_validators does not: a shrink never evicts.
@@ -283,7 +291,7 @@ See `docs/specs/2026-11-17-soft-close-four-hours.md`.
 
 Call `get_pending_take` of **treasury** with no parameters. It returns two values:
 
-1. `pending_take`: The agreed take (the sum of the loans' minimum payments) of every participation from `distributing` to `recovering`, less the governance fee that will be taken from it. It is in GRAM nano-units and is zero when no round owes a reward.
+1. `pending_take`: The agreed take (the sum of the loans' pending takes, each at least the loan's pool floor and, since the deposit pricing release, priced from the recently measured rewards) of every participation from `distributing` to `recovering`, less the governance fee that will be taken from it. It is in GRAM nano-units and is zero when no round owes a reward.
 
 1. `deciding`: True while a participation is `distributing`. Deposits are refused (exit code `111`) while it is true.
 
@@ -336,6 +344,8 @@ To read data related to a specific participation, use get method `get_participat
 1. `stake_held_for`: The duration to hold stake for this participation.
 
 1. `stake_held_until`: The time to keep stake before trying to recover funds. **While the round is `open`, this slot holds the auction's stored close instead** (0 for not extended). Read the close with `get_auction_close`.
+
+The records of the `participations` dictionary in `get_treasury_state` (index 7) end with `pending_take` (coins), and since the deposit pricing release, a tail after it: `rate_p` (uint24, the pricing rate fixed when the round opened for lending), then `weight_w` and `gain_g` (coins, the weighted lent amount and the pool's gain of the measured loans recovered so far). A record stored before the release has no tail, and a reader must treat it as 0, 0, 0 and accept the longer records.
 
 ## Calculating Exchange Rate of hGRAM in GRAM
 
@@ -471,23 +481,52 @@ Four rules that a classifier gets wrong easily, each learned from a real defect:
   >   bounceable, its collateral bounces. `set_seat_fee` and `set_auction_floors` are refused the same
   >   way. Send `request_loan_v2` bounceable: a refused non-bounceable bid leaves its collateral in the
   >   treasury.
-  > - **What you pay.** The seat fee, scaled with your top-up: `seat_fee × (loan_amount + accrue_amount) /
-  >   loan_amount`, rounded down, so you pay your bid rate on everything you are lent, and never more.
+  > - **What you pay.** The seat fee you bid, on the loan you asked for. (Until the share-only top-up
+  >   release it was scaled with your top-up, to `seat_fee × (loan_amount + accrue_amount) / loan_amount`.)
   >   It is charged at recovery after the pool and the burn, out of what would be returned to you, and
   >   also when the elector rejects your stake.
-  > - **What the pool gets.** The pool floor (`pool_floor_rate × loan_amount`, rounded up, scaled the same
-  >   way) or its share of the reward, whichever is larger. It no longer depends on your bid.
+  > - **What the pool gets.** The pool floor (`pool_floor_rate × loan_amount`, rounded up) or its share of the reward, whichever is larger. It no longer depends on your bid.
   > - **Collateral sizing.** Collateral (value less the request fee) must cover
   >   `pool floor + burn floor + seat_fee + max punishment(loan + collateral)`, or the bid is refused with
-  >   exit code 102. A top-up needs more: the treasury lends you only as much as your collateral can pay
-  >   for, and gives the rest to other winners. With config 40 at a flat 101 GRAM, each extra GRAM of
-  >   collateral covers about 1 / (`pool_floor_rate` + your rate) of top-up, so size collateral for the
-  >   top-up you want, with headroom, or part of the leftover goes to others. After the decide step
-  >   `get_loan_request` returns the scaled pool floor and seat fee (its third and tenth values).
+  >   exit code 102. That collateral is enough for any top-up too, since the top-up adds no floor or seat fee
+  >   (see the loan size limits note below). After the decide step `get_loan_request` returns the pool floor
+  >   and seat fee as stored (its third and tenth values): as bid, or scaled down for a tail fill.
   > - **Upgrade day.** The upgrade refunds every standing bid (the collateral, not the request fee) and
   >   removes the open participation. Bid again with `request_loan_v2`. The minimum seat rate and pool
   >   floor rate change only in the fee-change window, so a bid prepared for the next round should read
   >   indices 33 and 34 just before it is sent.
+  >
+  > **Loan size limits, share-only top-up and deposit pricing (one treasury release; the message does not
+  > change).** What a bid must satisfy and what it gets:
+  >
+  > - **Minimum loan.** `loan_amount ≥ min_request_stake × 10^9` (`get_treasury_state` index 29, whole
+  >   GRAM), or the bid is refused with exit code 102. The old check on loan + collateral is gone.
+  > - **Stake ceiling.** `loan_amount + collateral ≤ T`, or the bid is refused with exit code 109, where
+  >   `T = min(floor(L_min × 10^9 × max_stake_factor / 65536), max_stake)` from config 17 (4.5 × `L_min` on
+  >   mainnet). Read config 17 and index 29 just before sending, since the governor can move `L_min`.
+  > - **Signed `max_factor`.** The `max_factor` in your stake message (the `new_stake_msg`) must be at
+  >   least config 17's, or the bid is refused with exit code 109. The elector would otherwise elect only
+  >   part of the stake. Sign the network's own value.
+  > - **Your cap.** A non-zero `max_stake` below `T` is raised to `T`, and `get_loan_request` returns the
+  >   raised value. 0 is still no cap of your own. The index 30 value (`stake_cap_floor`) is retired.
+  > - **Top-up is share-only.** The leftover of a round is still shared among the winners, each up to its
+  >   room: the smaller of its cap, `T` and the loan itself (a top-up is at most `loan_amount`). The top-up
+  >   owes no pool floor and no seat fee, only the pool's share of the reward it earns, so the collateral
+  >   that covers your loan covers any top-up and `get_loan_request`'s third and tenth values stay as bid.
+  >   Only once config 40 has a proportional fine part, or the governor sets an assumed fine
+  >   (`get_treasury_state` index 38), does the top-up need collateral that covers the fine on the larger
+  >   stake, and then you get your whole room or none.
+  > - **Tail fill.** Bids are lent whole in rank order while they fit. The first bid that no longer fits
+  >   is lent what is left of the round, if that is at least `L_min` (and the stake is one the elector
+  >   takes). Its pool floor is scaled to `ceil(m × lent / loan_amount)` and its seat fee to
+  >   `floor(F × lent / loan_amount)`, so you never pay more than your bid rate. Expect a loan smaller than
+  >   you asked for, never smaller than `L_min`. A round has at most one tail fill.
+  > - **Deposit price.** `get_pending_take` still returns what a deposit is priced with, but the take of a
+  >   loan is now the larger of its pool floor and a rate from the last two settled rounds plus a margin
+  >   (indices 35 to 37), fixed when the round opens for lending. Quote a deposit exactly as before.
+  >
+  > See `docs/specs/2026-12-12-loan-size-limits.md`, `docs/specs/2026-12-12-leftover-top-up-share-only.md`
+  > and `docs/specs/2026-12-12-deposit-price-from-recent-rewards.md`.
   >
   > The rest of the notes below describe the releases before it. Read `min_payment` in them as the pool
   > floor, and the flat seat fee as the bid. See `docs/specs/2026-12-09-seat-fee-auction.md`.
@@ -527,6 +566,9 @@ Four rules that a classifier gets wrong easily, each learned from a real defect:
   > pays the pool its full contractual share, and anything above the clamp is the borrower
   > competing for rank. See `docs/specs/2026-09-19-protocol-set-reward-share.md`.
 
+  > **Replaced by the share-only top-up (loan size limits release): a top-up no longer scales `min_payment`.
+  > Read the note below as history.**
+  >
   > **Since 2026-09-26 (announced 2026-09-23): `min_payment` is priced per GRAM staked.** When a round's leftover accrues to a loan, its `min_payment` is scaled to
   > `min_payment × (loan_amount + accrue_amount) / loan_amount` — the rate you bid, applied to
   > everything your loan stakes. Price `min_payment / loan_amount` as the rate you are willing to pay
@@ -561,9 +603,10 @@ Four rules that a classifier gets wrong easily, each learned from a real defect:
   > - **Floors.** `request_loan` refuses, and bounces with the collateral, a bid whose efficiency is
   >   below `min_efficiency` (exit code 109) or whose `loan_amount` + collateral is below
   >   `min_request_stake` (exit code 102). Read both from `get_treasury_state` before sending; 0 means
-  >   off.
-  > - **Cap floor.** A non-zero `max_stake` below `stake_cap_floor` is raised to it, and the raised
-  >   value is what `get_loan_request` returns. The floor sits a little under the elector's
+  >   off. (Replaced by the loan size limits above: the minimum now applies to the loan alone.)
+  > - **Cap floor.** (Retired; a non-zero `max_stake` below `T` is now raised to `T`.) A non-zero
+  >   `max_stake` below `stake_cap_floor` was raised to it, and the raised value is what
+  >   `get_loan_request` returns. The floor sits a little under the elector's
   >   per-validator limit, so a cap still keeps you clear of stake that earns nothing, but it can no
   >   longer be set so low that the leftover is left unlent.
   > - **The leftover goes where there is room.** What a capped loan cannot take no longer stays in the

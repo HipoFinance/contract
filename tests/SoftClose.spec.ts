@@ -66,6 +66,18 @@ describe('Soft Close', () => {
         blockchain = await Blockchain.create()
         blockchain.libs = blockchainLibs
         updateFeeConfig(blockchain)
+        // config 17's max_stake at 700,000 GRAM makes the stake ceiling T 700,000, so that the caps of
+        // 750,000 and more in these tests stay caps of the borrower's own instead of being raised to T
+        setConfig(
+            blockchain,
+            17n,
+            beginCell()
+                .storeCoins(toNano('300000'))
+                .storeCoins(toNano('700000'))
+                .storeCoins(toNano('75000000'))
+                .storeUint(294912, 32)
+                .endCell(),
+        )
         halter = await blockchain.treasury('halter')
         governor = await blockchain.treasury('governor')
         treasury = blockchain.openContract(
@@ -94,6 +106,7 @@ describe('Soft Close', () => {
                     governor: governor.address,
                     proposedGovernor: null,
                     governanceFee: 4096n,
+                    minRequestStake: 300000n,
                     borrowerFee: 0n,
                     rewardShare: 1799n,
                     collectionCodes: Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell()).set(
@@ -586,12 +599,12 @@ describe('Soft Close', () => {
         },
         {
             label: 'M1 > M0',
-            standing: { loan: L0, pay: P0, maxStake: G(450000) },
-            shrink: { loan: L1, pay: P1, maxStake: G(460000) },
+            standing: { loan: L0, pay: P0, maxStake: G(750000) },
+            shrink: { loan: L1, pay: P1, maxStake: G(760000) },
         },
         {
             label: 'M0 != 0 and M1 = 0',
-            standing: { loan: L0, pay: P0, maxStake: G(450000) },
+            standing: { loan: L0, pay: P0, maxStake: G(750000) },
             shrink: { loan: L1, pay: P1, maxStake: 0n },
         },
     ]
@@ -629,40 +642,6 @@ describe('Soft Close', () => {
             expect(request.seatFee).toEqual(standing.pay)
         })
     }
-
-    it('should refuse a shrink whose max_stake is raised to a stake_cap_floor above M0, leaving the state byte-identical', async () => {
-        const r = await setup()
-        const M0 = G(450000)
-        const x = await req(r, 'x', L0, P0, early(r), { maxStake: M0 })
-        accepted(x.result, x.borrower.address)
-        const book = blockchain.snapshot()
-
-        // control: with no floor the same shrink (M1 <= M0) is accepted
-        const control = await req(r, 'x', L1, P1, r.B + 10, { collateral: '0', maxStake: G(440000) })
-        accepted(control.result, control.borrower.address)
-
-        await blockchain.loadFrom(book)
-        setConfig(blockchain, config.currentValidators, createVset(r.since1, r.until1))
-        blockchain.now = r.B
-        // the pool floor rate stays 0, so no fee-change window is needed
-        const floors = await treasury.sendSetAuctionFloorsV2(governor.getSender(), {
-            value: '1',
-            poolFloorRate: 0n,
-            minRequestStake: 0n,
-            stakeCapFloor: 460000n, // whole GRAM, above M0
-        })
-        expect(floors.transactions).toHaveTransaction({
-            from: governor.address,
-            to: treasury.address,
-            body: bodyOp(op.setAuctionFloorsV2),
-            success: true,
-        })
-        const before = await snapshotState()
-        const shrink = await req(r, 'x', L1, P1, r.B + 10, { collateral: '0', maxStake: G(440000) })
-        expectRefused(shrink.result, shrink.borrower.address)
-        expect(await snapshotState()).toEqual(before)
-        expect((await treasury.getLoanRequest(r.until1, x.borrower.address)).maxStake).toEqual(M0)
-    })
 
     it('should accept a shrink at the exact price whose key rises but passes nobody', async () => {
         const r = await setup()
@@ -768,8 +747,9 @@ describe('Soft Close', () => {
     // ---------------------------------------------------------------------------------------------
 
     it('should let a shrink make a skipped request fit, and never let a key rise past another after E', async () => {
-        // pool 1,000,000: A 500k > B 600k > C 400k in rank. B is skipped behind A; if A shrinks to 300k, B fits
-        // and C no longer does.
+        // pool 1,000,000: A 500k > B 600k > C 400k in rank. B does not fit whole behind A and gets the rest as
+        // a tail fill (docs/specs/2026-12-12-loan-size-limits.md); if A shrinks to 300k, B fits whole and C no
+        // longer does.
         const A0 = G(500000)
         const PA0 = G(1000)
         const A1 = G(300000)
@@ -810,15 +790,17 @@ describe('Soft Close', () => {
         }
 
         const without = await run(false)
-        // A and C are lent, B is skipped: its loan exceeded the room left behind A (pool 1,000,000 bounds it)
-        expect(without.a).toBeDefined()
-        expect(without.b).toBeUndefined()
-        expect(without.c).toBeDefined()
+        // A is lent whole, B only the rest of the pool (its loan exceeded the room left behind A, which the
+        // pool of 1,000,000 bounds), and nothing is left for C
+        expect(without.a?.loanAmount).toEqual(A0)
+        expect(without.b?.loanAmount ?? 0n).toBeLessThan(LB)
+        expect(without.b?.loanAmount ?? 0n).toBeGreaterThan(0n)
+        expect(without.c).toBeUndefined()
         expect(LB).toBeGreaterThan(G(1000000) - A0)
 
         const withShrink = await run(true)
-        expect(withShrink.a).toBeDefined()
-        expect(withShrink.b).toBeDefined()
+        expect(withShrink.a?.loanAmount).toEqual(A1)
+        expect(withShrink.b?.loanAmount).toEqual(LB)
         expect(withShrink.c).toBeUndefined()
         expect(LC).toBeGreaterThan(G(1000000) - A1 - LB)
     })
@@ -848,12 +830,13 @@ describe('Soft Close', () => {
         const sorted = (await treasury.getParticipation(r.until1)).sorted
         expect([...(sorted?.keys() ?? [])].sort((p, q) => (p < q ? 1 : -1))).toEqual([ka, kz, kx])
 
-        // the decision ranks the answer: X (answer) and Z are lent, Y (400k) no longer fits
+        // the decision ranks the answer: X (answer) and Z are lent whole, Y (400k) no longer fits whole and
+        // gets only the rest of the pool as a tail fill
         await participate(r, r.D)
         const staked = (await treasury.getParticipation(r.until1)).staked
-        expect(staked?.has(idOf(x.borrower.address))).toBe(true)
-        expect(staked?.has(idOf(z.borrower.address))).toBe(true)
-        expect(staked?.has(idOf(y.borrower.address))).toBe(false)
+        expect(staked?.get(idOf(x.borrower.address))?.loanAmount).toEqual(L0)
+        expect(staked?.get(idOf(z.borrower.address))?.loanAmount).toEqual(L1)
+        expect(staked?.get(idOf(y.borrower.address))?.loanAmount ?? 0n).toBeLessThan(L0)
     })
 
     describe('distribute with S set', () => {

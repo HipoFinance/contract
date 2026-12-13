@@ -48,7 +48,8 @@ they fit and must pay, and a round that shrank below the maximum is still lent t
   maximum must split across validators. A bid must sign the network's full `max_factor`. A bid can
   be lent less than it asked, but never less than the minimum.
 - **Integrators:** no new field, message or getter value. The getter's `min_request_stake` value now
-  means the minimum loan, and its `stake_cap_floor` value is retired (0).
+  means the minimum loan, and its `stake_cap_floor` value is retired (it returns the stored bits:
+  2,500,000 until the first setter call, then 0).
 - **Governor:** one number, reviewed monthly (practice, not a contract lock), with a gauge alert when
   the lowest stake a newcomer could be elected with moves away from it (above it, or more than a few
   percent below).
@@ -164,7 +165,8 @@ No decisions are open (see Open questions).
 
 4. **The governor's setter.** `set_auction_floors_v2` keeps its op and layout: pool floor rate,
    L_min (in the `min_request_stake` field) and the retired field, which must be 0. It refuses
-   L_min = 0, and a value whose T, with the config 17 of that message, is below
+   L_min = 0 (a stored 0, possible only in a fresh deploy or a test, makes T = 0 and refuses every
+   bid; owner, 2026-12-13), and a value whose T, with the config 17 of that message, is below
    s_17 + fee::new_stake_confirmation (a typo such as 750 would otherwise refuse every bid). The
    governor reviews L_min monthly against E (practice, owner 2026-12-12; the setter works at any
    time, so an urgent change is never blocked). Starting value: 680,000, the value already stored
@@ -265,7 +267,8 @@ No decisions are open (see Open questions).
   their labels.
 - **Rollout.** In the one treasury upgrade with the deposit pricing and leftover fixes; the governor
   sends `set_auction_floors_v2` with L_min = 680,000 and the retired field 0 right after the upgrade,
-  in the same multisig order as the deposit pricing seed. Bidders learn of it through
+  in a second multisig order once the new code hash is confirmed (owner, 2026-12-13: the old code would
+  read the 0 as no cap floor if the upgrade were refused; the live L_min is already 680,000). Bidders learn of it through
   `docs/integration.md` (owner, 2026-12-12: docs only). Before signing, check that the lowest stake a
   newcomer could be elected with is still within a few percent under 680,000 (673k on 2026-12-12)
   and not above it, and look for standing requests with L + S above 3.06M (they are lent as usual, possibly past the elector's limit, at the pool floor at least).

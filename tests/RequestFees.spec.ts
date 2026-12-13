@@ -80,6 +80,7 @@ describe('Request fees', () => {
                     governor: governor.address,
                     proposedGovernor: null,
                     governanceFee: 4096n,
+                    minRequestStake: 300000n,
                     borrowerFee: 0n,
                     // 40%, which is what every bid in this file asked for before the share became the
                     // protocol's. Kept so the settlement figures these tests assert stay the ones they

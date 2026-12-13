@@ -81,19 +81,25 @@ global cell proposed_governor;
     return ( fine, fine_part );
 }
 
-;; The most a loan's top-up may grow to while its collateral still covers everything it owes on
-;; everything it stakes, or -1 for no limit (formulas 6 and 7 of docs/specs/2026-12-09-seat-fee-auction.md).
+;; P_e(stake): the fine a stake is sized against, min(stake, phi + floor(stake * f_e / 2^32)). With f_e
+;; config 40's own part this is exactly max_recommended_punishment_for_validator_misbehaviour; decide
+;; passes the larger of that part and the governor's assumed fine.
+int fine_for_stake(int stake, int flat_fine, int fine_part) inline {
+    return min(stake, flat_fine + muldiv(stake, fine_part, 1 << 32));
+}
+
+;; The most top-up a loan may take (docs/specs/2026-12-12-leftover-top-up-share-only.md, Decision 2).
+;; The top-up is share-only: it owes the pool its share of the reward and nothing else, so the floor m
+;; and the seat fee F stay what they are on the loan and the room does not count them per GRAM.
 ;;
-;; With lent T = loan + top-up, the loan owes the pool m' = floor(m * T / L), Hipo F' = floor(F * T / L),
-;; the burner b, and at most P(T + S) <= phi + (T + S) * f / 2^32 in punishment. Requiring the upper
-;; bounds of all four to fit in S gives T <= T_c = floor(N * L / D), with
-;;   N = (S - b - phi) * 2^32 - S * f    and    D = (m + F) * 2^32 + f * L,
-;; checked in this order: no room when N <= 0, no limit when D = 0. The room is the rest of the cap on
-;; stake (max_stake - L - S, when the borrower set one) or T_c - L, whichever is less.
+;;   X = min(C, L + S + L), C being max_stake when the borrower set one, at most the stake ceiling T
+;;   room = max(0, X - L - S)
 ;;
-;; No step overflows 257 bits: N < 2^152 and N * L lives in muldiv's double-width product; the quotient
-;; is at most N when m + F = 0 (then D >= L) and below 2^240 otherwise (then D >= 2^32). The room is
-;; capped below 2^120, the most a Coins value holds, so accrual_key's ratio stays below 2^152.
+;; The L term caps every top-up at the loan itself, so its extra exposure to a proportional fine is
+;; never more than the loan's own. With a proportional fine part in force (fine_part > 0) the loan gets
+;; its whole room or none: the whole only while its collateral covers m + b + F and the fine on its
+;; largest stake. No division, and a request standing from before the ceiling with L + S above it gets
+;; 0 with no throw. The room is at most L, so accrual_key's ratio is at most 2^32.
 int accrual_room
     ( int loan_amount
     , int stake_amount
@@ -101,39 +107,33 @@ int accrual_room
     , int min_payment
     , int seat_fee
     , int min_burn
+    , int stake_limit
     , int flat_fine
-    , int proportional_fine
+    , int fine_part
     ) inline {
-    int room = -1;
-    int n = (stake_amount - min_burn - flat_fine) * (1 << 32) - stake_amount * proportional_fine;
-    if n <= 0 {
-        room = 0;
-    } else {
-        int d = (min_payment + seat_fee) * (1 << 32) + proportional_fine * loan_amount;
-        if d {
-            room = min(max(0, muldiv(n, loan_amount, d) - loan_amount), (1 << 120) - 1);
-        }
-    }
+    int cap = stake_limit;
     if max_stake {
-        int cap_room = max(0, max_stake - loan_amount - stake_amount);
-        room = room < 0 ? cap_room : min(room, cap_room);
+        cap = min(max_stake, stake_limit);
+    }
+    int room = max(0, min(cap, loan_amount + stake_amount + loan_amount) - loan_amount - stake_amount);
+    if fine_part {
+        int owed = min_payment + min_burn + seat_fee + fine_for_stake(loan_amount + stake_amount + room, flat_fine, fine_part);
+        if stake_amount < owed {
+            room = 0;
+        }
     }
     return room;
 }
 
 ;; The key of the accepted dict in decide_loan_requests: room per GRAM of loan in the top 160 bits,
 ;; the borrower's address in the low 256. Walking it upwards is what makes the accrual loop an exact
-;; water-fill in a single pass. Room is accrual_room's, the lesser of the stake cap's room and the
-;; collateral's, as a 32-bit binary fraction of the loan; it is below 2^120 * 2^32 / 1 = 2^152, so a loan
-;; with no limit (room -1), keyed at 2^160 - 1, always sorts after every limited one. 416 bits is past
-;; what an int key can hold, so the dict is keyed by slice.
+;; water-fill in a single pass. Room is accrual_room's, at most the loan, as a 32-bit binary fraction
+;; of the loan, so the ratio is at most 2^32. 416 bits is past what an int key can hold, so the dict is
+;; keyed by slice.
 const int accrual_key_bits = 160 + 256;
 
 slice accrual_key(int room, int loan_amount, int borrower_addr) inline {
-    int ratio = (1 << 160) - 1;
-    if room >= 0 {
-        ratio = muldiv(room, 1 << 32, loan_amount);
-    }
+    int ratio = muldiv(room, 1 << 32, loan_amount);
     return begin_cell().store_uint(ratio, 160).store_uint(borrower_addr, 256).end_cell().begin_parse();
 }
 
@@ -158,24 +158,33 @@ global cell old_parents;
 ;;                            request -- borrowers do not bid it. See
 ;;                            docs/specs/2026-09-19-protocol-set-reward-share.md.
 ;;   rounds_imbalance:uint8   how far one round chain may lend past the other, read by distribute
-;;   auction_floors:uint88    pool_floor_rate:uint24 min_request_stake:uint32 stake_cap_floor:uint32,
-;;                            all governor-set and 0 for off. pool_floor_rate is what every loan owes
+;;   auction_floors:uint88    pool_floor_rate:uint24 min_request_stake:uint32 retired:uint32, all
+;;                            governor-set. The pool floor rate may be 0 for off; the retired slot is
+;;                            always 0 (it was stake_cap_floor) and is never read. pool_floor_rate is what every loan owes
 ;;                            the pool at least, in nanoGRAM per GRAM lent; request_loan_v2 snapshots it
 ;;                            into each request as its min_payment. These 24 bits held min_efficiency
-;;                            until the seat fee auction. request_loan_v2 refuses a bid with loan +
-;;                            collateral below min_request_stake, and raises a non-zero max_stake below
-;;                            stake_cap_floor to it. The two stakes are in whole GRAM. See
+;;                            until the seat fee auction. min_request_stake is the minimum loan L_min, in
+;;                            whole GRAM (NAMING TRAP: it bounds the loan alone, not loan + collateral).
+;;                            request_loan_v2 refuses a bid with a loan below it or a stake above the
+;;                            ceiling T (see stake_ceiling), and raises a non-zero max_stake below T to
+;;                            it. See docs/specs/2026-12-12-loan-size-limits.md,
 ;;                            docs/specs/2026-09-28-auction-floors-and-forced-accrual.md and
 ;;                            docs/specs/2026-12-09-seat-fee-auction.md.
 ;;   seat_fee:Coins           NAMING TRAP: since the seat fee auction this slot holds the minimum seat
 ;;                            rate, in nanoGRAM per GRAM lent, not a flat fee. It kept its name and
 ;;                            place so that the layout did not move.
 ;;   seat_fee_recipient       where every loan's seat fee is sent at recovery
+;;   rate_last, rate_prev:uint24 each, margin:uint16, then assumed_fine:uint32 -- optional blocks after
+;;                            the recipient, read only while bits remain (absent: 0, 0, 1311, 0); see
+;;                            unpack_loan_config. decide_loan_requests reads assumed_fine (f_g) to size
+;;                            top-ups. distribute prices a round from the two rates and the margin, a
+;;                            settlement with measured loans shifts the rates (settle_measured_rates), and
+;;                            set_deposit_pricing sets them; nothing else writes them.
 ;;   ^loan_codes              the loan code per round_since, so an old round keeps its address
 ;;
-;; 144 bits and one ref, which leaves the cell room to grow. See
+;; 144 bits (before the optional blocks, which add 96) and one ref, which leaves the cell room to grow. See
 ;; docs/specs/2026-09-29-loan-config-cell.md.
-(int, int, int, int, int, int, slice, cell) unpack_loan_config() inline {
+(int, int, int, int, int, int, slice, cell, int, int, int, int) unpack_loan_config() inline {
     slice s = loan_config.begin_parse();
     int governance_fee = s~load_uint(16);
     int borrower_fee = s~load_uint(16);
@@ -194,11 +203,27 @@ global cell old_parents;
         seat_fee = s~load_coins();
         seat_fee_recipient = s~load_msg_addr();
     }
+    ;; Two more optional blocks, each read only while bits remain, in order: the deposit pricing's
+    ;; rate_last and rate_prev (uint24 each, nanoGRAM per GRAM lent) with its margin (uint16, out of
+    ;; 65535), then assumed_fine (uint32). Absent, they read 0, 0, 1311 (2%) and 0; pack_loan_config
+    ;; always writes them.
+    int rate_last = 0;
+    int rate_prev = 0;
+    int margin = 1311;
+    int assumed_fine = 0;
+    if s.slice_bits() {
+        rate_last = s~load_uint(24);
+        rate_prev = s~load_uint(24);
+        margin = s~load_uint(16);
+    }
+    if s.slice_bits() {
+        assumed_fine = s~load_uint(32);
+    }
     cell loan_codes = s~load_ref();
     s.end_parse();
     return (
         governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, seat_fee,
-        seat_fee_recipient, loan_codes
+        seat_fee_recipient, loan_codes, rate_last, rate_prev, margin, assumed_fine
     );
 }
 
@@ -211,6 +236,10 @@ cell pack_loan_config
     , int seat_fee
     , slice seat_fee_recipient
     , cell loan_codes
+    , int rate_last
+    , int rate_prev
+    , int margin
+    , int assumed_fine
     ) inline {
     return begin_cell()
         .store_uint(governance_fee, 16)
@@ -220,6 +249,10 @@ cell pack_loan_config
         .store_uint(auction_floors, 24 + 32 + 32)
         .store_coins(seat_fee)
         .store_slice(seat_fee_recipient)
+        .store_uint(rate_last, 24)
+        .store_uint(rate_prev, 24)
+        .store_uint(margin, 16)
+        .store_uint(assumed_fine, 32)
         .store_ref(loan_codes)
         .end_cell();
 }
@@ -232,6 +265,54 @@ cell loan_codes() inline {
 int pool_floor_rate(int auction_floors) inline { return auction_floors >> 64; }
 int min_request_stake(int auction_floors) inline { return (auction_floors >> 32) & 0xffffffff; }
 int stake_cap_floor(int auction_floors) inline { return auction_floors & 0xffffffff; }
+
+;; The deposit pricing (docs/specs/2026-12-12-deposit-price-from-recent-rewards.md). Every rate here is
+;; in nanoGRAM per GRAM of weighted lent amount, (L + A) x (65535 - b) / 65535, and is stored in 24 bits,
+;; so each is capped at this before a store_uint.
+const int rate::max = 0xffffff;
+
+;; The pool floor rate grossed up by the current reward share, so it compares with a measured rate:
+;; r_f is the pool's take per GRAM lent, a measured rate is the whole reward per GRAM of the pool's
+;; part. set_reward_share refuses 65535; the max() only keeps a settlement from dividing by zero should
+;; a stored share ever hold it.
+int grossed_floor_rate(int auction_floors, int reward_share) inline {
+    return muldivc(pool_floor_rate(auction_floors), 65535, max(1, 65535 - reward_share));
+}
+
+;; A loan's pending take k: the round's pricing rate on the loan's weighted lent amount, rounded up, and
+;; never below its floor m'. decide_loan_requests adds it and recover_stake_result takes the same k off
+;; again, worked out from the same stored request and the same part_rate, so a round's pending take
+;; returns to 0. A record priced before the deposit pricing has part_rate 0, which gives k = m', as it
+;; was priced. The divisor is a constant, so a stored share of 65535 gives k = m' and cannot throw.
+int loan_pending_take(int part_rate, int min_payment, int lent, int borrower_reward_share) inline {
+    return max(min_payment, muldivc(part_rate * lent, 65535 - borrower_reward_share, 65535 * one_gram));
+}
+
+;; A round with measured loans has settled: its rate, G over W grossed up by the governance fee and
+;; rounded up, becomes rate_last, and rate_last moves to rate_prev. The rise is capped at a quarter
+;; above the higher of the last two and the grossed floor rate, so one round that paid far above the
+;; norm (a gift to its loan contract, say) cannot price the next ones far above the real reward; with
+;; no history and no floor there is nothing to cap from. A settlement while the governance fee takes
+;; everything leaves the rates alone (P_net is 0 then anyway). The caller checks part_w > 0, so a round
+;; with no measured loan costs nothing here. Both callers are on the settlement path, which must not
+;; throw: the only divisors are part_w > 0, 65535 - g > 0 and constants. Written to the loan_config
+;; global, which recv_internal's trailing save_data() stores.
+() settle_measured_rates(int part_w, int part_g) impure inline {
+    ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors
+    , int seat_fee, slice seat_fee_recipient, cell loan_codes
+    , int rate_last, int rate_prev, int margin, int assumed_fine
+    ) = unpack_loan_config();
+    if governance_fee < 65535 {
+        int base = max(max(rate_last, rate_prev), grossed_floor_rate(auction_floors, reward_share));
+        int cap = base ? min(rate::max, muldivc(base, 5, 4)) : rate::max;
+        int rate_new = min(cap, muldivc(part_g * one_gram, 65535, part_w * (65535 - governance_fee)));
+        loan_config = pack_loan_config(
+            governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, seat_fee,
+            seat_fee_recipient, loan_codes,
+            rate_new, rate_last, margin, assumed_fine
+        );
+    }
+}
 
 ;; The root cell's bit budget, against the 1023-bit cell ceiling. Seven varuint16 counters, a
 ;; parent address, the participations maybe-flag and one flag; the three refs (participations when
@@ -331,12 +412,19 @@ int stake_cap_floor(int auction_floors) inline { return auction_floors & 0xfffff
     s.end_parse();
 }
 
-;; pending_take is the last field: the sum of the min_payment of this round's loans that are decided but
-;; not yet recovered, each as stored with the loan (an accrued loan's is already scaled to its accrued
-;; size). It is 0 while the round is open, grows by each loan's min_payment in decide_loan_requests as
-;; the loan enters accrued, and shrinks by it, clamped at 0, in recover_stake_result. Every other write
-;; of the record carries it unchanged. deposit_coins sums it over the rounds that still owe their
-;; reward, and mints at the rate the pool will have once those rounds have booked it.
+;; pending_take is the last field of the original record (an optional tail, part_rate:uint24 and the
+;; coins part_w and part_g, follows it; see unpack_participation). It is the sum of the pending take k of
+;; this round's loans that are decided but not yet recovered (loan_pending_take: the round's part_rate on
+;; the loan's weighted lent amount, never below its stored min_payment). It is 0 while the round is open,
+;; grows by each loan's k in decide_loan_requests as the loan enters accrued, and shrinks by the same k,
+;; clamped at 0, in recover_stake_result. Every other write of the record carries it unchanged.
+;; deposit_coins sums it over the rounds that still owe their reward, and mints at the rate the pool will
+;; have once those rounds have booked it.
+;;
+;; part_rate is the round's pricing rate, set once in distribute's lending branch and only read after.
+;; part_w and part_g are the weighted lent amount and the pool's net gain of the round's measured loans,
+;; added at each recovery and turned into a measured rate when the round settles. See
+;; docs/specs/2026-12-12-deposit-price-from-recent-rewards.md.
 builder pack_participation
     ( int state
     , int size
@@ -353,6 +441,9 @@ builder pack_participation
     , int stake_held_for
     , int stake_held_until
     , int pending_take
+    , int part_rate
+    , int part_w
+    , int part_g
     ) inline_ref {
     return begin_cell()
         .store_uint(state, 4)
@@ -369,7 +460,10 @@ builder pack_participation
         .store_uint(current_vset_hash, 256)
         .store_uint(stake_held_for, 32)
         .store_uint(stake_held_until, 32)
-        .store_coins(pending_take);
+        .store_coins(pending_take)
+        .store_uint(part_rate, 24)
+        .store_coins(part_w)
+        .store_coins(part_g);
 }
 
 var unpack_participation(slice s) inline_ref {
@@ -388,6 +482,17 @@ var unpack_participation(slice s) inline_ref {
     int stake_held_for = s~load_uint(32);
     int stake_held_until = s~load_uint(32);
     int pending_take = s~load_coins();
+    ;; The deposit pricing's tail, read only while bits remain (a record packed before it ends at
+    ;; pending_take and reads 0, 0, 0, which prices its loans at k = m' and measures over the loans
+    ;; that recover after the upgrade); pack_participation always writes it.
+    int part_rate = 0;
+    int part_w = 0;
+    int part_g = 0;
+    if s.slice_bits() {
+        part_rate = s~load_uint(24);
+        part_w = s~load_coins();
+        part_g = s~load_coins();
+    }
     s.end_parse();
     return
         ( state
@@ -404,7 +509,8 @@ var unpack_participation(slice s) inline_ref {
         , current_vset_hash
         , stake_held_for
         , stake_held_until
-        , pending_take
+        , pending_take,
+            part_rate, part_w, part_g
         );
 }
 
@@ -885,6 +991,14 @@ cell find_code(cell dict, int round_since) inline {
         );
 }
 
+;; The stake ceiling T, in nanoGRAM: the most a borrower may stake, loan + collateral. It is
+;; min(L_min * phi_17, max_stake of config 17), phi_17 being config 17's max_stake_factor (1/65536). It
+;; follows the elector's rule, which elects at most phi_17 times the smallest elected stake. A stored
+;; L_min of 0 gives T = 0 and refuses every bid. See docs/specs/2026-12-12-loan-size-limits.md.
+int stake_ceiling(int min_loan, int max_stake_17, int max_stake_factor) inline {
+    return min(muldiv(min_loan * one_gram, max_stake_factor, 65536), max_stake_17);
+}
+
 ;; A bid for the next round's loan auction: a loan, the seat fee the borrower offers Hipo for it, and a
 ;; cap on stake. Bids rank by seat fee per GRAM of loan (request_sort_key). The pool's part is not bid:
 ;; every request owes it the governor's pool floor rate, snapshotted here as min_payment. See
@@ -894,14 +1008,14 @@ cell find_code(cell dict, int round_since) inline {
     ;; the minimum seat rate are checked, all from loan_config -- the one cell load this handler adds to
     ;; the root. It reads nothing from the extension. That cost is in gas::request_loan and therefore in
     ;; request_loan_fee, which borrowers read before attaching gas rather than hard-coding.
-    ( _, int borrower_fee, int reward_share, _, int auction_floors, int min_seat_rate, _, _ ) = unpack_loan_config();
+    ( _, int borrower_fee, int reward_share, _, int auction_floors, int min_seat_rate, _, _, _, _, _, _ ) = unpack_loan_config();
 
     int query_id = s~load_uint(64);
     int round_since = s~load_uint(32);
     int loan_amount = s~load_coins();
-    ;; The seat fee the borrower offers for loan_amount. When leftover capital tops the loan up in
-    ;; decide_loan_requests it is scaled in proportion, so the borrower pays the same rate on every GRAM
-    ;; lent, and it is charged last at recovery, after the pool and the burner.
+    ;; The seat fee the borrower offers for loan_amount. A top-up from leftover capital in
+    ;; decide_loan_requests does not change it (the top-up is share-only), a tail fill scales it down to
+    ;; the loan it gets, and it is charged last at recovery, after the pool and the burner.
     int seat_fee = s~load_coins();
     ;; max_stake is required, 0 for no cap. See docs/specs/2026-09-26-request-stake-cap.md.
     int max_stake = s~load_coins();
@@ -914,7 +1028,9 @@ cell find_code(cell dict, int round_since) inline {
     int borrower_reward_share = reward_share;
 
     ( int borrower_wc, int borrower_addr ) = parse_std_addr(src);
-    ( int min_stake, _, _, _ ) = get_stake_config();
+    ( int min_stake, int max_stake_17, _, int max_stake_factor ) = get_stake_config();
+    int min_loan = min_request_stake(auction_floors);
+    int stake_limit = stake_ceiling(min_loan, max_stake_17, max_stake_factor);
     ( _, int participate_since, _, int next_round_since, _, _ ) = get_times();
     int state = participation::open;
     int size = 0;
@@ -937,7 +1053,7 @@ cell find_code(cell dict, int round_since) inline {
     int lower_peer? = false;
     ( slice ps, int f? ) = participations.udict_get?(32, next_round_since);
     if f? {
-        ( state, size, sorted, requests, _, _, _, _, _, _, _, _, _, auction_close, _ ) = unpack_participation(ps);
+        ( state, size, sorted, requests, _, _, _, _, _, _, _, _, _, auction_close, _, _, _, _ ) = unpack_participation(ps);
         ( slice old_request, int e? ) = requests~udict_delete_get?(256, borrower_addr);
         if e? {
             size -= 1;
@@ -1006,8 +1122,8 @@ cell find_code(cell dict, int round_since) inline {
         throw_unless(err::seat_fee_too_low, seat_fee * one_gram >= min_seat_rate * loan_amount);
     }
     ;; The pool floor for this loan, rounded up: the governor's rate for a new bid or a revision before
-    ;; the close, the rate of the request it replaces for a shrink after it. decide_loan_requests scales
-    ;; it to the loan's top-up, and the pool takes at least that at recovery.
+    ;; the close, the rate of the request it replaces for a shrink after it. A top-up leaves it as it is,
+    ;; a tail fill scales it to the loan it gets, and the pool takes at least that at recovery.
     int min_payment = 0;
     if shrink? {
         min_payment = muldivc(old_min_payment, loan_amount, old_loan_amount);
@@ -1036,17 +1152,28 @@ cell find_code(cell dict, int round_since) inline {
     ;; seat fee and the largest punishment. Only the burn floor is checked of the burn: the rate-based
     ;; part depends on the round's reward, which is unknown here, but it is charged out of the
     ;; borrower's own reward, so nothing but the floor can reach collateral. decide_loan_requests keeps
-    ;; this true for the scaled amounts by limiting the top-up to what the collateral covers.
+    ;; it true after a top-up, which leaves m and F as they are, by sizing the top-up so the collateral
+    ;; still covers the fine on the larger stake.
     int min_burn = borrower_fee > 0 ? fee::min_burn : 0;
     throw_unless(err::insufficient_funds, stake_amount >= min_payment + min_burn + seat_fee + max_punishment);
-    ;; The stake floors. A loan + collateral below min_request_stake could not be elected at all and is
-    ;; refused outright. And a cap below stake_cap_floor is raised to it, not refused: the cap protects
-    ;; a borrower from stake above the elector's limit, which the floor stays under, but it can no
-    ;; longer be set so low that the leftover is left unlent. The raised value is what the request
-    ;; stores. Both are 0 for off. See docs/specs/2026-09-28-auction-floors-and-forced-accrual.md.
-    throw_unless(err::insufficient_funds, loan_amount + stake_amount >= min_request_stake(auction_floors) * one_gram);
+    ;; The loan size limits. A loan under the minimum loan is refused, and so is a stake (loan +
+    ;; collateral) over the ceiling T, which follows the elector's limit on a stake next to the smallest
+    ;; elected one. The signed max_factor must be config 17's, or the elector would hand back part of
+    ;; the stake unearned. A cap below T is raised to it, not refused: the cap protects a borrower from
+    ;; stake above the elector's limit, which T stays under, but it can no longer be set so low that the
+    ;; leftover is left unlent. On a shrink a cap is raised to T only when the old one was 0, else to the
+    ;; lower of T and the old cap, so a T that rose since the bid cannot refuse the shrink and a shrink
+    ;; cannot bring back a cap below T. The raised value is what the request stores. 0 is no cap of the
+    ;; borrower's own. See docs/specs/2026-12-12-loan-size-limits.md.
+    throw_unless(err::insufficient_funds, loan_amount >= min_loan * one_gram);
+    throw_unless(err::invalid_parameters, loan_amount + stake_amount <= stake_limit);
+    throw_unless(err::invalid_parameters, new_stake_msg.begin_parse().skip_bits(288).preload_uint(32) >= max_stake_factor);
     if max_stake {
-        max_stake = max(max_stake, stake_cap_floor(auction_floors) * one_gram);
+        int cap_floor = stake_limit;
+        if shrink? & (old_max_stake > 0) {
+            cap_floor = min(stake_limit, old_max_stake);
+        }
+        max_stake = max(max_stake, cap_floor);
     }
     ;; A cap below what the borrower already stakes without any accrual could never be honoured.
     throw_if(err::invalid_parameters, max_stake & (max_stake < loan_amount + stake_amount));
@@ -1057,7 +1184,7 @@ cell find_code(cell dict, int round_since) inline {
         ;; higher", so checking only the key would let a bidder cut its rate once nobody can answer.
         ;; Both products are below 2^240.
         throw_unless(err::not_accepting_loan_requests, seat_fee * old_loan_amount >= old_seat_fee * loan_amount);
-        ;; max_stake is compared after the raise to stake_cap_floor above; 0 is uncapped.
+        ;; max_stake is compared after the raise to T above; 0 is uncapped.
         throw_unless(err::not_accepting_loan_requests, (old_max_stake == 0) | ((max_stake > 0) & (max_stake <= old_max_stake)));
     }
 
@@ -1118,7 +1245,7 @@ cell find_code(cell dict, int round_since) inline {
 
     builder pb = pack_participation(
         state, size, sorted, requests, new_dict(), new_dict(), new_dict(), new_dict(), new_dict(),
-        0, 0, 0, 0, auction_close, 0
+        0, 0, 0, 0, auction_close, 0, 0, 0, 0
     );
     participations~udict_set_builder(32, next_round_since, pb);
 }
@@ -1137,7 +1264,7 @@ cell find_code(cell dict, int round_since) inline {
         query_id = cur_lt();
     }
     ( slice ps, _ ) = participations.udict_get?(32, round_since);
-    ( int state, int size, cell sorted, cell requests, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
+    ( int state, int size, cell sorted, cell requests, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
     ( _, _, int participate_until, _, int next_round_until, int stake_held_for ) = get_times();
 
     int current_vset_hash = config_param(config::current_validators).cell_hash();
@@ -1182,9 +1309,11 @@ cell find_code(cell dict, int round_since) inline {
     int last_total_staked = 0;
     ( _, ps, int f? ) = participations.udict_get_prev?(32, round_since);
     if f? {
-        ( _, _, _, _, _, _, _, _, _, last_total_staked, _, _, _, _, _ ) = unpack_participation(ps);
+        ( _, _, _, _, _, _, _, _, _, last_total_staked, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
     }
-    ( _, _, _, int rounds_imbalance, _, _, _, _ ) = unpack_loan_config();
+    ( _, _, int reward_share, int rounds_imbalance, int auction_floors, _, _, _
+    , int rate_last, int rate_prev, int margin, _
+    ) = unpack_loan_config();
     int available_max = muldiv(available_now + last_total_staked, rounds_imbalance + 1 + 256, 512);
     int available = min(available_now, available_max);
     int amount = max(size * total_fee, available);
@@ -1198,7 +1327,7 @@ cell find_code(cell dict, int round_since) inline {
         ;; decrement it once per refund, and calculate_min_coins keeps reserving each one's fee
         builder pb = pack_participation(
             state, size, new_dict(), new_dict(), requests, new_dict(), new_dict(), new_dict(), new_dict(),
-            0, 0, current_vset_hash, stake_held_for, stake_held_until, 0
+            0, 0, current_vset_hash, stake_held_for, stake_held_until, 0, 0, 0, 0
         );
         participations~udict_set_builder(32, round_since, pb);
 
@@ -1208,10 +1337,24 @@ cell find_code(cell dict, int round_since) inline {
             .store_uint(round_since, 32);
         send_msg(false, myself, null(), process, amount, send::pay_gas_separately + send::ignore_errors);
     } else {
+        ;; The round's pricing rate, fixed here for its whole life: the higher of the last two measured
+        ;; rates, never below the grossed floor rate, plus the margin, rounded up. decide_loan_requests
+        ;; only reads it, so a margin change or a settlement between two messages of the decide chain
+        ;; cannot price one round's loans at two rates, and a later change never reprices an open round.
+        ;; W and G start at 0 and grow at each measured recovery. See
+        ;; docs/specs/2026-12-12-deposit-price-from-recent-rewards.md, Decision 2.
+        int part_rate = min(
+            rate::max,
+            muldivc(
+                max(max(rate_last, rate_prev), grossed_floor_rate(auction_floors, reward_share)),
+                65535 + margin,
+                65535
+            )
+        );
         ;; use total_staked field as a temp var for storing available amount
         builder pb = pack_participation(
             state, size, sorted, requests, new_dict(), new_dict(), new_dict(), new_dict(), new_dict(),
-            available, 0, current_vset_hash, stake_held_for, stake_held_until, 0
+            available, 0, current_vset_hash, stake_held_for, stake_held_until, 0, part_rate, 0, 0
         );
         participations~udict_set_builder(32, round_since, pb);
 
@@ -1244,6 +1387,9 @@ cell find_code(cell dict, int round_since) inline {
     , int stake_held_for
     , int stake_held_until
     , int pending_take
+    , int part_rate
+    , int part_w
+    , int part_g
     ) = unpack_participation(ps);
     ( _, int participate_since, _, _, _, _ ) = get_times();
 
@@ -1256,7 +1402,8 @@ cell find_code(cell dict, int round_since) inline {
 
     builder pb = pack_participation(
         state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
-        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take
+        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take,
+        part_rate, part_w, part_g
     );
     participations~udict_set_builder(32, round_since, pb);
 
@@ -1296,6 +1443,9 @@ cell find_code(cell dict, int round_since) inline {
     , int stake_held_for
     , int stake_held_until
     , int pending_take
+    , int part_rate
+    , int part_w
+    , int part_g
     ) = unpack_participation(ps);
 
     int available = total_staked; ;; use the total_staked field as a temp var for available amount
@@ -1304,11 +1454,18 @@ cell find_code(cell dict, int round_since) inline {
     int soft_gas_limit = muldiv(gas_limit, 8, 10);
     int remain = 255 - 1; ;; keep the last one for continue message
 
-    ;; Config 40 as it stands for this message. The room of each loan is computed from it here, both for
-    ;; the accrual key and again for the top-up itself: config 40 can change between two messages of a
-    ;; decide chain, so the room is never read back from a key. A stale key can then leave some capital
-    ;; idle for the round, never a loan short of coverage.
+    ;; Everything the decision reads from settings and the network, once per message: the minimum loan
+    ;; and the governor's assumed fine from loan_config, config 17, and config 40. Any of them can change
+    ;; between two messages of a decide chain, so the room of each loan is computed here, both for the
+    ;; accrual key and again for the top-up itself, and never read back from a key. A stale key can then
+    ;; leave some capital idle for the round, never a loan short of coverage.
+    ( _, _, _, _, int auction_floors, _, _, _, _, _, _, int assumed_fine ) = unpack_loan_config();
+    ( int min_stake_17, int max_stake_17, _, int max_stake_factor_17 ) = get_stake_config();
+    int min_loan = min_request_stake(auction_floors);
+    int stake_limit = stake_ceiling(min_loan, max_stake_17, max_stake_factor_17);
     ( int flat_fine, int proportional_fine ) = punishment_params();
+    ;; f_e: the assumed fine never lowers config 40's own part, and only sizes the top-up
+    int fine_part = max(proportional_fine, assumed_fine);
 
     while remain & (gas_consumed() < soft_gas_limit) & ~ sorted.dict_empty?() {
         ;; sorted is in ascending order, read from the end
@@ -1323,16 +1480,45 @@ cell find_code(cell dict, int round_since) inline {
                 sorted~udict_set_ref(120, k, bucket);
             }
             ( slice request, _ ) = requests~udict_delete_get?(256, borrower_addr);
-            ( int min_payment, _, int loan_amount, _, int stake_amount, int request_fee, int max_stake, int seat_fee, _ ) = unpack_request(request);
+            ( int min_payment
+            , int borrower_reward_share
+            , int loan_amount
+            , int accrue_amount
+            , int stake_amount
+            , int request_fee
+            , int max_stake
+            , int seat_fee
+            , cell new_stake_msg
+            ) = unpack_request(request);
+            int lent = 0;
             if available >= loan_amount {
-                available -= loan_amount;
-                allocated += loan_amount;
+                lent = loan_amount;
+            } elseif (available > 0) & (available >= min_loan * one_gram) & (available + stake_amount >= min_stake_17 + fee::new_stake_confirmation) {
+                ;; The tail fill: the first bid that does not fit whole is lent what is left, if that is at
+                ;; least the minimum loan and a stake the elector takes. Its pool floor is scaled up and its
+                ;; seat fee down, so the pool keeps at least its floor rate and the borrower never pays more
+                ;; than its bid rate. available is then 0, so a round has at most one fill. A request above
+                ;; the ceiling T (one standing from before a cut of it) is filled the same way and not
+                ;; refunded, or decoys placed at the old T would be refunded free by the cut. See
+                ;; docs/specs/2026-12-12-loan-size-limits.md, Decision 2.
+                lent = available;
+                min_payment = muldivc(min_payment, lent, loan_amount);
+                seat_fee = muldiv(seat_fee, lent, loan_amount);
+                request = pack_request(
+                    min_payment, borrower_reward_share, lent, accrue_amount, stake_amount,
+                    request_fee, max_stake, seat_fee, new_stake_msg
+                ).end_cell().begin_parse();
+            }
+            if lent {
+                available -= lent;
+                allocated += lent;
                 int min_burn = request_fee > 0 ? fee::min_burn : 0;
                 int room = accrual_room(
-                    loan_amount, stake_amount, max_stake, min_payment, seat_fee, min_burn, flat_fine, proportional_fine
+                    lent, stake_amount, max_stake, min_payment, seat_fee, min_burn, stake_limit, flat_fine, fine_part
                 );
-                accepted~dict_set(accrual_key_bits, accrual_key(room, loan_amount, borrower_addr), request);
+                accepted~dict_set(accrual_key_bits, accrual_key(room, lent, borrower_addr), request);
             } else {
+                ;; refunded, and the walk goes on: a smaller bid below may still fit whole
                 rejected~udict_set(256, borrower_addr, request);
             }
         }
@@ -1340,19 +1526,16 @@ cell find_code(cell dict, int round_since) inline {
 
     ;; Distribute the remaining coins between the accepted requests: an exact water-fill in one pass.
     ;; accepted is keyed by room per GRAM of loan (accrual_key), so it is walked from the loan that can
-    ;; take least to the ones with no limit. Each loan is offered its proportional share of what is left,
+    ;; take least to the ones with most. Each loan is offered its proportional share of what is left,
     ;; left * loan / remaining_loans, and takes it or its room, whichever is less; left and
     ;; remaining_loans then shrink by what it took and by its loan. While no room binds, the ratio stays
     ;; the same and every loan gets exactly its proportional share. Once one binds, what it could not
     ;; take stays in left and is shared among the loans after it, which have more room per GRAM by
     ;; construction, so nothing is left unlent while an accepted loan still has room.
-    ;; The room is the lesser of what the stake cap leaves and what the collateral can cover
-    ;; (accrual_room), so a bidder cannot rank on a seat fee its collateral could not pay on a larger
-    ;; top-up: what it cannot take flows on to the loans after it in the same pass.
     ;; available and allocated hold left and remaining_loans, in the same fields as before, so a
     ;; continuation picks up exactly where this message stopped.
     ;; See docs/specs/2026-09-28-auction-floors-and-forced-accrual.md and
-    ;; docs/specs/2026-12-09-seat-fee-auction.md.
+    ;; docs/specs/2026-12-12-leftover-top-up-share-only.md.
     while remain & (gas_consumed() < soft_gas_limit) & ~ accepted.dict_empty?() {
         remain -= 1;
         ( slice key, slice request, _ ) = accepted~dict_delete_get_min?(accrual_key_bits);
@@ -1360,52 +1543,46 @@ cell find_code(cell dict, int round_since) inline {
         ( int min_payment
         , int borrower_reward_share
         , int loan_amount
-        , _
+        , int stored_accrue
         , int stake_amount
         , int request_fee
         , int max_stake
         , int seat_fee
         , cell new_stake_msg
         ) = unpack_request(request);
-        int accrue_amount = muldiv(available, loan_amount, allocated);
-        allocated -= loan_amount;
         int min_burn = request_fee > 0 ? fee::min_burn : 0;
-        ;; Recomputed from the request and this message's config 40, never read back from the key. The
-        ;; stake cap is the borrower's limit on what it stakes in total, set where it expects the elector
-        ;; to stop paying, and never below stake_cap_floor (request_loan_v2 raised it); the collateral
-        ;; limit keeps m' + b + F' + P(L + A + S) within the collateral. See
-        ;; docs/specs/2026-09-26-request-stake-cap.md and docs/specs/2026-12-09-seat-fee-auction.md.
-        int room = accrual_room(
-            loan_amount, stake_amount, max_stake, min_payment, seat_fee, min_burn, flat_fine, proportional_fine
+        ;; Recomputed from the request and this message's settings, never read back from the key.
+        int accrue_amount = min(
+            muldiv(available, loan_amount, allocated),
+            accrual_room(
+                loan_amount, stake_amount, max_stake, min_payment, seat_fee, min_burn, stake_limit, flat_fine, fine_part
+            )
         );
-        if room >= 0 {
-            accrue_amount = min(accrue_amount, room);
-        }
-        ;; The top-up is staked with the loan and earns with it, so both the pool floor and the seat fee
-        ;; are scaled to everything lent: the borrower pays its bid rate on every GRAM it gets, and the
-        ;; pool its floor rate. See docs/specs/2026-09-22-price-accrual-at-bid-rate.md.
-        int accrued_min_payment = muldiv(min_payment, loan_amount + accrue_amount, loan_amount);
-        int accrued_seat_fee = muldiv(seat_fee, loan_amount + accrue_amount, loan_amount);
-        int max_punishment = max_recommended_punishment_for_validator_misbehaviour(
-            loan_amount + accrue_amount + stake_amount
-        );
-        ;; The exact check, which the room implies while config 40 is what it was when the room was
-        ;; computed above. It fails only when config 40 rose since the bid so far that even no top-up
-        ;; fits; then the loan gets none, as before.
-        if stake_amount >= accrued_min_payment + min_burn + accrued_seat_fee + max_punishment {
+        allocated -= loan_amount;
+        ;; The top-up is share-only: the pool floor m and the seat fee F stay what they are on the loan,
+        ;; and settlement takes the pool's share of the larger reward, never less than m. The exact check
+        ;; is implied by the room while the settings are those it was computed from; it fails only when
+        ;; even no top-up fits (config 40 rose since the bid, or an assumed fine with collateral at the
+        ;; edge), and then the loan is lent alone, as stored, and its share goes on to the loans after it.
+        if (accrue_amount > 0) & (
+            stake_amount >= min_payment + min_burn + seat_fee
+                + fine_for_stake(loan_amount + accrue_amount + stake_amount, flat_fine, fine_part)
+        ) {
             available -= accrue_amount;
             builder accrued_request = pack_request(
-                accrued_min_payment, borrower_reward_share, loan_amount, accrue_amount, stake_amount,
-                request_fee, max_stake, accrued_seat_fee, new_stake_msg
+                min_payment, borrower_reward_share, loan_amount, accrue_amount, stake_amount,
+                request_fee, max_stake, seat_fee, new_stake_msg
             );
             accrued~udict_set_builder(256, borrower_addr, accrued_request);
-            pending_take += accrued_min_payment;
         } else {
-            ;; No accrual, and available is left as it was, so this loan's share goes on to the loans
-            ;; after it rather than sitting idle.
+            ;; lent alone, as stored: its accrue is the stored one (0), not the offer above, and k and
+            ;; the recovery's w both read the stored one
+            accrue_amount = stored_accrue;
             accrued~udict_set(256, borrower_addr, request);
-            pending_take += min_payment;
         }
+        ;; The loan's pending take k, at the round's pricing rate on the loan as it is now stored; the
+        ;; recovery takes the same k off again.
+        pending_take += loan_pending_take(part_rate, min_payment, loan_amount + accrue_amount, borrower_reward_share);
     }
 
     if sorted.dict_empty?() & accepted.dict_empty?() {
@@ -1430,7 +1607,8 @@ cell find_code(cell dict, int round_since) inline {
 
     builder pb = pack_participation(
         state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
-        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take
+        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take,
+        part_rate, part_w, part_g
     );
     participations~udict_set_builder(32, round_since, pb);
 }
@@ -1491,12 +1669,16 @@ cell find_code(cell dict, int round_since) inline {
                 , int stake_held_for
                 , int stake_held_until
                 , int pending_take
+    , int part_rate
+                , int part_w
+                , int part_g
                 ) = unpack_participation(v);
 
                 builder pb = pack_participation(
                     participation::burning, size, sorted, requests, rejected, accepted, accrued,
                     staked, recovering, total_staked, total_recovered, current_vset_hash,
-                    stake_held_for, stake_held_until, pending_take
+                    stake_held_for, stake_held_until, pending_take,
+                    part_rate, part_w, part_g
                 );
                 participations~udict_set_builder(32, k, pb);
 
@@ -1571,6 +1753,9 @@ cell find_code(cell dict, int round_since) inline {
     , int stake_held_for
     , int stake_held_until
     , int pending_take
+    , int part_rate
+    , int part_w
+    , int part_g
     ) = unpack_participation(ps);
 
     ( int total_fee, int proxy_new_stake_fee, _ ) = request_loan_fee();
@@ -1654,11 +1839,18 @@ cell find_code(cell dict, int round_since) inline {
         ;; empty. A collection that never minted a bill replies immediately, so a round that carries
         ;; nothing still costs only one round trip.
         state = participation::ready_to_burn;
+        ;; A round whose loans all recovered before this last continuation settles here, so it measures
+        ;; here; one that lent nothing, or whose loans the elector rejected, has W = 0 and leaves the
+        ;; rates alone.
+        if part_w > 0 {
+            settle_measured_rates(part_w, part_g);
+        }
     }
 
     builder pb = pack_participation(
         state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
-        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take
+        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take,
+        part_rate, part_w, part_g
     );
     participations~udict_set_builder(32, round_since, pb);
 
@@ -1687,6 +1879,9 @@ cell find_code(cell dict, int round_since) inline {
     , int stake_held_for
     , int stake_held_until
     , int pending_take
+    , int part_rate
+    , int part_w
+    , int part_g
     ) = unpack_participation(ps);
     int new_vset_hash = config_param(config::current_validators).cell_hash();
     ( _, int next_round_since ) = get_vset_times(config::current_validators);
@@ -1706,7 +1901,8 @@ cell find_code(cell dict, int round_since) inline {
 
     builder pb = pack_participation(
         state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
-        total_staked, total_recovered, new_vset_hash, stake_held_for, stake_held_until, pending_take
+        total_staked, total_recovered, new_vset_hash, stake_held_for, stake_held_until, pending_take,
+        part_rate, part_w, part_g
     );
     participations~udict_set_builder(32, round_since, pb);
 
@@ -1737,6 +1933,9 @@ cell find_code(cell dict, int round_since) inline {
     , int stake_held_for
     , int stake_held_until
     , int pending_take
+    , int part_rate
+    , int part_w
+    , int part_g
     ) = unpack_participation(ps);
 
     throw_unless(err::not_ready_to_finish_participation, state == participation::held);
@@ -1748,7 +1947,8 @@ cell find_code(cell dict, int round_since) inline {
 
     builder pb = pack_participation(
         state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
-        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take
+        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take,
+        part_rate, part_w, part_g
     );
     participations~udict_set_builder(32, round_since, pb);
 
@@ -1786,6 +1986,9 @@ cell find_code(cell dict, int round_since) inline {
     , int stake_held_for
     , int stake_held_until
     , int pending_take
+    , int part_rate
+    , int part_w
+    , int part_g
     ) = unpack_participation(ps);
 
     ( _, _, int recover_stake_fee ) = request_loan_fee();
@@ -1824,7 +2027,8 @@ cell find_code(cell dict, int round_since) inline {
 
     builder pb = pack_participation(
         state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
-        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take
+        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take,
+        part_rate, part_w, part_g
     );
     participations~udict_set_builder(32, round_since, pb);
 }
@@ -1865,7 +2069,7 @@ cell find_code(cell dict, int round_since) inline {
     s.end_parse();
 
     ;; governance_fee is taken below, out of the pool's part of the reward
-    ( int governance_fee, _, _, _, _, _, slice seat_fee_recipient, cell loan_codes ) = unpack_loan_config();
+    ( int governance_fee, _, _, _, _, _, slice seat_fee_recipient, cell loan_codes, _, _, _, _ ) = unpack_loan_config();
     cell loan_code = loan_codes.find_code(round_since);
 
     ( _, _, int loan_addr ) = create_loan_address(my_address(), borrower.to_builder(), round_since, loan_code);
@@ -1898,6 +2102,9 @@ cell find_code(cell dict, int round_since) inline {
         , int stake_held_for
         , int stake_held_until
         , int pending_take
+    , int part_rate
+        , int part_w
+        , int part_g
         ) = unpack_participation(ps);
 
         ( slice request, int e? ) = recovering~udict_delete_get?(256, borrower_addr);
@@ -1918,10 +2125,14 @@ cell find_code(cell dict, int round_since) inline {
             , int seat_fee
             , _
             ) = unpack_request(request);
-            ;; This loan's agreed take leaves the round's pending take, whatever the loan pays: what it
-            ;; does pay is booked into total_coins below. Clamped, so a record that never counted the
-            ;; loan cannot drive it negative.
-            pending_take -= min(pending_take, min_payment);
+            ;; This loan's pending take k leaves the round's, whatever the loan pays: what it does pay is
+            ;; booked into total_coins below. The same k decide added, from the same stored request and
+            ;; the round's part_rate. Clamped, so a record that never counted the loan cannot drive it
+            ;; negative.
+            pending_take -= min(
+                pending_take,
+                loan_pending_take(part_rate, min_payment, loan_amount + accrue_amount, borrower_reward_share)
+            );
 
             int fee = 0;
             int new_coins = 0;
@@ -1933,11 +2144,12 @@ cell find_code(cell dict, int round_since) inline {
             int reward = incoming_ton - loan_amount - accrue_amount - stake_amount - recover_stake_fee;
             if reward >= 0 {
                 int treasury_reward_share = 65535 - borrower_reward_share;
-                ;; Bounded by reward + stake_amount: an accrued loan's min_payment is scaled to its whole
-                ;; stake in decide_loan_requests and can exceed the collateral request_loan checked. The
-                ;; borrower owes it all, but the pool can collect at most the reward and the collateral;
-                ;; past that stake_amount would go negative, store_coins would throw, and the round
-                ;; would never settle. The burner is paid from what is left, possibly nothing.
+                ;; Bounded by reward + stake_amount: a loan decided by the code before the share-only
+                ;; top-up has its min_payment scaled to its whole stake and can exceed the collateral
+                ;; request_loan checked. The borrower owes it all, but the pool can collect at most the
+                ;; reward and the collateral; past that stake_amount would go negative, store_coins would
+                ;; throw, and the round would never settle. The burner is paid from what is left,
+                ;; possibly nothing.
                 int treasury_reward = min(
                     max(min_payment, muldiv(reward, treasury_reward_share, 65535)),
                     reward + stake_amount
@@ -1972,6 +2184,20 @@ cell find_code(cell dict, int round_since) inline {
                 total_coins += new_coins;
                 reserve_amount = loan_amount + accrue_amount + new_coins;
                 total_recovered += reserve_amount;
+                ;; A measured loan: the pool's take came from its share of the reward, not from the floor,
+                ;; so it says what the network paid. It adds its weighted lent amount to W and the pool's
+                ;; net gain to G. A loan that paid only the floor, was rejected or unelected, or was punished
+                ;; past its reward (the branch below) adds nothing: it says nothing about the reward, and
+                ;; could otherwise pull the rate down cheaply with a large share-only top-up. An unelected
+                ;; loan comes back with the unspent stake-path gas of its request fee, a small positive
+                ;; reward under the request fee (0.725 GRAM at today's network prices), so the share must
+                ;; also pass 1 GRAM: with a pool floor near 0 it would pass m′ alone. Should network prices
+                ;; rise past 1.4 times today's, raise this bound with them. The share here is muldiv's, the same one treasury_reward
+                ;; compared with min_payment.
+                if muldiv(reward, treasury_reward_share, 65535) > max(min_payment, fee::new_stake_confirmation) {
+                    part_w += muldiv(loan_amount + accrue_amount, treasury_reward_share, 65535);
+                    part_g += new_coins;
+                }
             } else {
                 ;; when reward is negative, punish the borrower first
                 int compensation = min(stake_amount, - reward);
@@ -2050,11 +2276,16 @@ cell find_code(cell dict, int round_since) inline {
                 ;; burn_ready_participations below burns every settled round in round_since order,
                 ;; once no older round owes a reward.
                 state = participation::ready_to_burn;
+                ;; the settled round's measured rate, when it had measured loans
+                if part_w > 0 {
+                    settle_measured_rates(part_w, part_g);
+                }
             }
 
             builder pb = pack_participation(
                 state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
-                total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take
+                total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take,
+                part_rate, part_w, part_g
             );
             participations~udict_set_builder(32, round_since, pb);
 
@@ -2155,6 +2386,9 @@ cell find_code(cell dict, int round_since) inline {
     , int stake_held_for
     , int stake_held_until
     , int pending_take
+    , int part_rate
+    , int part_w
+    , int part_g
     ) = unpack_participation(ps);
 
     log_finish(round_since, total_staked, total_recovered, total_coins, total_tokens);
@@ -2254,6 +2488,7 @@ cell find_code(cell dict, int round_since) inline {
     unpack_extension();
     ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors
     , int seat_fee, slice seat_fee_recipient, cell loan_codes
+    , int rate_last, int rate_prev, int margin, int assumed_fine
     ) = unpack_loan_config();
 
     int query_id = s~load_uint(64);
@@ -2269,7 +2504,8 @@ cell find_code(cell dict, int round_since) inline {
 
     loan_config = pack_loan_config(
         governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, seat_fee,
-        seat_fee_recipient, loan_codes
+        seat_fee_recipient, loan_codes,
+        rate_last, rate_prev, margin, assumed_fine
     );
 }
 
@@ -2285,7 +2521,7 @@ int seat_fee_change_window?() inline {
     ifnot f? {
         return now() >= participate_since;
     }
-    ( int state, _, _, _, _, _, _, _, _, _, _, _, _, int auction_close, _ ) = unpack_participation(ps);
+    ( int state, _, _, _, _, _, _, _, _, _, _, _, _, int auction_close, _, _, _, _ ) = unpack_participation(ps);
     if state != participation::open {
         return true;
     }
@@ -2305,6 +2541,7 @@ int seat_fee_change_window?() inline {
     unpack_extension();
     ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors
     , int min_seat_rate, slice seat_fee_recipient, cell loan_codes
+    , int rate_last, int rate_prev, int margin, int assumed_fine
     ) = unpack_loan_config();
 
     int query_id = s~load_uint(64);
@@ -2336,7 +2573,8 @@ int seat_fee_change_window?() inline {
 
     loan_config = pack_loan_config(
         governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, min_seat_rate,
-        seat_fee_recipient, loan_codes
+        seat_fee_recipient, loan_codes,
+        rate_last, rate_prev, margin, assumed_fine
     );
 }
 
@@ -2353,6 +2591,7 @@ int seat_fee_change_window?() inline {
     unpack_extension();
     ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors
     , int seat_fee, slice seat_fee_recipient, cell loan_codes
+    , int rate_last, int rate_prev, int margin, int assumed_fine
     ) = unpack_loan_config();
 
     int query_id = s~load_uint(64);
@@ -2369,18 +2608,20 @@ int seat_fee_change_window?() inline {
 
     loan_config = pack_loan_config(
         governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, seat_fee,
-        seat_fee_recipient, loan_codes
+        seat_fee_recipient, loan_codes,
+        rate_last, rate_prev, margin, assumed_fine
     );
 }
 
-;; The pool floor rate (nanoGRAM per GRAM lent, what every loan owes the pool at least) and the two
-;; stake floors (whole GRAM), all 0 for off. Replaces set_auction_floors, which is refused, so a
+;; The pool floor rate (nanoGRAM per GRAM lent, what every loan owes the pool at least, 0 for off), the
+;; minimum loan L_min (whole GRAM, above 0) and the retired slot (the old stake_cap_floor, must be 0). Replaces set_auction_floors, which is refused, so a
 ;; transaction built with min_efficiency in mind (600 would read as 0.6 GRAM per million) fails instead
 ;; of setting a wrong floor. See docs/specs/2026-12-09-seat-fee-auction.md.
 () set_auction_floors_v2(slice src, slice s) impure inline {
     unpack_extension();
     ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors
     , int min_seat_rate, slice seat_fee_recipient, cell loan_codes
+    , int rate_last, int rate_prev, int margin, int assumed_fine
     ) = unpack_loan_config();
 
     int query_id = s~load_uint(64);
@@ -2390,9 +2631,16 @@ int seat_fee_change_window?() inline {
     s.end_parse();
 
     throw_unless(err::access_denied, equal_slice_bits(src, governor));
-    ;; A cap floor under the stake floor would raise a cap to less than the loan and collateral that
-    ;; the stake floor itself admits, and request_loan_v2 would then refuse the very bid it just let in.
-    throw_if(err::invalid_parameters, new_stake_cap_floor & (new_stake_cap_floor < new_min_request_stake));
+    ;; The retired slot stays 0. L_min of 0 would make T 0 and refuse every bid, and a T under the
+    ;; least stake config 17 allows plus the confirmation fee would refuse every bid too (a typo such as
+    ;; 750). T is computed with this message's config 17.
+    throw_if(err::invalid_parameters, new_stake_cap_floor != 0);
+    throw_if(err::invalid_parameters, new_min_request_stake == 0);
+    ( int min_stake_17, int max_stake_17, _, int max_stake_factor_17 ) = get_stake_config();
+    throw_unless(
+        err::invalid_parameters,
+        stake_ceiling(new_min_request_stake, max_stake_17, max_stake_factor_17) >= min_stake_17 + fee::new_stake_confirmation
+    );
     ;; The pool floor rate changes only in the fee-change window, like the seat rate: a raise while bids
     ;; are open would make bids in flight fail the collateral check. The stake floors may change at any
     ;; time, as before.
@@ -2409,7 +2657,82 @@ int seat_fee_change_window?() inline {
 
     loan_config = pack_loan_config(
         governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, min_seat_rate,
-        seat_fee_recipient, loan_codes
+        seat_fee_recipient, loan_codes,
+        rate_last, rate_prev, margin, assumed_fine
+    );
+}
+
+;; The fine part f_g that decide_loan_requests assumes for the top-up room. The governor may store any
+;; uint32; the halter only a value strictly above the stored one, so it can turn top-ups off at once
+;; but never back on. See docs/specs/2026-12-12-leftover-top-up-share-only.md.
+() set_assumed_fine(slice src, slice s) impure inline {
+    unpack_extension();
+    ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors
+    , int seat_fee, slice seat_fee_recipient, cell loan_codes
+    , int rate_last, int rate_prev, int margin, int assumed_fine
+    ) = unpack_loan_config();
+
+    int query_id = s~load_uint(64);
+    int fine_part = s~load_uint(32);
+    s.end_parse();
+
+    if ~ equal_slice_bits(src, governor) {
+        throw_unless(err::access_denied, equal_slice_bits(src, halter));
+        throw_unless(err::access_denied, fine_part > assumed_fine);
+    }
+
+    builder excess = begin_cell()
+        .store_uint(op::gas_excess, 32)
+        .store_uint(query_id, 64);
+    send_msg(false, src.to_builder(), null(), excess, 0, send::remaining_value + send::ignore_errors);
+
+    loan_config = pack_loan_config(
+        governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, seat_fee,
+        seat_fee_recipient, loan_codes,
+        rate_last, rate_prev, margin, fine_part
+    );
+}
+
+;; The deposit pricing's margin (out of 65535, at most 6554, 10%), its two rates (nanoGRAM per GRAM
+;; of weighted lent amount), or both, from the governor. A part left out keeps its stored value: the
+;; governor is a multisig whose order lands hours after it is proposed, and a margin change carrying the
+;; rates read at proposal time would roll back a settlement that came in between. The rates are set
+;; together so a correction cannot leave a wrong one beside it. The values are read only in distribute
+;; and at settlement, so a round already open keeps its pricing rate. The range guard against a typo in
+;; the rates is in the governor's script, not here: an on-chain ceiling tied to the floor would also
+;; block a real rise in inflation. See docs/specs/2026-12-12-deposit-price-from-recent-rewards.md,
+;; Decision 5.
+() set_deposit_pricing(slice src, slice s) impure inline {
+    unpack_extension();
+    ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors
+    , int seat_fee, slice seat_fee_recipient, cell loan_codes
+    , int rate_last, int rate_prev, int margin, int assumed_fine
+    ) = unpack_loan_config();
+
+    int query_id = s~load_uint(64);
+    if s~load_uint(1) {
+        margin = s~load_uint(16);
+    }
+    if s~load_uint(1) {
+        rate_last = s~load_uint(24);
+        rate_prev = s~load_uint(24);
+    }
+    s.end_parse();
+
+    throw_unless(err::access_denied, equal_slice_bits(src, governor));
+    ;; at most 10%: the margin is a markup on every deposit, and a typo should not reach holders' gain
+    ;; at depositors' cost unbounded. The rates may be any uint24.
+    throw_unless(err::invalid_parameters, margin <= 6554);
+
+    builder excess = begin_cell()
+        .store_uint(op::gas_excess, 32)
+        .store_uint(query_id, 64);
+    send_msg(false, src.to_builder(), null(), excess, 0, send::remaining_value + send::ignore_errors);
+
+    loan_config = pack_loan_config(
+        governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, seat_fee,
+        seat_fee_recipient, loan_codes,
+        rate_last, rate_prev, margin, assumed_fine
     );
 }
 
@@ -2417,6 +2740,7 @@ int seat_fee_change_window?() inline {
     unpack_extension();
     ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors
     , int seat_fee, slice seat_fee_recipient, cell loan_codes
+    , int rate_last, int rate_prev, int margin, int assumed_fine
     ) = unpack_loan_config();
 
     int query_id = s~load_uint(64);
@@ -2432,7 +2756,8 @@ int seat_fee_change_window?() inline {
 
     loan_config = pack_loan_config(
         governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, seat_fee,
-        seat_fee_recipient, loan_codes
+        seat_fee_recipient, loan_codes,
+        rate_last, rate_prev, margin, assumed_fine
     );
 }
 
@@ -2463,6 +2788,7 @@ int seat_fee_change_window?() inline {
     unpack_extension();
     ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors
     , int seat_fee, slice seat_fee_recipient, cell loan_codes
+    , int rate_last, int rate_prev, int margin, int assumed_fine
     ) = unpack_loan_config();
 
     int query_id = s~load_uint(64);
@@ -2478,7 +2804,8 @@ int seat_fee_change_window?() inline {
 
     loan_config = pack_loan_config(
         governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, seat_fee,
-        seat_fee_recipient, loan_codes
+        seat_fee_recipient, loan_codes,
+        rate_last, rate_prev, margin, assumed_fine
     );
 }
 
@@ -2499,8 +2826,8 @@ int seat_fee_change_window?() inline {
     ( slice ps, int f? ) = participations.udict_get?(32, round_since);
     if f? {
         ;; the guard below relies on vset_hash actually being current_vset_hash (the 12th of
-        ;; unpack_participation's 14 fields), not total_recovered (the 11th)
-        ( _, _, _, _, _, _, _, _, _, _, _, vset_hash, _, stake_held_until, _ ) = unpack_participation(ps);
+        ;; unpack_participation's first 14 fields), not total_recovered (the 11th)
+        ( _, _, _, _, _, _, _, _, _, _, _, vset_hash, _, stake_held_until, _, _, _, _ ) = unpack_participation(ps);
     }
     int previous = config_param(config::previous_validators).cell_hash();
     int current = config_param(config::current_validators).cell_hash();
@@ -2524,7 +2851,7 @@ int seat_fee_change_window?() inline {
     int state = -1;
     ( slice ps, int f? ) = participations.udict_get?(32, round_since);
     if f? {
-        ( state, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
+        ( state, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
     }
 
     throw_unless(err::access_denied, equal_slice_bits(src, governor) | equal_slice_bits(src, halter));
@@ -2554,7 +2881,7 @@ int seat_fee_change_window?() inline {
     int state = -1;
     ( slice ps, int found? ) = participations.udict_get?(32, round_since);
     if found? {
-        ( state, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
+        ( state, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
     }
     ( _, int fixed_parent_addr ) = parse_std_addr(fixed_parent);
     ( _, int f?) = old_parents.udict_get?(256, fixed_parent_addr);
@@ -2610,7 +2937,7 @@ int seat_fee_change_window?() inline {
     int state = -1;
     ( slice ps, int f? ) = participations.udict_get?(32, round_since);
     if f? {
-        ( state, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
+        ( state, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
     }
 
     throw_unless(err::access_denied, equal_slice_bits(src, governor) | equal_slice_bits(src, halter));
@@ -2638,12 +2965,16 @@ int seat_fee_change_window?() inline {
         , int stake_held_for
         , int stake_held_until
         , int pending_take
+    , int part_rate
+        , int part_w
+        , int part_g
         ) = unpack_participation(ps);
 
         builder pb = pack_participation(
             participation::burning, size, sorted, requests, rejected, accepted, accrued, staked,
             recovering, total_staked, total_recovered, current_vset_hash, stake_held_for,
-            stake_held_until, pending_take
+            stake_held_until, pending_take,
+            part_rate, part_w, part_g
         );
         participations~udict_set_builder(32, round_since, pb);
 
@@ -2753,6 +3084,7 @@ int calculate_min_coins() inline_ref {
             , _
             , _
             , _
+    , _, _, _
             ) = unpack_participation(ps);
             if (state >= participation::staked) & (state <= participation::recovering) {
                 min_coins -= total_staked;
@@ -3117,6 +3449,14 @@ int calculate_min_coins() inline_ref {
         return set_auction_floors_v2(src, s);
     }
 
+    if op == op::set_assumed_fine {
+        return set_assumed_fine(src, s);
+    }
+
+    if op == op::set_deposit_pricing {
+        return set_deposit_pricing(src, s);
+    }
+
     if op == op::set_governance_fee {
         return set_governance_fee(src, s);
     }
@@ -3259,6 +3599,7 @@ var get_treasury_state() method_id {
     unpack_extension();
     ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors
     , int min_seat_rate, slice seat_fee_recipient, cell loan_codes
+    , int rate_last, int rate_prev, int margin, int assumed_fine
     ) = unpack_loan_config();
 
     ;; Two rules govern this tuple, and only the first is about ordering:
@@ -3321,6 +3662,10 @@ var get_treasury_state() method_id {
         , seat_fee_recipient
         , min_seat_rate ;; nanoGRAM per GRAM lent; stored in loan_config's seat_fee slot
         , pool_floor_rate(auction_floors) ;; nanoGRAM per GRAM lent
+        , rate_last
+        , rate_prev
+        , margin
+        , assumed_fine
         );
 }
 
@@ -3334,8 +3679,9 @@ var get_treasury_state() method_id {
 ;; indistinguishable from a borrower who never bid, which is precisely the pair a caller most wants
 ;; to tell apart while a round is open.
 ;; seat_fee is appended last (the seat fee release). Since the seat fee auction it is the borrower's bid,
-;; F, and once decided F' = F scaled to the loan's top-up, which is what recovery charges; min_payment is
-;; the pool floor, m and then m'. 0 for a request stored before the seat fee release, or when not found.
+;; F, which recovery charges; a top-up leaves it as it is and a tail fill stores F' = floor(F * L' / L).
+;; min_payment is the pool floor, m, or m' = ceil(m * L' / L) for a tail fill. A loan decided by the code
+;; before the share-only top-up stored both scaled to its top-up. 0 for a request stored before the seat fee release, or when not found.
 (int, int, int, int, int, int, int, int, int, int) get_loan_request(int round_since, slice borrower) method_id {
     load_data();
 
@@ -3355,6 +3701,7 @@ var get_treasury_state() method_id {
     , cell staked
     , cell recovering
     , _, _, _, _, _, _
+    , _, _, _
     ) = unpack_participation(ps);
 
     int stage = 0;
@@ -3425,6 +3772,7 @@ var get_participation(int round_since) method_id {
     , int stake_held_for
     , int stake_held_until
     , _
+    , _, _, _
     ) = unpack_participation(ps);
     return
         ( state
@@ -3475,7 +3823,7 @@ var get_participation(int round_since) method_id {
     ifnot f? {
         return ( 0, base_close, base_close, participate_since );
     }
-    ( int state, _, _, _, _, _, _, _, _, _, _, _, _, int auction_close, _ ) = unpack_participation(ps);
+    ( int state, _, _, _, _, _, _, _, _, _, _, _, _, int auction_close, _, _, _, _ ) = unpack_participation(ps);
     if state != participation::open {
         return ( 2, 0, 0, 0 );
     }

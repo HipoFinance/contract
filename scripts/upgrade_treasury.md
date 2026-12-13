@@ -138,11 +138,120 @@ verifier.ton.org does not list yet, paying its testnet fee from a wallet of its 
 `tools/verify.ts` covers setup: the wallet, and the FunC version the verifier compiles with.
 Verification is per code hash, so every upgrade needs it again; code already listed costs nothing.
 
+## The December 2026 Bundle
+
+> **Not deployed yet.** Three specs, one upgrade, from `7cc86109…` (the seat fee auction, live since
+> 2026-12-11): `docs/specs/2026-12-12-loan-size-limits.md`,
+> `docs/specs/2026-12-12-leftover-top-up-share-only.md` and
+> `docs/specs/2026-12-12-deposit-price-from-recent-rewards.md`. The code, the migrator
+> `GuardNotDistributing` and the rollback migrator `StripBundle202612` are in the repo and tested.
+
+The new code reads the live storage as it is: `loan_config`'s two new blocks (the measured rates and the
+margin, then the assumed fine) and each participation's tail are optional and read as absent. So the
+upgrade rewrites nothing, and the storage layout does not change.
+
+### The migrator `GuardNotDistributing`
+
+`wrappers/upgrade-code-test/guard_not_distributing.fc`, set as `migratorName` in `scripts/upgradeCode.ts`
+(`upgrade-code-test/GuardNotDistributing`). It throws `0xa101` while any participation is `distributing`
+and changes nothing else: it never calls `set_data`. A decide chain must not straddle a code change, since
+a round would be priced and given room under two sets of rules. A refused order is resent after the round
+leaves `distributing`, which takes seconds.
+
+### Before sending
+
+1. **Borrowers and readers first.** `fleet-borrower`, the public borrower, gauge (the 39-value count, the
+   new alerts and the labels of indices 29 and 30), poker, sdk, mcp, website, jackpot and the explorer
+   actions each need a release before or with the upgrade; the list and what to check are in *Changing the
+   shape of a getter*. The tuple grows from 35 to 39 values and the participation records in it grow.
+   After the upgrade `fleet-borrower` drops its top-up headroom (`topup_headroom: off`), a production
+   change that needs its own go-ahead.
+2. **No participation is `distributing`.** The migrator refuses otherwise. Check it before the first
+   signature, so the last signer does not meet the refusal.
+3. **Config 17 and the minimum loan.** Read config 17 (`min_stake` s_17, `max_stake`, `max_stake_factor`).
+   At L_min 680,000, T = min(680,000 × max_stake_factor / 65536, max_stake) must be at least s_17 + 1 GRAM
+   (on mainnet 3,060,000 against 300,000). Check that the lowest stake a newcomer could be elected with
+   is still within a few percent under 680,000 and not above it (673k on 2026-12-12). Look for standing
+   requests with L + S above T: they are lent as usual, possibly past the elector's limit.
+4. **Config 40 is absent**, with no proposal for it pending. Else seed the assumed fine first.
+5. **Dry run.** `scripts/upgradeCode.ts` replays the upgrade against live state. It must report ok.
+6. **The rates.** Work out the last two settled rounds' measured rates off-chain (the run-book names the
+   source), and check them with `scripts/setDepositPricing.ts`'s guard before they go into the order.
+
+### Sending: one batch, in this order
+
+All three in one multisig order, so nothing from the governor comes between, and away from an election
+window (the last signature must not land near `participate_since`):
+
+1. **The upgrade**, with `GuardNotDistributing`.
+2. **`set_assumed_fine(2^32 − 1)`**: top-ups are off for the upgrade round. Requests accepted by the live
+   code were never checked for the signed `max_factor`, and decide no longer reads it, so a low-factor one
+   could take a top-up the elector hands back unearned. They all belong to the upgrade round. The cost is
+   that round's leftover idling for one round (about 11.8k in the first seat-mode round).
+3. **`set_deposit_pricing`**: the two measured rates from the last two settled rounds, no margin (the
+   default 1311, 2%, stands). Until it lands the rounds price at the floor, as before. The rates are fixed
+   when the order is proposed, so work them out again just before the last signature, and keep that
+   signature away from a round's settlement: a round that settles under the new code before this message
+   lands has its measured rate overwritten by the stale pair.
+
+Messages from one sender to one destination arrive in order. If the upgrade is refused, the old code
+rejects `set_assumed_fine` and `set_deposit_pricing` (ops it does not handle) with no effect.
+
+`set_auction_floors_v2(585938, 680000, 0)` is not in this order. The live minimum loan is already 680,000;
+the setter only clears the retired slot, which still holds the old `stake_cap_floor` 2,500,000 (nothing
+reads it, but the getter shows it at index 30). The old code accepts this setter too and reads the 0 as
+no cap floor, so if it rode in the batch and the upgrade were refused, the leftover could go unlent until
+the setter was sent again with 2,500,000. Send it in a second order once the new code hash is confirmed.
+
+### After it lands
+
+1. The code hash matches, and the source is verified (`npm run verify`).
+2. `get_treasury_state` returns 39 values: the minimum loan 680,000 at index 29, 2,500,000 at index 30
+   (the retired slot, until the second order), the two rates, 1311 and 4,294,967,295 at indices 35 to 38.
+3. **The second order:** `set_auction_floors_v2(585938, 680000, 0)` with `scripts/setAuctionFloors.ts`.
+   Index 30 then reads 0.
+4. **Once the upgrade round has left `distributing`** (not mid-chain), the governor resets the assumed fine
+   to 0 with `scripts/setAssumedFine.ts`.
+5. A bid below the minimum loan or above T is refused (exit 102, 109). A deposit succeeds, and
+   `get_pending_take` reads the new take.
+6. Set `migratorName` in `scripts/upgradeCode.ts` back to `null`, so the next upgrade does not carry the
+   migrator again.
+
+### Operating rule from this release
+
+**Never set the pool floor rate near 0.** It is what bounds manipulation of the deposit price: a gift to an
+unelected loan's contract can make it a measured loan, but only for about the loan's floor take, and the
+pricing rate never falls below the grossed floor. At a floor near 0 the same trick costs a few GRAM and can
+halve the deposit price for two or three rounds. See the deposit pricing spec, *Operating rule*.
+
+### Rollback to `7cc86109…`
+
+**The strip migrator `upgrade-code-test/StripBundle202612` is mandatory.** The live code ends
+`unpack_loan_config` and `unpack_participation` with `end_parse`, so it cannot read the blocks and the
+tails the new code appends. Without the migrator the upgrade lands anyway (its own check reads only the
+root), but the live code then cannot parse `loan_config` or the participations, `get_treasury_state`
+fails with exit 9, and so would every operation that reads them. The dry run in `scripts/upgradeCode.ts`
+reports not ok in that case: **never sign a rollback whose dry run is not ok.**
+
+- The strip migrator removes the optional blocks of `loan_config` and the tail of every participation. It
+  throws `0xa101` while a participation is `distributing`, like the guard.
+- The measured rates and the assumed fine are lost, and the governor sets them again after a later
+  upgrade.
+- It leaves each owing round's `pending_take` as stored (the sum of `k`, not of the pool floors), so
+  deposits are priced slightly high, in stakers' favour, until those rounds settle.
+- **After the rollback**, the governor sets `stake_cap_floor` back to 2,500,000 with the old setter: send
+  `set_auction_floors_v2` with the pool floor rate unchanged, 680,000, and 2,500,000
+  (`sendSetAuctionFloorsV2` of `wrappers/Treasury.ts`; `scripts/setAuctionFloors.ts` now always sends 0 for
+  that value, so use a one-off call). The live code reads the retired 0 as no cap floor.
+- Every getter consumer takes the 35-value tuple again; check each against it, as after the seat fee
+  auction's rollback.
+
 ## The Seat Fee Auction
 
-> **Not deployed yet.** Spec `docs/specs/2026-12-09-seat-fee-auction.md`. The code, the migrator
-> `seat_auction` and the rollback `strip_seat_auction` are in the repo and tested
-> (`tests/SeatAuction.spec.ts`, `tests/SeatAuctionUpgrade.spec.ts`).
+> **Already performed on mainnet, 2026-12-11 19:38:10 UTC** (code hash `7cc86109…`). Spec
+> `docs/specs/2026-12-09-seat-fee-auction.md`. The migrator `seat_auction` and the rollback
+> `strip_seat_auction` were deleted from the repo after the upgrade landed (no migrator is carried
+> now; the next release's is *The December 2026 bundle* above). Kept as the record of what was run.
 
 The loan auction ranks bids by seat fee per GRAM lent (`request_loan_v2`). The pool gets a governor-set
 floor rate, and the minimum seat rate replaces the flat fee. The storage layout does not change, but three
@@ -150,7 +259,7 @@ slots change meaning, so the upgrade needs a migrator.
 
 ### The migrator `seat_auction`
 
-`wrappers/upgrade-code-test/seat_auction.fc`, set as `migratorName` in `scripts/upgradeCode.ts` (`SeatAuction`).
+`wrappers/upgrade-code-test/seat_auction.fc` (`SeatAuction`, deleted after the upgrade landed).
 
 - **It refunds every standing bid.** Each request in each open participation gets its collateral back in a
   `request_rejected`, the request fee is not refunded, `total_borrowers_stake` and `total_request_fees`
@@ -175,7 +284,7 @@ slots change meaning, so the upgrade needs a migrator.
 
 ### Rollback `strip_seat_auction`
 
-`wrappers/upgrade-code-test/strip_seat_auction.fc`, back to `b8a49e87…`. It has the same three guards,
+`wrappers/upgrade-code-test/strip_seat_auction.fc` (deleted with it), back to `b8a49e87…`. It has the same three guards,
 refunds the open requests (their keys and meanings differ between the two codes), and writes
 `min_efficiency` 600 and the flat fee of 50 GRAM back. Staked loans settle under either code.
 
@@ -223,8 +332,7 @@ so. This was accepted on 2026-12-10.
 5. A deposit after it succeeded. `poker`, `gauge` and `fleet-borrower` read the new state without errors.
 6. The first settled round under the new code pays the seat fee `F′` to the recipient.
 7. Set `migratorName` in `scripts/upgradeCode.ts` back to `null`, so the next upgrade does not carry the
-   migrator again. A second run lands: it resets both rates to 50,000 and 585,938 and refunds every
-   open bid, and the dry run does not stop it once the getter already has 35 values.
+   migrator again (done: commits `ae3e541` and `fb8dda2`).
 
 ## Changing the shape of a getter
 
@@ -1514,7 +1622,7 @@ returns 10 (the request's `seat_fee` last).
 storage parses unchanged: the dry run showed the data hash unchanged and only `seat_fee` (0) and
 `seat_fee_recipient` (none) appearing in the state. The fee starts at 0, so nothing changed for anyone on
 the day. Rollback was `upgrade-code-test/StripSeatFee` back to `e968bebe…`, deleted on 2026-12-10. The seat fee
-auction's rollback, `StripSeatAuction`, returns to this release.
+auction's rollback, `StripSeatAuction`, returned to this release and is deleted since that upgrade landed.
 
 ### Before sending
 

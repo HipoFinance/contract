@@ -30,9 +30,11 @@ import { Wallet } from '../wrappers/Wallet'
 import { buildBlockchainLibraries, exportLibCode } from '../wrappers/Librarian'
 
 // A deposit mints at the rate the pool will have once the rounds already lent out have booked their
-// agreed take: tokens = coins * total_tokens / (total_coins + P_net), where P is the sum of min_payment
+// pending take: tokens = coins * total_tokens / (total_coins + P_net), where P is the sum of each loan's k
 // over the loans of every round that still owes its reward, and P_net is P less the governance fee that
-// recover_stake_result will take from it. Deposits are refused while a round is distributing.
+// recover_stake_result will take from it. Deposits are refused while a round is distributing. Since the
+// deposit pricing (docs/specs/2026-12-12-deposit-price-from-recent-rewards.md) k is the round's pricing
+// rate on the loan and its top-up, never below its floor m; tests/DepositPricing.spec.ts covers it.
 
 const GOVERNANCE_FEE = 4096n // what the other specs run with
 const TEN_PERCENT = 6554n // 6554 / 65535 = 10.0008%
@@ -100,6 +102,7 @@ describe('Deposit Price', () => {
             governor: governor.address,
             proposedGovernor: null,
             governanceFee: opts.governanceFee ?? GOVERNANCE_FEE,
+            minRequestStake: 300000n,
             borrowerFee: 0n,
             rewardShare: 1799n,
             collectionCodes: Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell()).set(
@@ -157,8 +160,8 @@ describe('Deposit Price', () => {
 
     // `minPayment` is what the bid states to the code before this change; the new code takes the pool
     // floor from POOL_FLOOR_RATE instead, and ranks by `seatFee`, set in the same order. The collateral
-    // covers the pool floor and the seat fee scaled to the top-up (formula 6 of
-    // docs/specs/2026-12-09-seat-fee-auction.md), so that a lone loan still takes the whole pool.
+    // covers the pool floor, the seat fee and the fine; the top-up is share-only, so it needs no more
+    // (docs/specs/2026-12-12-leftover-top-up-share-only.md).
     interface Bid {
         name: string
         loan: string
@@ -177,6 +180,8 @@ describe('Deposit Price', () => {
         loans: Map<string, Address>
         borrowers: Map<string, SandboxContract<TreasuryContract>>
         staked: Map<string, Request>
+        // the round's pricing rate, read with the staked requests
+        rateP: bigint
     }
 
     // Starts a validation period now, so the next round can be bid on, and points the elector at it.
@@ -196,6 +201,7 @@ describe('Deposit Price', () => {
             loans: new Map(),
             borrowers: new Map(),
             staked: new Map(),
+            rateP: 0n,
         }
     }
 
@@ -246,6 +252,7 @@ describe('Deposit Price', () => {
 
     async function readStaked(round: Round) {
         const participation = await treasury.getParticipation(round.until)
+        round.rateP = (await treasury.getTreasuryState()).participations.get(round.until)?.rateP ?? 0n
         round.staked.clear()
         for (const [name, borrower] of round.borrowers) {
             const request = participation.staked?.get(idOf(borrower.address))
@@ -354,13 +361,22 @@ describe('Deposit Price', () => {
         return (await treasury.getTreasuryState()).participations.get(round)?.pendingTake
     }
 
-    // Σ min_payment over a participation's loans that are decided and not recovered, from the raw record.
+    // A loan's pending take k at the round's pricing rate: max(m', ceil(rate_p (L + A) (65535 - b) / (65535 10^9)))
+    const kOf = (rateP: bigint, r: Request) => {
+        const byRate = rateP * (r.loanAmount + r.accrueAmount) * (65535n - r.borrowerRewardShare)
+        const ceil = (byRate + 65535n * 1_000_000_000n - 1n) / (65535n * 1_000_000_000n)
+        return ceil > r.minPayment ? ceil : r.minPayment
+    }
+    const take = (round: Round, name: string) => kOf(round.rateP, must(round.staked.get(name)))
+
+    // Σ k over a participation's loans that are decided and not recovered, from the raw record.
     function agreed(p: Participation | undefined): bigint {
         let sum = 0n
-        for (const d of [p?.staked, p?.recovering]) for (const r of d?.values() ?? []) sum += r.minPayment
+        const rateP = p?.rateP ?? 0n
+        for (const d of [p?.staked, p?.recovering]) for (const r of d?.values() ?? []) sum += kOf(rateP, r)
         if (p?.accrued != null) {
             const accrued = p.accrued.beginParse().loadDictDirect(Dictionary.Keys.BigUint(256), requestDictionaryValue)
-            for (const r of accrued.values()) sum += r.minPayment
+            for (const r of accrued.values()) sum += kOf(rateP, r)
         }
         return sum
     }
@@ -380,7 +396,8 @@ describe('Deposit Price', () => {
         )
     }
 
-    // A lone 300000 loan against a 700000 pool: 400 as bid becomes ~933 on the whole stake.
+    // A lone 300000 loan against a 700000 pool: it takes a top-up, and its pool floor of 400 stays 400 (the
+    // top-up is share-only).
     const lone: Bid = { name: 'borrower', loan: '300000', minPayment: '400', seatFee: '4', collateral: '1100' }
 
     // ---------------------------------------------------------------------------------------------
@@ -411,8 +428,11 @@ describe('Deposit Price', () => {
         await stake(round, [lone])
         const request = must(round.staked.get('borrower'))
         expect(request.accrueAmount).toBeGreaterThan(0n)
-        const P = request.minPayment // the scaled, accrued min_payment
-        expect(P).toBeGreaterThan(toNano('900'))
+        // the pool floor on the loan stays 400 (the top-up is share-only), and the round prices the loan and
+        // its top-up at its pricing rate, k, above it
+        expect(request.minPayment).toBeBetween('400', '400.001')
+        const P = take(round, 'borrower')
+        expect(P).toBeGreaterThan(request.minPayment)
         expect(await pendingOf(round.until)).toEqual(P)
         const pNet = net(P, TEN_PERCENT)
         expect(await treasury.getPendingTake()).toEqual({ pendingTake: pNet, deciding: false })
@@ -426,26 +446,26 @@ describe('Deposit Price', () => {
         expect(d.tokens).toBeLessThan((d.coins * T) / C)
 
         await hold(round)
-        await credit(round, (r) => r.minPayment) // the take is the agreed minimum
+        await credit(round, (r) => r.minPayment) // the round pays only its floor, less than its k
         const before = await treasury.getTreasuryState()
         await finish(round)
         const after = await treasury.getTreasuryState()
-        // the round booked exactly P_net
-        expect(after.totalCoins - before.totalCoins).toEqual(pNet)
+        // the round booked B, its floor net of the fee, below the P_net the depositor paid for
+        const B = after.totalCoins - before.totalCoins
+        expect(B).toEqual(net(request.minPayment, TEN_PERCENT))
         expect(await treasury.getPendingTake()).toEqual({ pendingTake: 0n, deciding: false })
 
-        // the depositor keeps the value of the deposit, within 1 GRAM (in fact within a nano or two)
+        // the depositor's value is c (C + c + B) / (C + c + P_net): it paid the gap c (P_net - B) / (C + c + P_net)
+        // to the holders before it, who receive B and that gap
+        const gap = (d.coins * (pNet - B)) / (C + d.coins + pNet)
         const value = (d.tokens * after.totalCoins) / after.totalTokens
-        expect(value - d.coins).toBeLessThanOrEqual(toNano('1'))
-        expect(d.coins - value).toBeLessThanOrEqual(toNano('1'))
-        expect(value - d.coins).toBeBetween(-10n, 10n)
-        // and the holders before it receive all of P_net
+        expect(d.coins - value).toBeBetween(gap - 10n, gap + 10n)
         const holders = (T * after.totalCoins) / after.totalTokens
-        expect(holders - C).toBeBetween(pNet - 10n, pNet + 10n)
+        expect(holders - C).toBeBetween(B + gap - 10n, B + gap + 10n)
 
         // the deposit's value is paid out in full on an unstake
         const paid = await unstakeAll(honest)
-        expect(paid - d.coins).toBeBetween(-10n, 10n)
+        expect(d.coins - paid).toBeBetween(gap - 10n, gap + 10n)
     })
 
     it('should sum the pending take of several owing rounds, and drop each as it settles', async () => {
@@ -454,7 +474,7 @@ describe('Deposit Price', () => {
         await deposit(staker, toNano('700000'))
         const a = await openRound()
         await stake(a, [lone])
-        const pa = must(a.staked.get('borrower')).minPayment
+        const pa = take(a, 'borrower')
 
         // the next round, bid on while the first is still staked, an hour on
         await deposit(staker, toNano('700000'))
@@ -463,7 +483,7 @@ describe('Deposit Price', () => {
         expect(b.until).toBeGreaterThan(a.until)
         await stake(b, [{ name: 'second', loan: '300000', minPayment: '300', seatFee: '3', collateral: '1100' }])
         expect(await treasury.getParticipation(a.until)).toMatchObject({ state: ParticipationState.Staked })
-        const pb = must(b.staked.get('second')).minPayment
+        const pb = take(b, 'second')
         expect(pb).toBeGreaterThan(toNano('300'))
         expect(await pendingOf(a.until)).toEqual(pa)
         expect(await pendingOf(b.until)).toEqual(pb)
@@ -539,7 +559,7 @@ describe('Deposit Price', () => {
         // once the round is staked, deposits are taken again, at the price with its pending take
         expect((await treasury.getPendingTake()).deciding).toBe(false)
         const d = await deposit(depositor, toNano('1000'))
-        const P = must(round.staked.get('borrower')).minPayment + must(round.staked.get('other')).minPayment
+        const P = take(round, 'borrower') + take(round, 'other')
         expect(d.tokens).toEqual((d.coins * d.before.totalTokens) / (d.before.totalCoins + net(P, GOVERNANCE_FEE)))
     })
 
@@ -668,8 +688,8 @@ describe('Deposit Price', () => {
             if (step.value.inMessage?.info.dest?.toString() === treasury.address.toString()) await look()
         }
         await readStaked(round)
-        const m1 = must(round.staked.get('borrower')).minPayment
-        const m2 = must(round.staked.get('other')).minPayment
+        const m1 = take(round, 'borrower')
+        const m2 = take(round, 'other')
         expect(walk.map(([s, p]) => [s, p])).toEqual([
             [ParticipationState.Distributing, 0n], // participate: the round's amount is fixed, nothing decided
             [ParticipationState.Distributing, m1 + m2], // decide: both loans entered accrued
@@ -736,11 +756,12 @@ describe('Deposit Price', () => {
         const p = (await treasury.getTreasuryState()).participations.get(round.until)
         const kept = must(p?.staked?.get(idOf(must(round.borrowers.get('borrower')).address)))
         expect(p?.staked?.size).toEqual(1)
-        expect(must(decided)).toBeGreaterThan(kept.minPayment)
-        // the rejected loan's agreed take left with it, the staked one's stays
-        expect(p?.pendingTake).toEqual(kept.minPayment)
+        const k = kOf(must(p?.rateP), kept)
+        expect(must(decided)).toBeGreaterThan(k)
+        // the rejected loan's pending take left with it, the staked one's stays
+        expect(p?.pendingTake).toEqual(k)
         expect(await treasury.getPendingTake()).toEqual({
-            pendingTake: net(kept.minPayment, GOVERNANCE_FEE),
+            pendingTake: net(k, GOVERNANCE_FEE),
             deciding: false,
         })
     })
@@ -762,32 +783,35 @@ describe('Deposit Price', () => {
 
         const tripper = await account('tripper')
         const d = await deposit(tripper, toNano('1000000'))
-        const P = must(round.staked.get('borrower')).minPayment
+        const P = take(round, 'borrower')
+        const m = must(round.staked.get('borrower')).minPayment
         const beforeFinish = await treasury.getTreasuryState()
         await finish(round)
         const afterFinish = await treasury.getTreasuryState()
         const booked = afterFinish.totalCoins - beforeFinish.totalCoins
         const paid = await unstakeAll(tripper)
-        return { gain: paid - d.coins, c: d.coins, C: d.before.totalCoins, P, booked, tokens: d.tokens }
+        return { gain: paid - d.coins, c: d.coins, C: d.before.totalCoins, P, m, booked, tokens: d.tokens }
     }
 
-    it('should return the deposit on a round trip across a settlement at the agreed minimum', async () => {
+    it('should charge a round trip across a settlement that pays only its floor the gap to its k', async () => {
         const now = await roundTrip((r) => r.minPayment)
         const pNet = net(now.P, GOVERNANCE_FEE)
-        expect(now.booked).toEqual(pNet) // the take was the agreed minimum
-        // the depositor gets back what was deposited, to the rounding
-        expect(now.gain).toBeLessThanOrEqual(toNano('1'))
-        expect(now.gain).toBeBetween(-10n, 10n)
+        expect(now.booked).toEqual(net(now.m, GOVERNANCE_FEE)) // the take was the floor
+        expect(now.booked).toBeLessThan(pNet)
+        // the depositor gets back what was deposited less c (P_net - B) / (C + c + P_net), which the holders keep
+        const gap = (now.c * (pNet - now.booked)) / (now.C + now.c + pNet)
+        expect(now.gain).toBeBetween(-gap - 10n, -gap + 10n)
         console.info(
-            'round trip of 1M across a settlement at the agreed minimum (P_net %s GRAM): gain %s GRAM',
+            'round trip of 1M across a settlement at the floor (P_net %s GRAM): gain %s GRAM',
             (Number(pNet) / 1e9).toFixed(3),
             (Number(now.gain) / 1e9).toFixed(9),
         )
     })
 
     it('should share only the take above the agreed minimum on a round trip', async () => {
-        // a reward of three times the minimum: the pool takes 97.255% of it, about 2.9 times the minimum
-        const trip = await roundTrip((r) => r.minPayment * 3n)
+        // a reward of five times the floor: the pool takes 97.255% of it, about 4.9 times the floor, and about 2.4
+        // times the k the round was priced at (the loan with its top-up, at the floor rate grossed up plus 2%)
+        const trip = await roundTrip((r) => r.minPayment * 5n)
         const pNet = net(trip.P, GOVERNANCE_FEE)
         const E = trip.booked - pNet
         expect(E).toBeGreaterThan(pNet)
@@ -802,10 +826,10 @@ describe('Deposit Price', () => {
         const round = await openRound()
         await stake(round, [lone])
         await hold(round)
-        // the stake comes back short by half the collateral: the pool can take at most what is left of it,
-        // ~250, against an agreed ~933
+        // the stake comes back short by all but 250 of the collateral: the pool can take at most what is left
+        // of it, ~250, against an agreed ~400
         const request = must(round.staked.get('borrower'))
-        await credit(round, (r) => -r.stakeAmount / 2n)
+        await credit(round, (r) => -r.stakeAmount + toNano('250'))
 
         const depositor = await account('depositor')
         const d = await deposit(depositor, toNano('1000000'))

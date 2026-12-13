@@ -73,9 +73,13 @@ loan size limits, each with its own spec. No decisions are needed.
   request. Rates are per GRAM of it, so a rate is the round's reward per GRAM lent before the
   borrower's share, whatever share each loan was bid with.
 - **Measured loan**: a loan whose pool take came from its share of the reward, not from the
-  floor: at its recovery reward ≥ 0 and reward × (65535 − b) / 65535 > m′. A loan the elector
-  rejected or did not elect (reward 0), one whose fine ate its whole reward (reward < 0) and one
-  that paid only the floor are not measured loans. A loan fined less than its reward can still be
+  floor: at its recovery reward ≥ 0 and reward × (65535 − b) / 65535 > max(m′, 1 GRAM). A loan
+  the elector rejected or did not elect, one whose fine ate its whole reward (reward < 0) and one
+  that paid only the floor are not measured loans. The 1 GRAM is there because an unelected loan
+  does not come back at reward 0: the unspent part of the request fee's stake-path gas returns with
+  it, about +0.18 GRAM in the sandbox and always under the request fee (0.725 GRAM). With a pool
+  floor near 0 (below about 1,100 nanoGRAM per GRAM at L_min 680,000) m′ alone would let it count,
+  and two such rounds would halve the rate (owner, 2026-12-13, from the money audit). A loan fined less than its reward can still be
   one, and pulls the rate down by about its fine over its reward (one 2M loan fined 101 GRAM:
   about 8%), which the higher of two absorbs.
 - **Measured rate**: what a settled round's measured loans paid the pool per GRAM of their
@@ -332,8 +336,10 @@ down.
 - **No upgrade while a round is distributing.** A decide chain that straddles the upgrade
   would price part of a round with no ρ_p and part with one, and the leftover fix's room rule
   would change mid-chain. The bundled upgrade must refuse to land while any participation is `distributing`, as
-  the seat fee auction migrator's guard 0xa101 did. If the bundle has no migrator, the upgrade
-  procedure checks it before the last signature.
+  the seat fee auction migrator's guard 0xa101 did: the bundle ships a guard-only upgrade migrator
+  that throws while any participation is `distributing` and changes nothing else (owner,
+  2026-12-13), retired in the following release. A refused order is resent after the round leaves
+  `distributing`.
 - **The bundled upgrade.** The unlent leftover fix and the loan size limits may also append
   to `loan_config` or to the participation record. The three specs must agree on one append
   order before any of them is built.
@@ -360,7 +366,7 @@ down.
 
 ## Acceptance criteria
 
-All in `tests/DepositPricing.spec.ts` unless named.
+All in `tests/DepositPricing.spec.ts` (beside the older `DepositPrice.spec.ts`) unless named.
 
 - [ ] A deposit while a decided round owes pays k = max(m′, ceil(ρ_p × (L + A) × (65535 − b)
       / (65535 × 10^9))) per loan, checked against `get_pending_take` and the minted tokens,
@@ -387,7 +393,7 @@ All in `tests/DepositPricing.spec.ts` unless named.
       messages of a multi-message round leave every loan of that round at the same ρ_p, and its
       `pending_take` returns to 0 after the last recovery.
 - [ ] Every round's `pending_take` returns to 0 after its last loan recovers, with and without
-      top-up (also `tests/Treasury.spec.ts`).
+      top-up (also `tests/Getters.spec.ts`).
 - [ ] A participation record and a `loan_config` packed by the live code (7cc86109 layout) read
       as ρ_p = W = G = 0, ρ = 0, μ = 1311, measure over the loans that recover after the
       upgrade (none measured: no update), and settle without throwing (a fixture from the live
@@ -408,13 +414,29 @@ All in `tests/DepositPricing.spec.ts` unless named.
 - [ ] A rate set by hand is used by the next round to open, does not change the ρ_p of a round
       already open, is shifted into ρ_prev by the next settlement, and is the base of that
       settlement's cap.
-- [ ] An R_r below R_s gives ρ_new = 0, and the caps hold at their limits, without a throw.
-- [ ] `get_treasury_state` returns 38 values with ρ_last, ρ_prev and μ at the end, and the
-      wrapper parses the longer participation records (`tests/Treasury.spec.ts`,
-      `wrappers/Treasury.ts`).
-- [ ] The bundled upgrade refuses to land while a participation is `distributing` (the
-      upgrade's own test, in the bundle's spec).
+- [ ] The caps hold at their limits (ρ_cap, 2^24 − 1) without a throw, and a round with W = 0
+      leaves the rates unchanged.
+- [ ] `get_treasury_state` returns 39 values with ρ_last, ρ_prev and μ at indices 35–37 (f_g at
+      38, leftover spec), and the wrapper parses the longer participation records
+      (`tests/Getters.spec.ts`, `wrappers/Treasury.ts`).
+- [ ] The guard-only upgrade migrator refuses the upgrade while a participation is `distributing`
+      and lands it otherwise with storage unchanged (`tests/TreasuryMigration.spec.ts`).
 - [ ] `MaxGas.spec.ts` and `MinGas.spec.ts` stay green, and `npm run check` passes.
+
+## Operating rule: the pool floor bounds the price (owner, 2026-12-13)
+
+The money audit found that the measured rate can be pushed down on purpose: a small gift to an
+unelected loan's contract, or a pre-funded rejected bid of one's own, lifts its share past
+max(m′, 1 GRAM) and makes it a measured loan. The gift needed is about m′ × 65535 / (65535 − b),
+which goes to the pool, and ρ_p never falls below the grossed floor rate, so the worst case is the
+floor-only pricing of before this change. At the floor 585,938 that is about 412 GRAM per 680,000
+GRAM loan. At a floor near 0 it costs 1 to 3 GRAM and can halve the price for two or three rounds
+(about 640 GRAM per round to a timed 10M depositor, against about 210 GRAM of cost). The owner
+accepted this with a rule instead of code: **the governor never sets the pool floor rate near 0**;
+the floor is what bounds manipulation of the deposit price. A plan to set it to 0 first adds a bar
+that scales with the expected take (a loan is measured only when its share passes half of
+ceil(ρ_p × w / 10^9)); that bar was declined for now because a sudden halving of real rewards would
+leave no loan measured and hold the rate high until the governor reseeds it.
 
 ## Out of scope
 

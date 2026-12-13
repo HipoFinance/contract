@@ -60,7 +60,9 @@ export enum ParticipationState {
 export interface Request {
     /**
      * What the loan owes the pool at least. Since the seat fee auction it is the pool floor rate applied to
-     * the loan (rounded up), and once decided scaled to loan + accrue; before it, the borrower's bid.
+     * the loan (rounded up); before it, the borrower's bid. A top-up leaves it as it is (the top-up is
+     * share-only), and a tail fill stores ceil(m * L' / L). A loan decided before the share-only top-up
+     * stored it scaled to loan + accrue.
      */
     minPayment: bigint
     /** Out of 65535. A bid made on the old 0-255 scale is exactly this value divided by 257. */
@@ -77,8 +79,9 @@ export interface Request {
     maxStake?: bigint
     /**
      * The seat fee charged once if the loan is staked. Since the seat fee auction it is the borrower's bid
-     * for `loanAmount`, and once decided scaled to loan + accrue
-     * (docs/specs/2026-12-09-seat-fee-auction.md); before it, the flat fee snapshotted from the config.
+     * for `loanAmount` (docs/specs/2026-12-09-seat-fee-auction.md); before it, the flat fee snapshotted from
+     * the config. A top-up leaves it as it is, a tail fill stores floor(F * L' / L), and a loan decided
+     * before the share-only top-up stored it scaled to loan + accrue.
      * Absent on a request packed before the field existed, which the treasury reads as no fee; leave it
      * out here to build such a request. See docs/specs/2026-12-01-seat-fee.md.
      */
@@ -91,7 +94,7 @@ export interface LoanRequest {
     found: boolean
     /** The participation state the request is conceptually in. Meaningless unless `found`. */
     stage: ParticipationState
-    /** The pool floor of the loan: m while it stands, m' once decided (see `Request.minPayment`). */
+    /** The pool floor of the loan: m, or m' for a tail fill (see `Request.minPayment`). */
     minPayment: bigint
     /** Out of 65535. */
     borrowerRewardShare: bigint
@@ -103,7 +106,7 @@ export interface LoanRequest {
     /** The borrower's cap on loan + accrue + collateral, 0n for none. */
     maxStake: bigint
     /**
-     * The seat fee of the request: the bid F while it stands, F' once decided (see `Request.seatFee`). 0n
+     * The seat fee of the request: the bid F, or F' for a tail fill (see `Request.seatFee`). 0n
      * for a request stored before the seat fee release.
      */
     seatFee: bigint
@@ -143,13 +146,22 @@ export interface Participation {
     stakeHeldFor?: bigint
     stakeHeldUntil?: bigint
     /**
-     * The min_payment of this round's loans that are decided but not yet recovered: 0 while open, plus
-     * each loan's min_payment as it enters accrued, minus it as the loan is recovered. The last field of
-     * the record; absent (undefined) on a record stored before the field existed. Written as 0 when left
+     * What this round's loans that are decided but not yet recovered are counted as paying the pool: 0
+     * while open, plus each loan's pending take k as it enters accrued (the deposit pricing's k, never
+     * below its min_payment), minus it as the loan is recovered. Absent (undefined) on a record stored before the field existed. Written as 0 when left
      * out. `get_participation` does not return it; read it from the participations dict, and the pool's
      * sum from `getPendingTake`.
      */
     pendingTake?: bigint
+    /**
+     * The deposit pricing's tail (docs/specs/2026-12-12-deposit-price-from-recent-rewards.md), after
+     * `pendingTake`: `rateP` (uint24), `weightW` and `gainG` (coins). Absent (undefined) on a record
+     * stored before the tail existed, and left out of the cell unless one of the three is set, so a
+     * live-layout record stays byte-exact; the contract reads an absent tail as 0, 0, 0.
+     */
+    rateP?: bigint
+    weightW?: bigint
+    gainG?: bigint
 }
 
 /** What `getPendingTake` returns: what a deposit is priced with, and whether deposits are refused now. */
@@ -220,10 +232,11 @@ export interface TreasuryConfig {
     midRate: bigint
     midRound: bigint
     /**
-     * The auction floors, all governor-set by `set_auction_floors` and 0 for off: `request_loan`
-     * refuses a bid whose efficiency (the first part of the sort key) is below `minEfficiency`, or whose
-     * loan + collateral is below `minRequestStake`, and raises a non-zero `max_stake` below
-     * `stakeCapFloor` to it. The two stakes are in WHOLE GRAM, not nanoGRAM. Appended to
+     * The auction floors, governor-set and 0 for off. `minRequestStake` is, since the loan size limits
+     * (docs/specs/2026-12-12-loan-size-limits.md), the minimum LOAN L_min in WHOLE GRAM: `request_loan_v2`
+     * refuses a bid whose `loan_amount` is below it, and the stake ceiling T (loan + collateral) is derived
+     * from it and config 17. `stakeCapFloor` is retired: the setter requires 0 and nothing reads it (the
+     * getter shows the stored bits, 2,500,000 on a live treasury until the first setter call). Appended to
      * `get_treasury_state`; see `docs/specs/2026-09-28-auction-floors-and-forced-accrual.md`.
      */
     minEfficiency?: bigint
@@ -246,6 +259,19 @@ export interface TreasuryConfig {
      */
     minSeatRate?: bigint
     poolFloorRate?: bigint
+    /**
+     * The deposit pricing's settings (docs/specs/2026-12-12-*), appended to `get_treasury_state` at
+     * indices 35-38. `rateLast` and `ratePrev` are uint24 rates in nanoGRAM per GRAM lent, `margin` is
+     * uint16 out of 65535 (1311, 2%, when absent from storage), `assumedFine` is uint32. In storage they
+     * are optional blocks after the seat fee recipient: [rateLast, ratePrev, margin] then
+     * [assumedFine]. In a config they are written only when set and not negative, so a live-layout
+     * fixture stays byte-exact (setting `assumedFine` writes the first block too). Read from a treasury
+     * that predates them (35 values), all four are -1.
+     */
+    rateLast?: bigint
+    ratePrev?: bigint
+    margin?: bigint
+    assumedFine?: bigint
 }
 
 /** `get_treasury_state`'s tuple: the stored fields, and the instant-mint slot it keeps for positional readers. */
@@ -291,6 +317,19 @@ export function treasuryConfigToCell(config: TreasuryConfig): Cell {
         loanConfig.storeCoins(config.minSeatRate).storeAddress(config.seatFeeRecipient ?? null)
     } else if (config.seatFee !== undefined && config.seatFee >= 0n) {
         loanConfig.storeCoins(config.seatFee).storeAddress(config.seatFeeRecipient ?? null)
+    }
+    // the deposit pricing blocks, only when set: -1 is what getTreasuryState reads from a treasury
+    // that predates them
+    const isSet = (v: bigint | undefined): v is bigint => v !== undefined && v >= 0n
+    const assumedFine = isSet(config.assumedFine) ? config.assumedFine : undefined
+    if (assumedFine !== undefined || isSet(config.rateLast) || isSet(config.ratePrev) || isSet(config.margin)) {
+        loanConfig
+            .storeUint(isSet(config.rateLast) ? config.rateLast : 0n, 24)
+            .storeUint(isSet(config.ratePrev) ? config.ratePrev : 0n, 24)
+            .storeUint(isSet(config.margin) ? config.margin : 1311n, 16)
+    }
+    if (assumedFine !== undefined) {
+        loanConfig.storeUint(assumedFine, 32)
     }
     loanConfig.storeRef(beginCell().storeDictDirect(config.loanCodes))
     return beginCell()
@@ -383,6 +422,12 @@ export const participationDictionaryValue: DictionaryValue<Participation> = {
             .storeUint(src.stakeHeldFor ?? 0, 32)
             .storeUint(src.stakeHeldUntil ?? 0, 32)
             .storeCoins(src.pendingTake ?? 0)
+        if (src.rateP !== undefined || src.weightW !== undefined || src.gainG !== undefined) {
+            builder
+                .storeUint(src.rateP ?? 0, 24)
+                .storeCoins(src.weightW ?? 0)
+                .storeCoins(src.gainG ?? 0)
+        }
     },
     parse: function (src: Slice): Participation {
         const participation: Participation = {
@@ -403,6 +448,11 @@ export const participationDictionaryValue: DictionaryValue<Participation> = {
             stakeHeldUntil: src.loadUintBig(32),
         }
         participation.pendingTake = src.loadCoins()
+        if (src.remainingBits > 0) {
+            participation.rateP = src.loadUintBig(24)
+            participation.weightW = src.loadCoins()
+            participation.gainG = src.loadCoins()
+        }
         return participation
     },
 }
@@ -578,7 +628,9 @@ export class Treasury implements Contract {
      * minimum seat rate (`getTreasuryState().minSeatRate`, nanoGRAM per GRAM) times the loan, or the bid is
      * refused with exit 114, and below 1/256 per GRAM. Collateral (`value` less the request fee) must cover
      * the pool floor (`poolFloorRate` times the loan, rounded up), the burn floor, the seat fee and the max
-     * punishment of loan + collateral; more collateral lets the loan take more of the leftover top-up.
+     * punishment of loan + collateral. The loan must be at least the minimum loan and loan + collateral at most
+     * the stake ceiling T, and the signed max_factor at least config 17's (docs/specs/2026-12-12-loan-size-limits.md).
+     * The top-up is share-only: it adds no floor or seat fee and needs no extra collateral.
      */
     async sendRequestLoanV2(
         provider: ContractProvider,
@@ -774,6 +826,67 @@ export class Treasury implements Contract {
         })
     }
 
+    async sendSetAssumedFine(
+        provider: ContractProvider,
+        via: Sender,
+        opts: {
+            value: bigint | string
+            bounce?: boolean
+            sendMode?: SendMode
+            queryId?: bigint
+            finePart: bigint
+        },
+    ) {
+        await this.sendMessage(provider, via, {
+            value: opts.value,
+            bounce: opts.bounce,
+            sendMode: opts.sendMode,
+            body: beginCell()
+                .storeUint(op.setAssumedFine, 32)
+                .storeUint(opts.queryId ?? 0, 64)
+                .storeUint(opts.finePart, 32)
+                .endCell(),
+        })
+    }
+
+    /**
+     * The deposit pricing's margin (out of 65535, at most 6554), its two rates (uint24, nanoGRAM per GRAM of
+     * weighted lent amount), or both. A part left out (undefined) keeps its stored value; the rates go
+     * together. See docs/specs/2026-12-12-deposit-price-from-recent-rewards.md, Decision 5.
+     */
+    async sendSetDepositPricing(
+        provider: ContractProvider,
+        via: Sender,
+        opts: {
+            value: bigint | string
+            bounce?: boolean
+            sendMode?: SendMode
+            queryId?: bigint
+            margin?: bigint
+            rates?: { rateLast: bigint; ratePrev: bigint }
+        },
+    ) {
+        const body = beginCell()
+            .storeUint(op.setDepositPricing, 32)
+            .storeUint(opts.queryId ?? 0, 64)
+        if (opts.margin !== undefined) {
+            body.storeBit(1).storeUint(opts.margin, 16)
+        } else {
+            body.storeBit(0)
+        }
+        if (opts.rates !== undefined) {
+            body.storeBit(1).storeUint(opts.rates.rateLast, 24).storeUint(opts.rates.ratePrev, 24)
+        } else {
+            body.storeBit(0)
+        }
+        await this.sendMessage(provider, via, {
+            value: opts.value,
+            bounce: opts.bounce,
+            sendMode: opts.sendMode,
+            body: body.endCell(),
+        })
+    }
+
     async sendSetRewardShare(
         provider: ContractProvider,
         via: Sender,
@@ -800,7 +913,7 @@ export class Treasury implements Contract {
     /**
      * The retired `set_auction_floors`, for a treasury before the seat fee auction (refused with invalid_op
      * since; use `sendSetAuctionFloorsV2`). Sets the three auction floors at once. `minRequestStake` and `stakeCapFloor` are in WHOLE GRAM;
-     * a non-zero `stakeCapFloor` below `minRequestStake` is refused. 0 turns a floor off.
+     * a non-zero `stakeCapFloor` below `minRequestStake` was refused. 0 turns a floor off.
      */
     async sendSetAuctionFloors(
         provider: ContractProvider,
@@ -860,9 +973,11 @@ export class Treasury implements Contract {
     }
 
     /**
-     * Sets the pool floor rate (nanoGRAM per GRAM lent) and the two stake floors (WHOLE GRAM) at once. The
-     * pool floor rate changes only in the fee-change window (exit 113 outside); the stake floors at any
-     * time. A non-zero `stakeCapFloor` below `minRequestStake` is refused.
+     * Sets the pool floor rate (nanoGRAM per GRAM lent), the minimum loan (`minRequestStake`, WHOLE GRAM)
+     * and the retired `stakeCapFloor` at once. The pool floor rate changes only in the fee-change window
+     * (exit 113 outside); the minimum loan at any time. `stakeCapFloor` must be 0 (the contract refuses
+     * anything else), `minRequestStake` must be above 0, and the stake ceiling it gives must be at least
+     * config 17's `min_stake` plus 1 GRAM. See docs/specs/2026-12-12-loan-size-limits.md.
      */
     async sendSetAuctionFloorsV2(
         provider: ContractProvider,
@@ -1465,6 +1580,13 @@ export class Treasury implements Contract {
             // and the dry run both read the OLD contract before it.
             minSeatRate: stack.remaining > 0 ? stack.readBigNumber() : -1n,
             poolFloorRate: stack.remaining > 0 ? stack.readBigNumber() : -1n,
+            // Appended by the deposit pricing bundle (indices 35-38). A treasury that has not been
+            // upgraded yet returns 35 values, and these read -1 -- ABSENT. Delete the branch once
+            // mainnet is upgraded: showState and the dry run both read the OLD contract before it.
+            rateLast: stack.remaining > 0 ? stack.readBigNumber() : -1n,
+            ratePrev: stack.remaining > 0 ? stack.readBigNumber() : -1n,
+            margin: stack.remaining > 0 ? stack.readBigNumber() : -1n,
+            assumedFine: stack.remaining > 0 ? stack.readBigNumber() : -1n,
         }
     }
 

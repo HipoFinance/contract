@@ -16,6 +16,51 @@ This file starts at **2026-07-16**. Earlier history is in the git log.
 
 ---
 
+## Unreleased: loan size limits, share-only top-up, deposit pricing from recent rewards
+
+**Not deployed** · Migrator `upgrade-code-test/GuardNotDistributing`, rollback `StripBundle202612` · Specs
+[`2026-12-12-loan-size-limits.md`](docs/specs/2026-12-12-loan-size-limits.md),
+[`2026-12-12-leftover-top-up-share-only.md`](docs/specs/2026-12-12-leftover-top-up-share-only.md) and
+[`2026-12-12-deposit-price-from-recent-rewards.md`](docs/specs/2026-12-12-deposit-price-from-recent-rewards.md)
+
+One upgrade for three fixes. A report on 2026-12-11 showed that a bid has no upper bound: up to 100 decoy
+bids larger than the pool can lend evict every real bid and the round lends nothing. The seat fee auction
+also left most of a round's leftover idle, and deposits were priced from a floor that sits below what the
+network pays, which let a timed deposit take part of a reward.
+
+- **Loan size limits.** The governor sets one number, the minimum loan, and the stake ceiling follows from
+  it and network config 17 (4.5 times the minimum on mainnet). A bid must ask for at least the minimum,
+  stay under the ceiling and sign config 17's `max_factor`. A small `max_stake` is raised to the ceiling.
+  The slot of `stake_cap_floor` is retired, and the floors setter requires 0 there. The start is 680,000
+  GRAM, the value already stored.
+- **A tail fill.** Bids are lent whole in rank order. The first that does not fit gets what is left of the
+  round if that is at least the minimum, with its pool floor and seat fee scaled to match. This closes the
+  decoy attack: decoys must fit, so they must pay.
+- **The top-up is share-only.** It owes no pool floor and no seat fee, so collateral that covers a loan
+  covers any top-up and the leftover is lent. A top-up is at most the loan and never passes the ceiling.
+  A new governor setting, the assumed fine part (`set_assumed_fine`, the halter may only raise it), sizes
+  top-ups against a proportional fine if the network ever adopts one.
+- **Deposits are priced from recent rewards.** The treasury keeps what the last two settled rounds paid
+  per GRAM lent, fixes a pricing rate when a round opens for lending (the higher of the two, the pool
+  floor and a margin, 2% to start), and uses it for the round's pending take. `set_deposit_pricing` sets
+  the margin or the rates, and `scripts/setDepositPricing.ts` guards the rates against a typo.
+- **The upgrade is one batch.** Upgrade, `set_assumed_fine(2^32 − 1)` for the upgrade round and
+  `set_deposit_pricing`. `set_auction_floors_v2(585938, 680000, 0)` follows in a second order once the
+  new code is confirmed, since the old code would read its 0 as no cap floor if the upgrade were refused.
+  The governor resets the assumed fine to 0 once the upgrade round has left `distributing`. The guard migrator refuses while a
+  round is `distributing`. The rollback to `7cc86109` needs `StripBundle202612`; without it the live code
+  cannot parse the new storage.
+- **Getters append.** `get_treasury_state` returns 39 values, the new ones at indices 35 to 38 (the two
+  rates, the margin, the assumed fine), and its participation records gain a tail. Index 29 now means the
+  minimum loan.
+- **Declined:** a partial fill with a cap and an idle remainder (`2026-12-12-oversized-bid-partial-fill.md`,
+  superseded), a separate maximum number for the governor, and a time lock on the setter.
+- **Accepted, left open:** up to one minimum loan (680,000 GRAM) can idle in a round when what is left
+  after the last whole loan is under the minimum and no winner has room. A borrower can arrange it on
+  purpose; the live code has the same remainder, and the per-round reports watch for it.
+
+---
+
 ## Unreleased: the seat fee auction
 
 **Not deployed** · Migrator `upgrade-code-test/SeatAuction`, rollback `StripSeatAuction` · Spec

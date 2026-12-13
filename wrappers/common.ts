@@ -79,6 +79,8 @@ export const op = {
     /** Retired with the seat fee auction: the treasury refuses it with invalid_op. */
     setSeatFee: 0x13d0fae9,
     setSeatRate: 0x2e17c4b1,
+    setAssumedFine: 0xe1438da8,
+    setDepositPricing: 0x6046542a,
     participateInElection: 0x574a297b,
     decideLoanRequests: 0x6a31d344,
     processLoanRequests: 0x071d07cc,

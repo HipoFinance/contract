@@ -9,17 +9,15 @@ import { join } from 'path'
 // Set this to the name of a migrator under wrappers/upgrade-code-test/ to run a one-off storage
 // migration as part of this upgrade, or leave it null for an ordinary upgrade.
 //
+// This release (the December 2026 bundle) carries the guard-only migrator: it rewrites nothing and
+// refuses the upgrade (0xa101) while a participation is distributing. For a rollback to 7cc86109 use
+// 'upgrade-code-test/StripBundle202612' instead.
+//
 // The migrator is NOT deployed. It rides inside the upgrade message and the treasury executes it once,
 // in the same transaction, before checking that the migrated storage still parses and still names the
 // same governor. It is code, not data: it runs with the treasury's full authority. Read it before you
 // sign, and read scripts/upgrade_treasury.md.
-const migratorName: string | null = null // null for an upgrade without a migration
-
-// The migrators that carry the time guard, and the guard's two numbers: auction::base_close_before
-// (4 hours) and the margin the migrators keep before it (1 hour), in seconds.
-const seatAuctionMigrators = ['SeatAuction', 'StripSeatAuction']
-const auctionBaseCloseBefore = 14400n
-const seatAuctionGuardMargin = 3600n
+const migratorName: string | null = 'upgrade-code-test/GuardNotDistributing' // null for an upgrade without a migration
 
 // The config contract. Its data holds the blockchain config dictionary as its first ref, which is what
 // the dry run needs: the migrators read config 15 and 34, and the built-in sandbox config is long past.
@@ -96,43 +94,6 @@ export async function run(provider: NetworkProvider) {
     }
     const liveState = await treasury.getTreasuryState()
 
-    // The seat auction migrators refuse to run (exit 0xa102) from one hour before the base close of the
-    // next round's bidding, which is participate_since - 4 h - 1 h of the round get_times names as next.
-    // A multisig can execute whenever its last signer signs, so this is the time everyone must sign by.
-    // migratorName is a compile path such as 'upgrade-code-test/SeatAuction', so match its last part.
-    if (migrator != null && seatAuctionMigrators.includes(migrator.name.split('/').pop() ?? '')) {
-        const times = await treasury.getTimes()
-        const deadline = times.participateSince - auctionBaseCloseBefore - seatAuctionGuardMargin
-        const now = BigInt(Math.floor(Date.now() / 1000))
-        const at = (t: bigint) => new Date(Number(t) * 1000).toISOString().replace('.000Z', ' UTC')
-        console.info()
-        console.info(
-            'Migrator time guard:    must execute before %s (participate_since %s less 4 h less 1 h)',
-            c.cyan(at(deadline)),
-            at(times.participateSince),
-        )
-        if (now < deadline) {
-            console.info(
-                '                        %s',
-                c.green(`open, ${((deadline - now) / 60n).toString()} minutes left`),
-            )
-            console.info(
-                '                        if it closes first, the next window opens at %s, when that round starts',
-                at(times.nextRoundSince),
-            )
-        } else {
-            console.info(
-                '                        %s',
-                c.redBold('CLOSED: the migrator would revert (0xa102).'),
-            )
-            // When the round starts, config 34 moves on and get_times names the round after it as next.
-            console.info(
-                '                        opens again at %s, when the next round starts and get_times names a new next round',
-                c.cyan(at(times.nextRoundSince)),
-            )
-        }
-    }
-
     // The excess goes to the governor read here, so the governor must still be the sender when the
     // message lands. A pending proposal could be accepted in between, by an order run just before this
     // one, and the excess would then go to the governor it replaced. Finish or cancel a handover first.
@@ -204,9 +165,7 @@ export async function run(provider: NetworkProvider) {
         return
     }
 
-    // 1 GRAM, the value the dry run rehearses with. The seat auction migrator used 309,370 gas for 100
-    // refunds (tests/SeatAuctionUpgrade.spec.ts), and it refuses more than 250; the refunds' forward fees
-    // come from the balance, not from this value. What is left after the transaction's gas comes back: upgrade_data sends gas_excess with send::remaining_value to the
+    // 1 GRAM, the value the dry run rehearses with. What is left after the transaction's gas comes back: upgrade_data sends gas_excess with send::remaining_value to the
     // return address. That address is the governor, named here and not left to sendUpgradeCode's
     // default of the sender's own address: a multisig sender has none, so the default stored addr_none,
     // upgrade_data's send to it was dropped under send::ignore_errors, and the 2026-11-28 upgrade left
@@ -243,7 +202,7 @@ function printMigratorSource(name: string) {
     console.info()
 }
 
-// 'upgrade-code-test/SeatAuction' -> wrappers/upgrade-code-test/seat_auction.fc
+// 'upgrade-code-test/OnlyUpgrade' -> wrappers/upgrade-code-test/only_upgrade.fc
 function migratorSourcePath(name: string): string {
     const cut = name.lastIndexOf('/')
     const dir = cut === -1 ? '' : name.slice(0, cut)

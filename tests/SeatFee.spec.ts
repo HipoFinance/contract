@@ -94,6 +94,7 @@ describe('Seat Fee', () => {
                     governor: governor.address,
                     proposedGovernor: null,
                     governanceFee,
+                    minRequestStake: 300000n,
                     borrowerFee: 32767n,
                     rewardShare: 1799n,
                     collectionCodes: Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell()).set(
@@ -349,7 +350,7 @@ describe('Seat Fee', () => {
         await treasury.sendSetAuctionFloorsV2(governor.getSender(), {
             value: '0.1',
             poolFloorRate: 166667n,
-            minRequestStake: 0n,
+            minRequestStake: 300000n,
             stakeCapFloor: 0n,
         })
         await treasury.sendSetGovernanceFee(governor.getSender(), { value: '0.1', newGovernanceFee: 10n })
@@ -365,11 +366,11 @@ describe('Seat Fee', () => {
     })
 
     it('should charge exactly the fee, after the pool and the burner, which are unchanged', async () => {
-        // no extra collateral: neither loan has room for a top-up, so F' = F and the two runs lend the same
+        // the top-up is share-only, so the seat fee stays F and the two runs lend the same
         const without = await runRound(await makeEnv(), { reward: '400' })
         const withFee = await runRound(env, { seatFee: toNano('16'), reward: '400' })
-        expect(without.staked?.accrueAmount).toEqual(0n)
-        expect(withFee.staked?.accrueAmount).toEqual(0n)
+        const accrued = (withFee.staked?.accrueAmount ?? 0n) - (without.staked?.accrueAmount ?? 0n)
+        expect(accrued > 0n ? accrued : -accrued).toBeLessThan(1000n)
         expect(withFee.staked?.seatFee).toEqual(toNano('16'))
 
         expect(withFee.seat).toEqual(toNano('16'))
@@ -392,12 +393,12 @@ describe('Seat Fee', () => {
         near(withFee.loanResult, without.loanResult)
     })
 
-    it('should charge F scaled to the top-up when the loan accrues', async () => {
+    it('should charge F as bid when the loan accrues: the top-up is share-only', async () => {
         const round = await runRound(env, { seatFee: toNano('16'), reward: '400', extra: '100' })
         const staked = round.staked
         if (staked == null) throw new Error('not staked')
         expect(staked.accrueAmount).toBeGreaterThan(0n)
-        expect(staked.seatFee).toEqual((toNano('16') * (staked.loanAmount + staked.accrueAmount)) / staked.loanAmount)
+        expect(staked.seatFee).toEqual(toNano('16'))
         expect(round.seat).toEqual(staked.seatFee)
     })
 
@@ -540,19 +541,19 @@ describe('Seat Fee', () => {
     })
 
     it('should charge a punished loan after the punishment, the pool and the burn floor, clamped to what is left', async () => {
-        // Collateral 101 + 50.0001 + 1 + 16 + 100 = 268.0001. The 100 extra leaves room for a top-up of
-        // about 300000 * 100 / 66 GRAM, more than the 400000 the pool has left, so the loan takes 400000:
-        // m scales to about 116.7 and F to about 37.3. A punishment of 100 leaves about 168: the pool takes
-        // about 116.7, the burn floor 1, and the whole F' of 37.3 fits.
+        // Collateral 101 + 50.0001 + 1 + 16 + 100 = 268.0001. The loan takes a top-up, which leaves m at
+        // 50.0001 and F at 16 (share-only). A punishment of 100 leaves about 168: the pool takes about 50,
+        // the burn floor 1, and the whole F of 16 fits.
         const full = await runRound(env, { seatFee: toNano('16'), extra: '100', punishment: '100' })
-        expect(full.staked?.seatFee).toBeGreaterThan(toNano('37'))
+        expect(full.staked?.accrueAmount).toBeGreaterThan(0n)
+        expect(full.staked?.seatFee).toEqual(toNano('16'))
         expect(full.seat).toEqual(full.staked?.seatFee)
         expect(full.result.transactions).not.toHaveTransaction({ success: false, to: env.treasury.address })
 
-        // a punishment of 140 leaves about 11.2 after the pool and the burn (the harness's elector returns
+        // a punishment of 206 leaves about 11.85 after the pool and the burn (the harness's elector returns
         // about 0.85 above the credit): the fee takes the rest
         const e = await makeEnv()
-        const clamped = await runRound(e, { seatFee: toNano('16'), extra: '100', punishment: '140' })
+        const clamped = await runRound(e, { seatFee: toNano('16'), extra: '100', punishment: '206' })
         expect(clamped.seat).toBeGreaterThan(toNano('10'))
         expect(clamped.seat).toBeLessThan(toNano('12'))
         expect(clamped.loanResult).toEqual(0n)
@@ -561,7 +562,8 @@ describe('Seat Fee', () => {
     })
 
     it('should settle with no fee and no throw when a punishment leaves less than the pool floor', async () => {
-        const round = await runRound(env, { seatFee: toNano('16'), extra: '100', punishment: '200' })
+        // a punishment of 230 leaves about 38.85, under the pool floor of about 50
+        const round = await runRound(env, { seatFee: toNano('16'), extra: '100', punishment: '230' })
         expect(round.seat).toEqual(0n)
         expect(round.loanResult).toEqual(0n)
         expect(round.result.transactions).not.toHaveTransaction({ success: false, to: env.treasury.address })

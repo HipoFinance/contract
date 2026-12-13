@@ -100,6 +100,7 @@ describe('Loan', () => {
                     governor: governor.address,
                     proposedGovernor: null,
                     governanceFee: 4096n,
+                    minRequestStake: 300000n,
                     borrowerFee: 0n,
                     // 40%, which is what every bid in this file asked for before the share became the
                     // protocol's. Kept so the settlement figures these tests assert stay the ones they
@@ -868,8 +869,8 @@ describe('Loan', () => {
             from: treasury.address,
             to: borrower2.address,
             // no pool floor is set, so the pool takes its share of the reward (~59.86); the seat fee of 6,
-            // scaled for the accrual to ~7, goes to take_profit, as no recipient is set
-            value: between('193.9', '194'),
+            // which the share-only top-up leaves as it is, goes to take_profit, as no recipient is set
+            value: between('194.9', '195'),
             body: bodyOp(op.loanResult),
             success: true,
             outMessagesCount: 0,
@@ -877,17 +878,17 @@ describe('Loan', () => {
         expect(result.transactions).toHaveTransaction({
             from: treasury.address,
             to: borrower3.address,
-            value: between('202.7', '202.8'), // 171 + 100 - ~59.86 - 7 * 350000 / 300000 - fees
+            value: between('203.8', '204'), // 171 + 100 - ~59.86 - 7 - fees
             body: bodyOp(op.loanResult),
             success: true,
             outMessagesCount: 0,
         })
         // the governance fee on the pool's ~59.86 (~3.74) and the remainder of recover_stake_fee, plus
-        // each loan's scaled seat fee (~7 and ~8.17), which has no recipient to go to
+        // each loan's seat fee (6 and 7), which has no recipient to go to
         expect(result.transactions).toHaveTransaction({
             from: treasury.address,
             to: governor.address,
-            value: between('11', '11.1'),
+            value: between('10', '10.1'),
             body: bodyOp(op.takeProfit),
             success: true,
             outMessagesCount: 0,
@@ -895,7 +896,7 @@ describe('Loan', () => {
         expect(result.transactions).toHaveTransaction({
             from: treasury.address,
             to: governor.address,
-            value: between('12.1', '12.2'),
+            value: between('11', '11.1'),
             body: bodyOp(op.takeProfit),
             success: true,
             outMessagesCount: 0,
@@ -930,7 +931,9 @@ describe('Loan', () => {
         expect(treasuryState.totalBorrowersStake).toBeGramValue('0')
         expect(treasuryState.totalRequestFees).toBeGramValue('0') // released with the requests
         expect(treasuryState.previousRate).toBe(1_000_000_000n)
-        expect(treasuryState.currentRate).toBe(1_000_160_481n)
+        // 1 nanoGRAM above the 7cc86109 figure: the treasury pays its own gas, and the bundle's longer
+        // loan_config and participation records cost a little more of it.
+        expect(treasuryState.currentRate).toBe(1_000_160_482n)
 
         accumulateFees(result.transactions)
     })
@@ -1159,6 +1162,13 @@ describe('Loan', () => {
         })
         expect(result.transactions).toHaveLength(1)
 
+        // An external message's gas before accept_message is capped by the balance as well as by the
+        // 10,000 credit. At the 0.001 GRAM this test starts from, the rejection path no longer fits
+        // since the records grew, and it would fail out of gas (-14) instead of with its own code.
+        // Mainnet's balance never caps it; the margin under the credit is checked in MaxGas.
+        const treasuryContract = await blockchain.getContract(treasury.address)
+        treasuryContract.balance += toNano('0.01')
+
         try {
             await treasury.sendFinishParticipation({ roundSince: until1 })
             throw new Error('failed')
@@ -1349,9 +1359,9 @@ describe('Loan', () => {
         expect(result.transactions).toHaveTransaction({
             from: treasury.address,
             to: borrower2.address,
-            // 161 - 0.02 - ~7: no pool floor is set and there is no reward to share, so the pool takes
-            // nothing; the seat fee of 6, scaled for the accrual, is charged on a rejected stake too
-            value: between('153.9', '154'),
+            // 161 - 0.02 - 6: no pool floor is set and there is no reward to share, so the pool takes
+            // nothing; the seat fee of 6 is charged on a rejected stake too
+            value: between('154.9', '155'),
             body: bodyOp(op.loanResult),
             success: true,
             outMessagesCount: 0,
@@ -1359,19 +1369,19 @@ describe('Loan', () => {
         expect(result.transactions).toHaveTransaction({
             from: treasury.address,
             to: borrower3.address,
-            value: between('162.8', '162.9'), // 171 - 0.02 - 7 * 350000 / 300000
+            value: between('163.9', '164'), // 171 - 0.02 - 7
             body: bodyOp(op.loanResult),
             success: true,
             outMessagesCount: 0,
         })
-        // the scaled seat fees (~7 and ~8.17), which have no recipient, each plus the 0.2878 of
+        // the seat fees (6 and 7), which have no recipient, each plus the 0.2878 of
         // recover_stake_fee that this round did not spend. recover_stake_result used to reserve that
         // remainder instead of paying it out,
         // and it only reached the governor later, through withdraw_surplus once the round was gone.
         expect(result.transactions).toHaveTransaction({
             from: treasury.address,
             to: governor.address,
-            value: between('7.28', '7.29'),
+            value: between('6.28', '6.29'),
             body: bodyOp(op.takeProfit),
             success: true,
             outMessagesCount: 0,
@@ -1379,7 +1389,7 @@ describe('Loan', () => {
         expect(result.transactions).toHaveTransaction({
             from: treasury.address,
             to: governor.address,
-            value: between('8.44', '8.45'),
+            value: between('7.28', '7.29'),
             body: bodyOp(op.takeProfit),
             success: true,
             outMessagesCount: 0,
@@ -1833,6 +1843,32 @@ describe('Loan', () => {
         const vset = createVset(since, until)
         setConfig(blockchain, config.currentValidators, vset)
 
+        // Loans this far apart need a wide stake ceiling: a minimum loan of 1,000 GRAM, config 17's factor at
+        // its largest (65535.0) and its max_stake at 100,000,000 GRAM make T 65,535,000 GRAM. The bids sign
+        // that factor.
+        setConfig(
+            blockchain,
+            17n,
+            beginCell()
+                .storeCoins(toNano('300000'))
+                .storeCoins(toNano('100000000'))
+                .storeCoins(toNano('75000000'))
+                .storeUint(4294901760, 32)
+                .endCell(),
+        )
+        await treasury.sendSetAuctionFloorsV2(governor.getSender(), {
+            value: '1',
+            poolFloorRate: 0n,
+            minRequestStake: 1000n,
+            stakeCapFloor: 0n,
+        })
+        const wideStakeMsg = beginCell()
+            .storeUint(0, 256)
+            .storeUint(0, 32)
+            .storeUint(4294901760, 32)
+            .storeUint(0, 256)
+            .storeRef(beginCell().storeUint(0, 256).storeUint(0, 256))
+            .endCell()
         const borrower1 = await blockchain.treasury('borrower1')
         const borrower2 = await blockchain.treasury('borrower2')
         const borrower3 = await blockchain.treasury('borrower3')
@@ -1849,15 +1885,15 @@ describe('Loan', () => {
             loanAmount: '300000',
             seatFee: '5',
             maxStake: '0',
-            newStakeMsg: emptyNewStakeMsg,
+            newStakeMsg: wideStakeMsg,
         })
         await treasury.sendRequestLoanV2(borrower2.getSender(), {
             value: toNano('102') + fees.requestLoanFee, // 101 (max punishment) + 1 (seat fee) + fee
             roundSince: until,
-            loanAmount: '5000000000',
+            loanAmount: '60000000',
             seatFee: '1',
             maxStake: '0',
-            newStakeMsg: emptyNewStakeMsg,
+            newStakeMsg: wideStakeMsg,
         })
         // borrower3 bids one nanoGRAM below the rate cap (F * 2^48 < 2^40 * L) on a loan below 2^41
         // nanoGRAM: the highest rate there is, on the smallest loan unit
@@ -1869,15 +1905,15 @@ describe('Loan', () => {
             loanAmount: '1000',
             seatFee: top,
             maxStake: '0',
-            newStakeMsg: emptyNewStakeMsg,
+            newStakeMsg: wideStakeMsg,
         })
 
         const participation = await treasury.getParticipation(until)
         const sorted = participation.sorted ?? Dictionary.empty(Dictionary.Keys.BigUint(120), sortedDictionaryValue)
         const keys = sorted.keys()
         expect(keys).toHaveLength(3)
-        expect(keys[0]).toEqual(sortKey(toNano('1'), toNano('5000000000')))
-        expect(keys[0]).toEqual((56294n << 80n) + ((1n << 80n) - (toNano('5000000000') >> 40n)))
+        expect(keys[0]).toEqual(sortKey(toNano('1'), toNano('60000000')))
+        expect(keys[0]).toEqual((4691249n << 80n) + ((1n << 80n) - (toNano('60000000') >> 40n)))
         expect(keys[1]).toEqual(sortKey(toNano('5'), toNano('300000')))
         expect(keys[1]).toEqual((((5n << 48n) / 300000n) << 80n) + ((1n << 80n) - 272n))
         expect(keys[2]).toEqual(sortKey(top, toNano('1000')))

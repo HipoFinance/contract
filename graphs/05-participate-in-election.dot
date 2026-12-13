@@ -1,5 +1,5 @@
 digraph {
-    label="anyone sends a message to start the process of participation in the current election"
+    label="anyone sends a message to start the process of participation in the current election (decide lends bids whole in rank order, the first that does not fit gets what is left if it is at least the minimum loan, and the leftover is shared as a share-only top-up up to each loan's room)"
     node [ colorscheme=pastel19 style=filled ]
     edge [ colorscheme=set39 ]
 

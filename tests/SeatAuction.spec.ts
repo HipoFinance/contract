@@ -17,11 +17,16 @@ import { createElectionConfig, electorConfigToCell } from '../wrappers/elector-t
 import { Parent } from '../wrappers/Parent'
 import { buildBlockchainLibraries, exportLibCode } from '../wrappers/Librarian'
 
-// The seat fee auction: bids rank by seat fee per GRAM of loan, every loan owes the pool the governor's
-// floor rate, and the top-up is limited by what the collateral can cover. See
-// docs/specs/2026-12-09-seat-fee-auction.md; each test names the acceptance criterion it proves.
+// The seat fee auction: bids rank by seat fee per GRAM of loan, and every loan owes the pool the governor's
+// floor rate. See docs/specs/2026-12-09-seat-fee-auction.md; each test names the acceptance criterion it
+// proves. Since the share-only top-up (docs/specs/2026-12-12-leftover-top-up-share-only.md) a top-up leaves
+// m and F as bid, and the collateral limits it only against a proportional fine; since the loan size limits
+// (docs/specs/2026-12-12-loan-size-limits.md) the first bid that no longer fits whole gets a tail fill.
 
 const G = (n: number | string) => toNano(String(n))
+// config 17's max_stake_factor in these tests: 1000.0, so that the stake ceiling (minimum loan x factor) is
+// never what these tests hit, whatever loan sizes they bid; the bids sign the same factor
+const WIDE_FACTOR = 65_536_000n
 const two32 = 1n << 32n
 const two48 = 1n << 48n
 const two80 = 1n << 80n
@@ -75,7 +80,9 @@ const ceilDiv = (a: bigint, b: bigint) => (a + b - 1n) / b
 const min = (a: bigint, b: bigint) => (a < b ? a : b)
 const max = (a: bigint, b: bigint) => (a > b ? a : b)
 
-// formulas 6 and 7: the room a loan's top-up may take, -1n for no limit
+// The room a loan's top-up may take (docs/specs/2026-12-12-leftover-top-up-share-only.md, Decision 2):
+// min(C, L + S + L) - L - S, C being max_stake when set, at most the stake ceiling T; with a proportional
+// fine part in force, all of it or none, as the collateral covers m + b + F + P(L + S + room) or not.
 function accrualRoom(
     loan: bigint,
     stake: bigint,
@@ -84,21 +91,12 @@ function accrualRoom(
     seatFee: bigint,
     burn: bigint,
     p: Punishment | null,
+    T: bigint,
 ): bigint {
-    const [phi, f] = fines(p)
-    let room = -1n
-    const n = (stake - burn - phi) * two32 - stake * f
-    if (n <= 0n) {
-        room = 0n
-    } else {
-        const d = (m + seatFee) * two32 + f * loan
-        if (d !== 0n) room = min(max(0n, (n * loan) / d - loan), (1n << 120n) - 1n)
-    }
-    if (maxStake !== 0n) {
-        const cap = max(0n, maxStake - loan - stake)
-        room = room < 0n ? cap : min(room, cap)
-    }
-    return room
+    const C = maxStake !== 0n ? min(maxStake, T) : T
+    const room = max(0n, min(C, loan + stake + loan) - loan - stake)
+    if (fines(p)[1] === 0n) return room
+    return stake >= m + burn + seatFee + maxPunishment(p, loan + stake + room) ? room : 0n
 }
 
 // formula 5
@@ -163,6 +161,8 @@ describe('Seat Auction', () => {
         borrowerFee?: bigint
         governanceFee?: bigint
         punishment?: Punishment | null
+        // config 17's max_stake in whole GRAM, which bounds the stake ceiling T (default 10,000,000)
+        maxStake17?: number
     }
 
     // A treasury with the given rates, and config 17's min_stake lowered to 10,000 GRAM so that loans
@@ -173,9 +173,9 @@ describe('Seat Auction', () => {
         updateFeeConfig(blockchain)
         const stake = beginCell()
             .storeCoins(G(10000))
-            .storeCoins(G(10000000))
+            .storeCoins(G(opts.maxStake17 ?? 10000000))
             .storeCoins(G(75000000))
-            .storeUint(196608, 32)
+            .storeUint(WIDE_FACTOR, 32)
             .endCell()
         setConfig(blockchain, 17n, stake)
         if (opts.punishment != null) setConfig(blockchain, 40n, punishmentCell(opts.punishment))
@@ -209,6 +209,7 @@ describe('Seat Auction', () => {
                     governor: governor.address,
                     proposedGovernor: null,
                     governanceFee: opts.governanceFee ?? 0n,
+                    minRequestStake: 10000n,
                     borrowerFee: opts.borrowerFee ?? 0n,
                     rewardShare: 1799n,
                     collectionCodes: Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell()).set(
@@ -300,7 +301,7 @@ describe('Seat Auction', () => {
             loanAmount: b.loan,
             seatFee: b.seatFee,
             maxStake: b.maxStake ?? 0n,
-            newStakeMsg: await createNewStakeMsg(loan, round.until1),
+            newStakeMsg: await createNewStakeMsg(loan, round.until1, WIDE_FACTOR),
         })
     }
 
@@ -383,6 +384,13 @@ describe('Seat Auction', () => {
         setConfig(e.blockchain, config.currentValidators, createVset(now + 9092n - 65536n, now + 9092n))
     }
 
+    // Since the tail fill (docs/specs/2026-12-12-loan-size-limits.md) the first bid that no longer fits whole
+    // is lent what is left of the round: the winner gets its whole loan, the loser less than it asked.
+    async function expectRanked(e: Env, round: Round, winner: Address, winnerLoan: bigint, loser: Address, loserLoan: bigint) {
+        expect((await stakedOf(e, round, winner))?.loanAmount).toEqual(winnerLoan)
+        expect((await stakedOf(e, round, loser))?.loanAmount ?? 0n).toBeLessThan(loserLoan)
+    }
+
     // -----------------------------------------------------------------------------------------------
     // Criterion 1: ties and the exact fee
     // -----------------------------------------------------------------------------------------------
@@ -397,8 +405,7 @@ describe('Seat Auction', () => {
         await bid(e, round, low, { loan, seatFee: G(50), collateral: G(200) })
         await bid(e, round, high, { loan, seatFee: G(50) + 1n, collateral: G(200) })
         await elect(e, round)
-        expect(await stakedOf(e, round, high.address)).toBeDefined()
-        expect(await stakedOf(e, round, low.address)).toBeUndefined()
+        await expectRanked(e, round, high.address, loan, low.address, loan)
     })
 
     it('should let the smaller loan win at an equal rate, then the lower address', async () => {
@@ -412,8 +419,7 @@ describe('Seat Auction', () => {
             await bid(e, round, high, { loan: G(100000), seatFee: G(20), collateral: G(200) })
             expect(sortKey(G(40), G(200000)) >> 80n).toEqual(sortKey(G(20), G(100000)) >> 80n)
             await elect(e, round)
-            expect(await stakedOf(e, round, high.address)).toBeDefined()
-            expect(await stakedOf(e, round, low.address)).toBeUndefined()
+            await expectRanked(e, round, high.address, G(100000), low.address, G(200000))
         }
         // the same rate and loan: the lower address wins
         {
@@ -423,8 +429,7 @@ describe('Seat Auction', () => {
             await bid(e, round, high, { loan: G(200000), seatFee: G(40), collateral: G(200) })
             await bid(e, round, low, { loan: G(200000), seatFee: G(40), collateral: G(200) })
             await elect(e, round)
-            expect(await stakedOf(e, round, low.address)).toBeDefined()
-            expect(await stakedOf(e, round, high.address)).toBeUndefined()
+            await expectRanked(e, round, low.address, G(200000), high.address, G(200000))
         }
     })
 
@@ -440,8 +445,7 @@ describe('Seat Auction', () => {
         await bid(e, round, high, { loan, seatFee: fee + 3n, collateral: G(800) })
         await bid(e, round, low, { loan, seatFee: fee, collateral: G(800) })
         await elect(e, round)
-        expect(await stakedOf(e, round, low.address)).toBeDefined()
-        expect(await stakedOf(e, round, high.address)).toBeUndefined()
+        await expectRanked(e, round, low.address, loan, high.address, loan)
     })
 
     // Criterion 2
@@ -453,8 +457,7 @@ describe('Seat Auction', () => {
         await bid(e, round, big, { loan: G(2000000), seatFee: G(100), collateral: G(300) })
         await bid(e, round, small, { loan: G(1000000), seatFee: G(60), collateral: G(300) })
         await elect(e, round)
-        expect(await stakedOf(e, round, small.address)).toBeDefined()
-        expect(await stakedOf(e, round, big.address)).toBeUndefined()
+        await expectRanked(e, round, small.address, G(1000000), big.address, G(2000000))
     })
 
     // Criterion 3
@@ -518,7 +521,7 @@ describe('Seat Auction', () => {
         const r3 = await e.treasury.sendSetAuctionFloors(e.governor.getSender(), {
             value: '0.1',
             minEfficiency: 600n,
-            minRequestStake: 0n,
+            minRequestStake: 10000n,
             stakeCapFloor: 0n,
         })
         expect(r3.transactions).toHaveTransaction({ to: e.treasury.address, success: false, exitCode: err.invalidOp })
@@ -571,13 +574,15 @@ describe('Seat Auction', () => {
         maxStake: bigint
     }
     interface ModelResult {
+        loan: bigint
         accrue: bigint
         m: bigint
         seatFee: bigint
     }
 
-    // decide_loan_requests, written out independently: the auction walk, then the water-fill
-    function model(requests: ModelRequest[], available: bigint, p: Punishment | null) {
+    // decide_loan_requests, written out independently: the auction walk with the tail fill, then the
+    // water-fill. These tests' minimum loan and config 17 min_stake are both 10,000 GRAM.
+    function model(requests: ModelRequest[], available: bigint, p: Punishment | null, T: bigint) {
         const sorted = [...requests].sort((x, y) => {
             const kx = sortKey(x.seatFee, x.loan)
             const ky = sortKey(y.seatFee, y.loan)
@@ -592,31 +597,32 @@ describe('Seat Auction', () => {
                 left -= r.loan
                 allocated += r.loan
                 accepted.push(r)
+            } else if (left > 0n && left >= G(10000) && left + r.stake >= G(10000) + G(1)) {
+                const fill = left
+                accepted.push({ ...r, loan: fill, m: ceilDiv(r.m * fill, r.loan), seatFee: (r.seatFee * fill) / r.loan })
+                allocated += fill
+                left = 0n
             }
         }
-        const keyOf = (r: ModelRequest) => {
-            const room = accrualRoom(r.loan, r.stake, r.maxStake, r.m, r.seatFee, r.burn, p)
-            return room < 0n ? (1n << 160n) - 1n : (room * two32) / r.loan
-        }
+        const roomOf = (r: ModelRequest) => accrualRoom(r.loan, r.stake, r.maxStake, r.m, r.seatFee, r.burn, p, T)
+        const keyOf = (r: ModelRequest) => (roomOf(r) * two32) / r.loan
         accepted.sort((x, y) => {
             const kx = keyOf(x)
             const ky = keyOf(y)
             if (kx !== ky) return kx < ky ? -1 : 1
             return x.addr < y.addr ? -1 : 1
         })
-        const result = new Map<bigint, ModelResult>()
+        const result = new Map<bigint, ModelResult & { room: bigint }>()
         for (const r of accepted) {
-            let accrue = (left * r.loan) / allocated
+            const room = roomOf(r)
+            const accrue = min((left * r.loan) / allocated, room)
             allocated -= r.loan
-            const room = accrualRoom(r.loan, r.stake, r.maxStake, r.m, r.seatFee, r.burn, p)
-            if (room >= 0n) accrue = min(accrue, room)
-            const m2 = (r.m * (r.loan + accrue)) / r.loan
-            const f2 = (r.seatFee * (r.loan + accrue)) / r.loan
-            if (r.stake >= m2 + r.burn + f2 + maxPunishment(p, r.loan + accrue + r.stake)) {
+            const covered = r.stake >= r.m + r.burn + r.seatFee + maxPunishment(p, r.loan + accrue + r.stake)
+            if (accrue > 0n && covered) {
                 left -= accrue
-                result.set(r.addr, { accrue, m: m2, seatFee: f2 })
+                result.set(r.addr, { loan: r.loan, accrue, m: r.m, seatFee: r.seatFee, room })
             } else {
-                result.set(r.addr, { accrue: 0n, m: r.m, seatFee: r.seatFee })
+                result.set(r.addr, { loan: r.loan, accrue: 0n, m: r.m, seatFee: r.seatFee, room })
             }
         }
         return { result, left }
@@ -627,7 +633,8 @@ describe('Seat Auction', () => {
         const cases = 24
         let topped = 0
         let idleAtRoom = 0
-        let collateralBound = 0
+        let roomBound = 0
+        let filled = 0
         for (let c = 0; c < cases; c++) {
             const punishment: Punishment | null =
                 rng.next() < 0.25
@@ -642,7 +649,8 @@ describe('Seat Auction', () => {
                       }
             const rPool = rng.next() < 0.2 ? 0n : rng.big(0n, 2000000n)
             const borrowerFee = rng.next() < 0.5 ? 0n : 1000n
-            const e = await makeEnv({ poolFloorRate: rPool, borrowerFee, punishment })
+            // T = 410,000: every loan and its collateral fit, and a cap below it is raised to it
+            const e = await makeEnv({ poolFloorRate: rPool, borrowerFee, punishment, maxStake17: 410000 })
             const burn = borrowerFee > 0n ? G(1) : 0n
             const n = Number(rng.big(2n, 8n))
             const bids: (Bid & { who: SandboxContract<TreasuryContract> })[] = []
@@ -657,7 +665,9 @@ describe('Seat Auction', () => {
                     s = m + burn + seatFee + maxPunishment(punishment, loan + s)
                 }
                 s += rng.next() < 0.3 ? 0n : rng.big(0n, G(500))
-                const maxStake = rng.next() < 0.4 ? 0n : loan + s + rng.big(0n, G(300000))
+                // request_loan_v2 raises a non-zero cap below T to T, so the model is given the raised cap
+                const rawCap = rng.next() < 0.4 ? 0n : loan + s + rng.big(0n, G(300000))
+                const maxStake = rawCap > 0n && rawCap < G(410000) ? G(410000) : rawCap
                 bids.push({
                     loan,
                     seatFee,
@@ -683,7 +693,7 @@ describe('Seat Auction', () => {
                 burn,
                 maxStake: b.maxStake ?? 0n,
             }))
-            const expected = model(requests, available, punishment)
+            const expected = model(requests, available, punishment, G(410000))
             const staked = (await e.treasury.getParticipation(round.until1)).staked
             expect(staked?.size ?? 0).toEqual(expected.result.size)
 
@@ -698,7 +708,13 @@ describe('Seat Auction', () => {
                 }
                 if (got == null) throw new Error('case ' + String(c) + ': an accepted loan was not staked')
                 // agreement with the model
-                expect([got.accrueAmount, got.minPayment, got.seatFee]).toEqual([want.accrue, want.m, want.seatFee])
+                expect([got.loanAmount, got.accrueAmount, got.minPayment, got.seatFee]).toEqual([
+                    want.loan,
+                    want.accrue,
+                    want.m,
+                    want.seatFee,
+                ])
+                if (got.loanAmount < r.loan) filled++
                 // every accrued request stays covered
                 expect(got.stakeAmount).toBeGreaterThanOrEqual(
                     got.minPayment +
@@ -706,10 +722,9 @@ describe('Seat Auction', () => {
                         (got.seatFee ?? 0n) +
                         maxPunishment(punishment, got.loanAmount + got.accrueAmount + got.stakeAmount),
                 )
-                const room = accrualRoom(r.loan, r.stake, r.maxStake, r.m, r.seatFee, burn, punishment)
-                if (room < 0n || got.accrueAmount < room) allFull = false
+                if (got.accrueAmount < want.room) allFull = false
                 if (got.accrueAmount > 0n) topped++
-                if (room >= 0n && got.accrueAmount === room && r.maxStake === 0n) collateralBound++
+                if (want.room > 0n && got.accrueAmount === want.room) roomBound++
                 lent += got.loanAmount + got.accrueAmount
             }
             // what was available is lent, or every loan is full
@@ -720,14 +735,18 @@ describe('Seat Auction', () => {
             }
             expect(available - lent).toEqual(expected.left)
         }
-        // the cases are not degenerate: top-ups happen, the collateral binds, and leftovers stay only at full
+        // the cases are not degenerate: top-ups happen, rooms bind, tail fills happen, and leftovers stay only
+        // at full
         expect(topped).toBeGreaterThan(cases)
-        expect(collateralBound).toBeGreaterThan(0)
+        expect(roomBound).toBeGreaterThan(0)
+        expect(filled).toBeGreaterThan(0)
         expect(idleAtRoom).toBeGreaterThan(0)
     }, 600000)
 
     // Criterion 7
-    it('should give a loan with thin collateral a smaller top-up, and the difference to the other winners', async () => {
+    // Criterion 7 of the seat fee auction (a thin collateral limits the top-up) is replaced by the share-only
+    // top-up: with no proportional fine, collateral that covers the loan covers any top-up.
+    it('should give a loan with thin collateral the same top-up as a thick one, with m and F as bid', async () => {
         const rPool = 585938n
         const e = await makeEnv({ poolFloorRate: rPool, minSeatRate: 50000n })
         const round = await openRound(e, G(900000))
@@ -736,7 +755,7 @@ describe('Seat Auction', () => {
         const m = ceilDiv(rPool * loan, billion)
         const thin = await e.blockchain.treasury('thin')
         const thick = await e.blockchain.treasury('thick')
-        // 30 GRAM over what the request check needs: room for about 30 * 300k / (m + F) of top-up
+        // 30 GRAM over what the request check needs
         const thinStake = m + F + G(101) + G(30)
         await bid(e, round, thin, { loan, seatFee: F, collateral: thinStake })
         await bid(e, round, thick, { loan, seatFee: F, collateral: G(10000) })
@@ -744,13 +763,13 @@ describe('Seat Auction', () => {
         const a = await stakedOf(e, round, thin.address)
         const b = await stakedOf(e, round, thick.address)
         if (a == null || b == null) throw new Error('both loans should be staked')
-        const room = accrualRoom(loan, thinStake, 0n, m, F, 0n, null)
-        const share = (available - 2n * loan) / 2n
-        expect(room).toBeLessThan(share)
-        expect(a.accrueAmount).toEqual(room)
-        // the rest of the leftover goes to the other winner: nothing is left idle
-        expect(b.accrueAmount).toEqual(available - 2n * loan - room)
-        // and the thin loan's collateral still covers everything it owes on everything it stakes
+        // each takes half the leftover, to the nanoGRAM of the first muldiv, and nothing is left idle
+        expect(a.accrueAmount + b.accrueAmount).toEqual(available - 2n * loan)
+        const diff = a.accrueAmount - b.accrueAmount
+        expect(diff < 0n ? -diff : diff).toBeLessThanOrEqual(1n)
+        expect(a.accrueAmount).toBeGreaterThan(G(100000))
+        // m and F stay as bid, and the thin collateral still covers them and the flat fine
+        expect([a.minPayment, a.seatFee]).toEqual([m, F])
         expect(a.stakeAmount).toBeGreaterThanOrEqual(a.minPayment + (a.seatFee ?? 0n) + G(101))
     })
 
@@ -793,6 +812,14 @@ describe('Seat Auction', () => {
         setConfig(e.blockchain, config.currentValidators, createVset(1n, 2n))
         await e.treasury.sendVsetChanged({ roundSince: s.round.until1 })
         const state = await e.treasury.getTreasuryState()
+        if (code === previousCode) {
+            // the code before the deposit pricing bundle cannot hold its loan_config blocks or record tails
+            Object.assign(state, { rateLast: -1n, ratePrev: -1n, margin: -1n, assumedFine: -1n })
+            for (const key of state.participations.keys()) {
+                const p = state.participations.get(key)
+                if (p) state.participations.set(key, { ...p, rateP: undefined, weightW: undefined, gainG: undefined })
+            }
+        }
         const participation = state.participations.get(s.round.until1) ?? {}
         participation.stakeHeldUntil = 0n
         state.participations.set(s.round.until1, participation)
@@ -823,14 +850,13 @@ describe('Seat Auction', () => {
         }
     }
 
-    it('should pay the recipient F scaled to the top-up, the pool as before, and burn as the old code does', async () => {
+    it('should pay the recipient F as bid on a topped-up loan, the pool as before, and burn as the old code does', async () => {
         const e = await makeEnv({ poolFloorRate: 585938n, minSeatRate: 50000n, borrowerFee: 1000n })
         const s = await stakeOne(e, { collateral: G(2000), seatFee: G(30) })
-        expect(s.staked.accrueAmount).toBeGreaterThan(G(300000))
-        const lent = s.staked.loanAmount + s.staked.accrueAmount
-        // F' and m' are F and m scaled to everything lent, rounded down
-        expect(s.staked.seatFee).toEqual((G(30) * lent) / s.staked.loanAmount)
-        expect(s.staked.minPayment).toEqual((ceilDiv(585938n * G(300000), billion) * lent) / s.staked.loanAmount)
+        // the top-up is at most the loan itself, and leaves F and m as bid
+        expect(s.staked.accrueAmount).toEqual(G(300000))
+        expect(s.staked.seatFee).toEqual(G(30))
+        expect(s.staked.minPayment).toEqual(ceilDiv(585938n * G(300000), billion))
 
         // the clock is pinned, so that both runs pay the same storage fees
         const at = Math.floor(Date.now() / 1000) + 10
@@ -848,8 +874,9 @@ describe('Seat Auction', () => {
             body: bodyOp(op.takeSeatFee),
             success: true,
         })
-        // the pool's floor m' is above 97.25% of a 400 GRAM reward, so the pool takes m' exactly
-        expect(now.newCoins).toEqual(s.staked.minPayment)
+        // 97.25% of a 400 GRAM reward is above the pool's floor m (about 176), so the pool takes its share
+        expect(now.newCoins).toBeGreaterThan(s.staked.minPayment)
+        expect(now.newCoins).toBeBetween(G(389), G(390))
         // the settlement code is the old code's: every amount is the same for the same request
         expect([now.newCoins, now.burned, now.seat, now.loanResult]).toEqual([
             old.newCoins,
@@ -863,14 +890,14 @@ describe('Seat Auction', () => {
     it('should pay the recipient only what is left after a punishment, the pool and the burn floor', async () => {
         const e = await makeEnv({ poolFloorRate: 585938n, minSeatRate: 50000n, borrowerFee: 1000n })
         const s = await stakeOne(e, { collateral: G(2000), seatFee: G(30) })
-        // left after the punishment: 2000 - 1555 = 445, less m' (about 410) and the burn floor
+        // left after the punishment: 2000 - 1800 = 200, less m (about 176) and the burn floor: about 24
         const at = Math.floor(Date.now() / 1000) + 10
         const snapshot = e.blockchain.snapshot()
         e.blockchain.now = at
-        const now = await settleUnder(e, s, -G(1555), treasuryCode)
+        const now = await settleUnder(e, s, -G(1800), treasuryCode)
         await e.blockchain.loadFrom(snapshot)
         e.blockchain.now = at
-        const old = await settleUnder(e, s, -G(1555), previousCode)
+        const old = await settleUnder(e, s, -G(1800), previousCode)
         expect(now.seat).toBeGreaterThan(0n)
         expect(now.seat).toBeLessThan(s.staked.seatFee ?? 0n)
         expect(now.newCoins).toEqual(s.staked.minPayment)
@@ -884,7 +911,8 @@ describe('Seat Auction', () => {
     // -----------------------------------------------------------------------------------------------
 
     it('should refuse a shrink that lowers the exact rate, grows the loan, raises the cap, passes a peer or exceeds the rate cap', async () => {
-        const e = await makeEnv({ poolFloorRate: 585938n, minSeatRate: 50000n })
+        // T = 400,000, so that the caps of 500,000 below stay caps of the borrower's own
+        const e = await makeEnv({ poolFloorRate: 585938n, minSeatRate: 50000n, maxStake17: 400000 })
         const round = await openRound(e, G(900000))
         const a = await e.blockchain.treasury('shrink-a')
         const b = await e.blockchain.treasury('shrink-b')
@@ -955,7 +983,7 @@ describe('Seat Auction', () => {
         const r2 = await e.treasury.sendSetAuctionFloorsV2(e.governor.getSender(), {
             value: '0.1',
             poolFloorRate: 900000n,
-            minRequestStake: 0n,
+            minRequestStake: 10000n,
             stakeCapFloor: 0n,
         })
         expect(r2.transactions).toHaveTransaction({ to: e.treasury.address, success: true })
@@ -1041,7 +1069,7 @@ describe('Seat Auction', () => {
         const outside = await e.treasury.sendSetAuctionFloorsV2(e.governor.getSender(), {
             value: '0.1',
             poolFloorRate: 600000n,
-            minRequestStake: 0n,
+            minRequestStake: 10000n,
             stakeCapFloor: 0n,
         })
         expect(outside.transactions).toHaveTransaction({
@@ -1053,11 +1081,11 @@ describe('Seat Auction', () => {
             value: '0.1',
             poolFloorRate: 585938n,
             minRequestStake: 280000n,
-            stakeCapFloor: 2700000n,
+            stakeCapFloor: 0n,
         })
         expect(floorsOnly.transactions).toHaveTransaction({ to: e.treasury.address, success: true })
         let state = await e.treasury.getTreasuryState()
-        expect([state.poolFloorRate, state.minRequestStake, state.stakeCapFloor]).toEqual([585938n, 280000n, 2700000n])
+        expect([state.poolFloorRate, state.minRequestStake, state.stakeCapFloor]).toEqual([585938n, 280000n, 0n])
         expect(state.minEfficiency).toEqual(0n)
 
         const capBelowStake = await e.treasury.sendSetAuctionFloorsV2(e.governor.getSender(), {
@@ -1076,7 +1104,7 @@ describe('Seat Auction', () => {
         const inside = await e.treasury.sendSetAuctionFloorsV2(e.governor.getSender(), {
             value: '0.1',
             poolFloorRate: (1n << 24n) - 1n,
-            minRequestStake: 0n,
+            minRequestStake: 10000n,
             stakeCapFloor: 0n,
         })
         expect(inside.transactions).toHaveTransaction({ to: e.treasury.address, success: true })
@@ -1089,18 +1117,22 @@ describe('Seat Auction', () => {
     // -----------------------------------------------------------------------------------------------
 
     it('should recompute the room from config 40 at decide time, and give A = 0 when even no top-up fits', async () => {
-        const loan = G(300000)
-        const F = G(15)
         const rPool = 585938n
-        const m = ceilDiv(rPool * loan, billion)
+        const T = G(500000)
+        const thinLoan = G(300000)
+        const thickLoan = G(200000)
+        const F = G(15)
+        const thickF = G(10)
         const run = async (raisedFlat: bigint | null) => {
-            const e = await makeEnv({ poolFloorRate: rPool, minSeatRate: 50000n })
+            const e = await makeEnv({ poolFloorRate: rPool, minSeatRate: 50000n, maxStake17: 500000 })
             const round = await openRound(e, G(900000))
             const thin = await e.blockchain.treasury('thin')
             const thick = await e.blockchain.treasury('thick')
+            const m = ceilDiv(rPool * thinLoan, billion)
+            // 30 GRAM over what the request check needs; T binds this loan's room, so it is water-filled first
             const thinStake = m + F + G(101) + G(30)
-            await bid(e, round, thin, { loan, seatFee: F, collateral: thinStake })
-            await bid(e, round, thick, { loan, seatFee: F, collateral: G(10000) })
+            await bid(e, round, thin, { loan: thinLoan, seatFee: F, collateral: thinStake })
+            await bid(e, round, thick, { loan: thickLoan, seatFee: thickF, collateral: G(1000) })
             const p: Punishment | null =
                 raisedFlat == null
                     ? null
@@ -1110,22 +1142,36 @@ describe('Seat Auction', () => {
             const a = await stakedOf(e, round, thin.address)
             const b = await stakedOf(e, round, thick.address)
             if (a == null || b == null) throw new Error('both loans should be staked')
-            return { available, a, b, room: accrualRoom(loan, thinStake, 0n, m, F, 0n, p), thinStake }
+            const expected = model(
+                [
+                    { addr: idOf(thin.address), loan: thinLoan, stake: thinStake, m, seatFee: F, burn: 0n, maxStake: 0n },
+                    {
+                        addr: idOf(thick.address),
+                        loan: thickLoan,
+                        stake: G(1000),
+                        m: ceilDiv(rPool * thickLoan, billion),
+                        seatFee: thickF,
+                        burn: 0n,
+                        maxStake: 0n,
+                    },
+                ],
+                available,
+                p,
+                T,
+            )
+            expect(a.accrueAmount).toEqual(expected.result.get(idOf(thin.address))?.accrue)
+            expect(b.accrueAmount).toEqual(expected.result.get(idOf(thick.address))?.accrue)
+            expect([a.minPayment, a.seatFee]).toEqual([m, F])
+            return { a, b, thinStake }
         }
-        // config 40 rose by 20 GRAM after the bid: the room is the smaller one of the new config
+        // config 40 rose by 20 GRAM after the bid: the collateral still covers the flat fine, which does not
+        // grow with the stake, so the thin loan takes its whole room, T - L - S
         const moderate = await run(G(121))
-        const before = accrualRoom(loan, m + F + G(131), 0n, m, F, 0n, null)
-        expect(moderate.room).toBeGreaterThan(0n)
-        expect(moderate.room).toBeLessThan(before)
-        expect(moderate.a.accrueAmount).toEqual(moderate.room)
-        expect(moderate.b.accrueAmount).toEqual(moderate.available - 2n * loan - moderate.room)
+        expect(moderate.a.accrueAmount).toEqual(T - thinLoan - moderate.thinStake)
         // config 40 rose by 40 GRAM: the collateral no longer covers even the loan alone, so A = 0 and its
-        // share flows to the other winner
+        // share flows to the other winner, which takes its whole room, A = L
         const steep = await run(G(141))
-        expect(steep.room).toEqual(0n)
         expect(steep.a.accrueAmount).toEqual(0n)
-        expect(steep.a.minPayment).toEqual(m)
-        expect(steep.a.seatFee).toEqual(F)
-        expect(steep.b.accrueAmount).toEqual(steep.available - 2n * loan)
+        expect(steep.b.accrueAmount).toEqual(thickLoan)
     })
 })

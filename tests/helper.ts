@@ -3,6 +3,9 @@ import { Blockchain, BlockchainTransaction } from '@ton/sandbox'
 import type { MatcherFunction } from 'expect'
 import { Address, Builder, Cell, Dictionary, DictionaryValue, Slice, beginCell, fromNano, toNano } from '@ton/core'
 import { mnemonicNew, mnemonicToPrivateKey, sign } from '@ton/crypto'
+import { compileFunc } from '@ton-community/func-js'
+import { readFileSync } from 'fs'
+import { join } from 'path'
 import { TreasuryFees } from '../wrappers/Treasury'
 import { WalletFees } from '../wrappers/Wallet'
 
@@ -82,16 +85,20 @@ export const toBeGramValue: MatcherFunction<[v: unknown]> = function (actual, v)
     }
 }
 
+// max_factor 294912 (4.5), which request_loan_v2 requires of every bid
 export const emptyNewStakeMsg = beginCell()
     .storeUint(0, 256)
     .storeUint(0, 32)
-    .storeUint(0, 32)
+    .storeUint(294912, 32)
     .storeUint(0, 256)
     .storeRef(beginCell().storeUint(0, 256).storeUint(0, 256))
     .endCell()
 
-export async function createNewStakeMsg(loanAddress: Address, roundSince: bigint): Promise<Cell> {
-    const maxFactor = 0x10000n
+export async function createNewStakeMsg(
+    loanAddress: Address,
+    roundSince: bigint,
+    maxFactor = 294912n,
+): Promise<Cell> {
     const keypair = await mnemonicToPrivateKey(await mnemonicNew())
     const adnl = await mnemonicToPrivateKey(await mnemonicNew())
     const confirmation = beginCell()
@@ -309,4 +316,27 @@ export function logWalletFees(fees: WalletFees) {
         ]
         console.info(logs.join('\n'))
     }
+}
+
+// The treasury compiled with decide_loan_requests handling at most `items` requests per message, so that a
+// test can split a decide chain where it wants: the real code only splits on gas, which a round of at most
+// 100 requests never reaches. Everything else is the real source, so the stored layout is the same and the
+// variant can replace the code of a deployed treasury.
+export async function compileTreasuryWithDecideBatch(items: number): Promise<Cell> {
+    const root = join(__dirname, '..')
+    const original = readFileSync(join(root, 'contracts/treasury.fc'), 'utf8')
+    const start = original.indexOf('() decide_loan_requests(')
+    const batch = 'int remain = 255 - 1; ;; keep the last one for continue message'
+    const at = original.indexOf(batch, start)
+    if (start < 0 || at < 0 || original.indexOf('() send_burn_all(', start) < at) {
+        throw new Error('decide_loan_requests batch line not found')
+    }
+    const source = original.slice(0, at) + 'int remain = ' + String(items) + ';' + original.slice(at + batch.length)
+    const result = await compileFunc({
+        targets: ['contracts/treasury.fc'],
+        sources: (path: string) =>
+            path === 'contracts/treasury.fc' ? source : readFileSync(join(root, path), 'utf8'),
+    })
+    if (result.status === 'error') throw new Error(result.message)
+    return Cell.fromBoc(Buffer.from(result.codeBoc, 'base64'))[0]
 }
