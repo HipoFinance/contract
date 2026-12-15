@@ -164,8 +164,9 @@ leaves `distributing`, which takes seconds.
    new alerts and the labels of indices 29 and 30), poker, sdk, mcp, website, jackpot and the explorer
    actions each need a release before or with the upgrade; the list and what to check are in *Changing the
    shape of a getter*. The tuple grows from 35 to 39 values and the participation records in it grow.
-   After the upgrade `fleet-borrower` drops its top-up headroom (`topup_headroom: off`), a production
-   change that needs its own go-ahead. Both also drop any shrink they send after a round's close: from
+   `fleet-borrower` f6dbfb7 (on both hosts since 2026-12-15) and the public borrower v3.1.0 switch to
+   limits mode by themselves when they read 39 values: no headroom, no config change. Both also drop any
+   shrink they send after a round's close: from
    this release nothing lands after the close, so a late shrink is refused with 201 and bounced. The
    treasury lends a loan that late withdrawals made too large its remainder at decide (the tail fill).
    (`docs/specs/2026-12-14-close-ends-revisions-and-halter-min-loan.md`.)
