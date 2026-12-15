@@ -69,7 +69,7 @@ network pays, which let a timed deposit take part of a reward.
   minimum loan.
 - **Declined:** a partial fill with a cap and an idle remainder (`2026-12-12-oversized-bid-partial-fill.md`,
   superseded), a separate maximum number for the governor, and a time lock on the setter.
-- **`gas::request_loan` rises from 53,000 to 70,000**, so `request_loan_fee` rises by 17,000 gas at the config 21 price (at most about 7 mGRAM; the live fee is about 0.725 GRAM).
+- **`gas::request_loan` rises from 53,000 to 70,000**, so `request_loan_fee` rises by 17,000 gas at the config 21 price (at most about 7 mGRAM). With the bundle's other gas raises the fee is 40,000 gas above the live code's, at most about 16 mGRAM on a live fee of about 0.725 GRAM.
   A new request or a revision that takes the eviction in a full book whose lowest key is a tie measured
   up to about 66,000; the fee now covers every accepted path. Borrowers read the fee live.
 - **Declined, close and minimum:** a per-request minimum fill (the electable line is under the minimum

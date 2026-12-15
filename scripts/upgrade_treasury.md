@@ -169,8 +169,10 @@ leaves `distributing`, which takes seconds.
    this release nothing lands after the close, so a late shrink is refused with 201 and bounced. The
    treasury lends a loan that late withdrawals made too large its remainder at decide (the tail fill).
    (`docs/specs/2026-12-14-close-ends-revisions-and-halter-min-loan.md`.)
-   `request_loan_fee` rises with `gas::request_loan` (53000 → 70000), 17,000 gas at the config 21 price per request (at most about 7 mGRAM). Both
-   borrowers read it live from `get_treasury_fees`, so nothing needs a config change.
+   `request_loan_fee` rises by 40,000 gas per request against the live code (at most about 16 mGRAM at 400
+   nanoGRAM per gas): `gas::request_loan` 51000 → 70000, and the bundle's raises of participate, decide, process,
+   `vset_changed` (counted twice), `recover_stakes` and `recover_stake_result`. Both borrowers read it live from
+   `get_treasury_fees`, so nothing needs a config change.
 2. **No participation is `distributing`.** The migrator refuses otherwise. Check it before the first
    signature, so the last signer does not meet the refusal.
 3. **Config 17 and the minimum loan.** Read config 17 (`min_stake`, `max_stake`, `max_stake_factor`).
