@@ -265,6 +265,8 @@ reports not ok in that case: **never sign a rollback whose dry run is not ok.**
   that value, so use a one-off call). The live code reads the retired 0 as no cap floor.
 - Every getter consumer takes the 35-value tuple again; check each against it, as after the seat fee
   auction's rollback.
+- **Restart `fleet-borrower` on both hosts** after the rollback lands: once it has read 39 values it holds every
+  round until restarted (sticky limits mode). The public borrower's announcement of the rollback says the same.
 
 ## The Seat Fee Auction
 
