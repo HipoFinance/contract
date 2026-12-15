@@ -386,7 +386,14 @@ describe('Seat Auction', () => {
 
     // Since the tail fill (docs/specs/2026-12-12-loan-size-limits.md) the first bid that no longer fits whole
     // is lent what is left of the round: the winner gets its whole loan, the loser less than it asked.
-    async function expectRanked(e: Env, round: Round, winner: Address, winnerLoan: bigint, loser: Address, loserLoan: bigint) {
+    async function expectRanked(
+        e: Env,
+        round: Round,
+        winner: Address,
+        winnerLoan: bigint,
+        loser: Address,
+        loserLoan: bigint,
+    ) {
         expect((await stakedOf(e, round, winner))?.loanAmount).toEqual(winnerLoan)
         expect((await stakedOf(e, round, loser))?.loanAmount ?? 0n).toBeLessThan(loserLoan)
     }
@@ -599,7 +606,12 @@ describe('Seat Auction', () => {
                 accepted.push(r)
             } else if (left > 0n && left >= G(10000) && left + r.stake >= G(10000) + G(1)) {
                 const fill = left
-                accepted.push({ ...r, loan: fill, m: ceilDiv(r.m * fill, r.loan), seatFee: (r.seatFee * fill) / r.loan })
+                accepted.push({
+                    ...r,
+                    loan: fill,
+                    m: ceilDiv(r.m * fill, r.loan),
+                    seatFee: (r.seatFee * fill) / r.loan,
+                })
                 allocated += fill
                 left = 0n
             }
@@ -907,68 +919,59 @@ describe('Seat Auction', () => {
     })
 
     // -----------------------------------------------------------------------------------------------
-    // Criterion 9 and the shrink half of criterion 15
+    // Criterion 9 and the revision half of criterion 15: the close ends every request
+    // (docs/specs/2026-12-14-close-ends-revisions-and-halter-min-loan.md)
     // -----------------------------------------------------------------------------------------------
 
-    it('should refuse a shrink that lowers the exact rate, grows the loan, raises the cap, passes a peer or exceeds the rate cap', async () => {
+    it('should refuse every revision after the close with 201, the rate cap case included', async () => {
         // T = 400,000, so that the caps of 500,000 below stay caps of the borrower's own
         const e = await makeEnv({ poolFloorRate: 585938n, minSeatRate: 50000n, maxStake17: 400000 })
         const round = await openRound(e, G(900000))
-        const a = await e.blockchain.treasury('shrink-a')
-        const b = await e.blockchain.treasury('shrink-b')
+        const a = await e.blockchain.treasury('revise-a')
+        const b = await e.blockchain.treasury('revise-b')
         await bid(e, round, a, { loan: G(300000), seatFee: G(30), collateral: G(2000), maxStake: G(500000) })
         await bid(e, round, b, { loan: G(300000), seatFee: G(20), collateral: G(2000) })
+        const before = await e.treasury.getLoanRequest(round.until1, a.address)
+        const stateBefore = await e.treasury.getTreasuryState()
         pastClose(e, round)
-        const refused = async (who: SandboxContract<TreasuryContract>, x: Bid, code: number) => {
+        const refused = async (who: SandboxContract<TreasuryContract>, x: Bid) => {
             const r = await bid(e, round, who, x)
             expect(r.transactions).toHaveTransaction({
                 from: who.address,
                 to: e.treasury.address,
                 success: false,
-                exitCode: code,
+                exitCode: err.notAcceptingLoanRequests,
+            })
+            expect(r.transactions).toHaveTransaction({
+                from: e.treasury.address,
+                to: who.address,
+                inMessageBounced: true,
             })
         }
-        // a lower exact rate: 24.99 on 250k is below 30 on 300k
-        await refused(
-            a,
-            { loan: G(250000), seatFee: G('24.99'), collateral: 0n, maxStake: G(500000) },
-            err.notAcceptingLoanRequests,
-        )
-        // a larger loan
-        await refused(
-            a,
-            { loan: G(300001), seatFee: G(31), collateral: 0n, maxStake: G(500000) },
-            err.notAcceptingLoanRequests,
-        )
-        // a raised cap, and dropping the cap
-        await refused(
-            a,
-            { loan: G(300000), seatFee: G(30), collateral: 0n, maxStake: G(500001) },
-            err.notAcceptingLoanRequests,
-        )
-        await refused(
-            a,
-            { loan: G(300000), seatFee: G(30), collateral: 0n, maxStake: 0n },
-            err.notAcceptingLoanRequests,
-        )
-        // b passing a: a rate above a's
-        await refused(b, { loan: G(300000), seatFee: G(31), collateral: 0n }, err.notAcceptingLoanRequests)
-        // a shrink at or above the rate cap
-        await refused(
-            a,
-            { loan: G(256000), seatFee: G(1000), collateral: 0n, maxStake: G(500000) },
-            err.invalidParameters,
-        )
+        // a lower exact rate, a larger loan, a raised cap, a dropped cap, the same bid, a rise past a peer
+        await refused(a, { loan: G(250000), seatFee: G('24.99'), collateral: 0n, maxStake: G(500000) })
+        await refused(a, { loan: G(300001), seatFee: G(31), collateral: 0n, maxStake: G(500000) })
+        await refused(a, { loan: G(300000), seatFee: G(30), collateral: 0n, maxStake: G(500001) })
+        await refused(a, { loan: G(300000), seatFee: G(30), collateral: 0n, maxStake: 0n })
+        await refused(a, { loan: G(300000), seatFee: G(30), collateral: 0n, maxStake: G(500000) })
+        await refused(b, { loan: G(300000), seatFee: G(31), collateral: 0n })
+        // at or above the rate cap: 201, not 109, since the close check comes first
+        await refused(a, { loan: G(256000), seatFee: G(1000), collateral: 0n, maxStake: G(500000) })
         // nothing moved
         const request = await e.treasury.getLoanRequest(round.until1, a.address)
-        expect([request.loanAmount, request.seatFee]).toEqual([G(300000), G(30)])
+        expect(request).toEqual(before)
+        const stateAfter = await e.treasury.getTreasuryState()
+        expect([stateAfter.totalBorrowersStake, stateAfter.totalRequestFees]).toEqual([
+            stateBefore.totalBorrowersStake,
+            stateBefore.totalRequestFees,
+        ])
     })
 
-    it('should accept a valid shrink after r_min and r_pool were raised in the window, keeping its pool floor rate', async () => {
+    it('should refuse a revision after the window changes, and keep the window changes and the late new bidder', async () => {
         const rPool = 585938n
         const e = await makeEnv({ poolFloorRate: rPool, minSeatRate: 50000n })
         const round = await openRound(e, G(900000))
-        const a = await e.blockchain.treasury('shrinker')
+        const a = await e.blockchain.treasury('reviser')
         await bid(e, round, a, { loan: G(300000), seatFee: G(30), collateral: G(2000) })
         const m0 = ceilDiv(rPool * G(300000), billion)
         expect((await e.treasury.getLoanRequest(round.until1, a.address)).minPayment).toEqual(m0)
@@ -987,19 +990,27 @@ describe('Seat Auction', () => {
             stakeCapFloor: 0n,
         })
         expect(r2.transactions).toHaveTransaction({ to: e.treasury.address, success: true })
-        // a shrink to 250k at the same exact rate: not checked against the new minimum, and it keeps the
-        // pool floor rate of the request it replaces, not the new one
+        // a revision to 250k at the same exact rate is refused, and the request keeps its pool floor
         const r3 = await bid(e, round, a, { loan: G(250000), seatFee: G(25), collateral: 0n })
-        expect(r3.transactions).toHaveTransaction({ from: a.address, to: e.treasury.address, success: true })
+        expect(r3.transactions).toHaveTransaction({
+            from: a.address,
+            to: e.treasury.address,
+            success: false,
+            exitCode: err.notAcceptingLoanRequests,
+        })
         const after = await e.treasury.getLoanRequest(round.until1, a.address)
-        expect(after.loanAmount).toEqual(G(250000))
-        expect(after.seatFee).toEqual(G(25))
-        expect(after.minPayment).toEqual(ceilDiv(m0 * G(250000), G(300000)))
-        expect(after.minPayment).toBeLessThan(ceilDiv(900000n * G(250000), billion))
+        expect(after.loanAmount).toEqual(G(300000))
+        expect(after.seatFee).toEqual(G(30))
+        expect(after.minPayment).toEqual(m0)
         // a new bidder after the close is refused, whatever its rate
         const late = await e.blockchain.treasury('late')
         const r4 = await bid(e, round, late, { loan: G(100000), seatFee: G(100), collateral: G(500) })
-        expect(r4.transactions).toHaveTransaction({ from: late.address, to: e.treasury.address, success: false })
+        expect(r4.transactions).toHaveTransaction({
+            from: late.address,
+            to: e.treasury.address,
+            success: false,
+            exitCode: err.notAcceptingLoanRequests,
+        })
     })
 
     // -----------------------------------------------------------------------------------------------
@@ -1063,7 +1074,7 @@ describe('Seat Auction', () => {
         expect(state.seatFee).toEqual(0n)
     })
 
-    it('should change the pool floor rate only in the window, and the stake floors at any time', async () => {
+    it('should change the pool floor rate only in the window, and raise the minimum loan only outside it', async () => {
         const e = await makeEnv({ poolFloorRate: 585938n })
         await openRound(e, 0n)
         const outside = await e.treasury.sendSetAuctionFloorsV2(e.governor.getSender(), {
@@ -1101,6 +1112,18 @@ describe('Seat Auction', () => {
         })
 
         intoEmptyWindow(e)
+        // inside the window a raise of the minimum is refused, a rate change that lowers it is accepted
+        const raiseInside = await e.treasury.sendSetAuctionFloorsV2(e.governor.getSender(), {
+            value: '0.1',
+            poolFloorRate: 585938n,
+            minRequestStake: 280001n,
+            stakeCapFloor: 0n,
+        })
+        expect(raiseInside.transactions).toHaveTransaction({
+            to: e.treasury.address,
+            success: false,
+            exitCode: err.seatFeeChangeWindow,
+        })
         const inside = await e.treasury.sendSetAuctionFloorsV2(e.governor.getSender(), {
             value: '0.1',
             poolFloorRate: (1n << 24n) - 1n,
@@ -1110,6 +1133,18 @@ describe('Seat Auction', () => {
         expect(inside.transactions).toHaveTransaction({ to: e.treasury.address, success: true })
         state = await e.treasury.getTreasuryState()
         expect(state.poolFloorRate).toEqual((1n << 24n) - 1n)
+        // a rate change together with a raise is refused inside the window too
+        const both = await e.treasury.sendSetAuctionFloorsV2(e.governor.getSender(), {
+            value: '0.1',
+            poolFloorRate: 585938n,
+            minRequestStake: 20000n,
+            stakeCapFloor: 0n,
+        })
+        expect(both.transactions).toHaveTransaction({
+            to: e.treasury.address,
+            success: false,
+            exitCode: err.seatFeeChangeWindow,
+        })
     })
 
     // -----------------------------------------------------------------------------------------------
@@ -1144,7 +1179,15 @@ describe('Seat Auction', () => {
             if (a == null || b == null) throw new Error('both loans should be staked')
             const expected = model(
                 [
-                    { addr: idOf(thin.address), loan: thinLoan, stake: thinStake, m, seatFee: F, burn: 0n, maxStake: 0n },
+                    {
+                        addr: idOf(thin.address),
+                        loan: thinLoan,
+                        stake: thinStake,
+                        m,
+                        seatFee: F,
+                        burn: 0n,
+                        maxStake: 0n,
+                    },
                     {
                         addr: idOf(thick.address),
                         loan: thickLoan,

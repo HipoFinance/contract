@@ -11,9 +11,8 @@ import { makePalette } from '../wrappers/colors'
 //   - Borrowers bid a seat fee for their loan, and bids rank by seat fee per GRAM lent. A normal bid below
 //     the minimum rate is refused with exit 114. The rate is shown and typed here in GRAM per million GRAM
 //     lent (50 is 0.005%); the treasury stores nanoGRAM per GRAM lent, which is 1,000 times that number.
-//   - A bid's seat fee is stored in its request, so this never reprices a loan already requested. A shrink
-//     after the soft close is not checked against the minimum. The recipient is read at settlement, so a
-//     new recipient takes effect for every loan that settles after this lands.
+//   - A bid's seat fee is stored in its request, so this never reprices a loan already requested. The recipient is read at
+//     settlement, so a new recipient takes effect for every loan that settles after this lands.
 //   - The treasury refuses a recipient that is not a basechain address or is the treasury itself, and a
 //     rate above 1,000 GRAM per million.
 

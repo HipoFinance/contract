@@ -178,7 +178,7 @@ Use the get method `get_treasury_state` of **treasury** with no parameters, whic
 
 1. `last_settled_round`: The start time of the most recent validation round whose reward is included in `current_rate`. Compare it against the current round to tell how fresh the rate pair is; it only ever moves forward.
 
-1. `halter`: The address of the halter who can stop the protocol, i.e. setting the stopped flag.
+1. `halter`: The address of the halter who can stop the protocol, i.e. setting the stopped flag, and who may raise the assumed fine and the minimum loan, never lower them.
 
 1. `governor`: The address of the governor who can upgrade the protocol, and will receive the protocol fees.
 
@@ -255,37 +255,38 @@ Loan requests have a soft close. Call `get_auction_close` of **treasury** with t
     - 0: nobody has bid in this round yet. Anyone may bid until `participate_since`. A first bid
       in the last 15 minutes before `base_close`, or after it, sets the close to 15 minutes after
       that bid.
-    - 1: the round is open:
-        - new bids are taken while `now < min(close, participate_since)`;
-        - from `close` until `participate_since`, a borrower may only shrink its own standing
-          request (below).
+    - 1: the round is open: new bids and revisions are taken while `now < min(close, participate_since)`,
+      and nothing from `close` on.
     - 2: any other round, or a round past `open`. Nobody may bid, and the next three values are 0.
-1. `close`: when new bids stop. A bid accepted in the last 15 minutes before it moves it to 15
+1. `close`: when requests stop. A bid accepted in the last 15 minutes before it moves it to 15
    minutes after that bid, never past `participate_since`.
 1. `base_close`: four hours before `participate_since`.
 1. `participate_since`: as in `get_times`. Use `min(close, participate_since)`: a change of the
    election config can move `participate_since` below `close`.
 
-**After the close**, a request from a borrower with a standing request is accepted only as a
-shrink. It is refused with exit code 201 and bounced unless all of these hold:
-- `loan_amount` is not larger;
-- the exact seat fee rate is not lower: `seat_fee × old_loan_amount ≥ old_seat_fee × loan_amount`;
-- `max_stake` is not raised (0 is uncapped);
-- it passes no other request. Its sort key may rise only if no other request's key lies between
-  the old and the new key (new included), and no request with the same old key and a lower
-  address remains.
+**After the close**, nothing lands. Every `request_loan_v2` for the round, a new bid and a revision of
+a standing request alike, is refused with exit code 201 and bounced, and the standing request stays as
+it was. Send every `request_loan_v2` with bounce = true: a refused request's value comes back only by
+bounce. A borrower cannot shrink its loan after the close. If withdrawals make a loan too large for
+what is left, decide lends it what is left, if that is at least the minimum loan (the tail fill), with
+no message from the borrower.
 
-A shrink keeps the reward share, fee rate and pool floor rate of the request it replaces, and is not checked against the minimum seat rate. A new borrower is
-refused after the close with exit code 201. Send every `request_loan_v2` with bounce = true: a
-refused request's value comes back only by bounce. Every existing check runs again on a shrink, so
-these changes after the close can make one fail:
-- a raised `min_request_stake` (the minimum loan), or a lowered stake ceiling `T` (a lowered `min_request_stake` or config 17);
-- a raised config 17 `max_stake_factor`: the signed `max_factor` must be at least config 17's;
-- a raised election `min_stake` (config 17), or a higher punishment for the same stake
-  (config 40).
-A lowered max_validators does not: a shrink never evicts.
+**Before the close**, a revision replaces the standing request and may change the loan, the seat fee
+and the cap in any direction. It is priced at the current reward share, borrower fee rate and pool floor
+rate, and checked against the minimum seat rate, like a new bid. A raised `min_request_stake` (the
+minimum loan) or a lowered stake ceiling (a lowered `min_request_stake` or config 17), a raised config 17
+`max_stake_factor` or `min_stake`, or a higher punishment for the same stake (config 40) can make a
+revision fail the checks.
 
-See `docs/specs/2026-11-17-soft-close-four-hours.md`.
+**In the last window**, the last 15 minutes before `participate_since`, a revision is refused with exit
+code 201 when it lowers `loan_amount` or lowers the exact seat fee rate (`seat_fee × old_loan_amount`
+below `old_seat_fee × loan_amount`), because nobody has time to answer it. New bids and revisions that
+keep or raise both still land. A borrower that raises its loan there keeps its rate by rounding the new
+seat fee up: `ceil(old seat_fee × loan_amount / old loan_amount)`. Rounding down is a rate cut and is
+refused.
+
+See `docs/specs/2026-11-17-soft-close-four-hours.md` and
+`docs/specs/2026-12-14-close-ends-revisions-and-halter-min-loan.md`.
 
 ## Reading the Pending Take
 
@@ -521,6 +522,18 @@ Four rules that a classifier gets wrong easily, each learned from a real defect:
   >   takes). Its pool floor is scaled to `ceil(m × lent / loan_amount)` and its seat fee to
   >   `floor(F × lent / loan_amount)`, so you never pay more than your bid rate. Expect a loan smaller than
   >   you asked for, never smaller than `L_min`. A round has at most one tail fill.
+  > - **Nothing lands after the close.** From the close until `participate_since`, every
+  >   `request_loan_v2`, a new bid or a revision, is refused with exit code 201, so a borrower can no
+  >   longer shrink after the close (the tail fill above lends a loan that late withdrawals made too
+  >   large). In the last 15 minutes before `participate_since`, a revision may not lower its loan or its
+  >   exact seat fee rate. A borrower that raises its loan there keeps the rate by rounding the new seat
+  >   fee up, `ceil(old seat_fee × loan_amount / old loan_amount)`. See *Reading the Auction Close*.
+  > - **The halter may raise the minimum loan.** `set_min_loan#62215c27 query_id:uint64 min_loan:uint32`
+  >   (whole GRAM) sets index 29 alone. The governor may set any valid value; the halter only a value above
+  >   the stored one. A raise lands only while bids are open: from the close until the next round starts it
+  >   is refused with exit code 113, and so is a `set_auction_floors_v2` with a higher minimum. A bid or
+  >   revision below the new minimum is refused with exit code 102, and a standing request stays. Read
+  >   index 29 just before sending a bid.
   > - **Deposit price.** `get_pending_take` still returns what a deposit is priced with, but the take of a
   >   loan is now the larger of its pool floor and a rate from the last two settled rounds plus a margin
   >   (indices 35 to 37), fixed when the round opens for lending. Quote a deposit exactly as before.

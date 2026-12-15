@@ -1058,48 +1058,33 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     ;; The soft close's stored close (auction_close). An open round never uses its stake_held_until slot --
     ;; this handler packs it as 0 or the stored close, and distribute overwrites it with the real value in
     ;; both of its branches before the round leaves distributing -- so while the round is open the slot
-    ;; holds the stored close, 0
-    ;; meaning "not extended". See docs/specs/2026-11-17-soft-close-four-hours.md.
+    ;; holds the stored close, 0 meaning "not extended". See docs/specs/2026-11-17-soft-close-four-hours.md.
     int auction_close = 0;
-    int old_min_payment = 0;
-    int old_borrower_reward_share = 0;
     int old_loan_amount = 0;
-    int old_request_fee = 0;
-    int old_max_stake = 0;
     int old_seat_fee = 0;
     int old_sort_key = 0;
-    int lower_peer? = false;
     ( slice ps, int f? ) = participations.udict_get?(32, next_round_since);
+    ;; The soft close. Every request stops at the close = max(base close, stored close), the base close being four
+    ;; hours before participate_since: a new bid and a revision of a standing request alike. In a round with no
+    ;; participation yet the first bid is accepted until participate_since and opens a window below. The check runs
+    ;; as soon as the participation is read, so a refused request costs little gas and changes nothing.
+    int close = participate_since - auction::base_close_before;
     if f? {
         ( state, size, sorted, requests, _, _, _, _, _, _, _, _, _, auction_close
         , _, _, _, _
         ) = unpack_participation(ps);
+        close = max(close, auction_close);
+        throw_if(err::not_accepting_loan_requests, now() >= close);
         ( slice old_request, int e? ) = requests~udict_delete_get?(256, borrower_addr);
         if e? {
             size -= 1;
             new_request? = false;
             ;; clean up old request
-            ( old_min_payment
-            , old_borrower_reward_share
-            , old_loan_amount
-            , _
-            , old_stake_amount
-            , old_request_fee
-            , old_max_stake
-            , old_seat_fee
-            , _
-            ) = unpack_request(old_request);
+            ( _, _, old_loan_amount, _, old_stake_amount, _, _, old_seat_fee, _ ) = unpack_request(old_request);
 
             old_sort_key = request_sort_key(old_seat_fee, old_loan_amount);
             ( cell old_bucket, _ ) = sorted.udict_get_ref?(120, old_sort_key);
             old_bucket~udict_delete?(256, borrower_addr);
-            ;; decide_loan_requests takes a bucket lowest address first, so a peer left in this bucket
-            ;; with a lower address was decided before this request. A shrink after the close must not
-            ;; rise out of the bucket past it -- that would be the tie snipe the soft close removes.
-            ( int min_peer_addr, _, int peer? ) = old_bucket.udict_get_min?(256);
-            if peer? {
-                lower_peer? = min_peer_addr < borrower_addr;
-            }
             if old_bucket.null?() {
                 sorted~udict_delete?(120, old_sort_key);
             } else {
@@ -1118,38 +1103,16 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
         } until ~ more?;
         throw_unless(err::not_accepting_loan_requests, participations_count <= 7);
     }
-    ;; The soft close. New bids stop at the close = max(base close, stored close), the base close being four hours
-    ;; before participate_since. In a round with no participation yet the first bid is always a normal one, and opens a
-    ;; window below. From the close until participate_since a borrower may only shrink its own standing request: never a
-    ;; larger loan, never a lower seat fee per GRAM, never past another request in the order decide_loan_requests walks,
-    ;; and with the pool floor rate, share and fee rate of the request it replaces, so a governor change after the close
-    ;; cannot reach a loan through a no-op revision.
-    int close = max(participate_since - auction::base_close_before, auction_close);
-    int shrink? = f? & (now() >= close);
-    if shrink? {
-        throw_if(err::not_accepting_loan_requests, new_request?);
-        borrower_reward_share = old_borrower_reward_share;
-        borrower_fee = old_request_fee;
-    }
-    ;; The rate cap, for normal bids and shrinks alike: a rate of 1/256 per GRAM or more is refused, so
+    ;; The rate cap, for every bid: a rate of 1/256 per GRAM or more is refused, so
     ;; the 40 bits of rate in the sort key never saturate and two different rates cannot tie at the cap.
     ;; It also refuses loan_amount 0, before anything divides by it. Both products are below 2^170.
     throw_unless(err::invalid_parameters, seat_fee * (1 << 48) < loan_amount * (1 << 40));
-    ;; The minimum seat rate, compared exactly, for normal bids only: a shrink is not checked against
-    ;; it, so a minimum raised in the fee-change window cannot refuse a shrink. Before every collateral
-    ;; check, so a bid below the minimum is told so even when its collateral is short too.
-    ifnot shrink? {
-        throw_unless(err::seat_fee_too_low, seat_fee * one_gram >= min_seat_rate * loan_amount);
-    }
-    ;; The pool floor for this loan, rounded up: the governor's rate for a new bid or a revision before
-    ;; the close, the rate of the request it replaces for a shrink after it. A top-up leaves it as it is,
-    ;; a tail fill scales it to the loan it gets, and the pool takes at least that at recovery.
-    int min_payment = 0;
-    if shrink? {
-        min_payment = muldivc(old_min_payment, loan_amount, old_loan_amount);
-    } else {
-        min_payment = muldivc(pool_floor_rate(auction_floors), loan_amount, one_gram);
-    }
+    ;; The minimum seat rate, compared exactly. Before every collateral check, so a bid below the minimum is told
+    ;; so even when its collateral is short too.
+    throw_unless(err::seat_fee_too_low, seat_fee * one_gram >= min_seat_rate * loan_amount);
+    ;; The pool floor for this loan, rounded up: the governor's rate at the time of the bid. A top-up leaves it as
+    ;; it is, a tail fill scales it to the loan it gets, and the pool takes at least that at recovery.
+    int min_payment = muldivc(pool_floor_rate(auction_floors), loan_amount, one_gram);
     ( int total_fee, _, _ ) = request_loan_fee();
     int incoming_ton = get_incoming_value().pair_first();
     int stake_amount = incoming_ton - total_fee + old_stake_amount;
@@ -1180,10 +1143,8 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     ;; stake ceiling, which follows the elector's limit on a stake next to the smallest elected one. The signed
     ;; max_factor must be config 17's, or the elector would hand back part of the stake unearned. A cap below the
     ;; ceiling is raised to it, not refused: the cap protects a borrower from stake above the elector's limit, which the
-    ;; ceiling stays under, but it can no longer be set so low that the leftover is left unlent. On a shrink a cap is
-    ;; raised to the ceiling only when the old one was 0, else to the lower of the ceiling and the old cap, so a ceiling
-    ;; that rose since the bid cannot refuse the shrink and a shrink cannot bring back a cap below the ceiling. The
-    ;; raised value is what the request stores. 0 is no cap of the borrower's own. See
+    ;; ceiling stays under, but it can no longer be set so low that the leftover is left unlent. The raised value is
+    ;; what the request stores. 0 is no cap of the borrower's own. See
     ;; docs/specs/2026-12-12-loan-size-limits.md.
     throw_unless(err::insufficient_funds, loan_amount >= min_loan * one_gram);
     throw_unless(err::invalid_parameters, loan_amount + stake_amount <= stake_limit);
@@ -1192,26 +1153,17 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
         new_stake_msg.begin_parse().skip_bits(288).preload_uint(32) >= config_max_stake_factor
     );
     if max_stake {
-        int cap_floor = stake_limit;
-        if shrink? & (old_max_stake > 0) {
-            cap_floor = min(stake_limit, old_max_stake);
-        }
-        max_stake = max(max_stake, cap_floor);
+        max_stake = max(max_stake, stake_limit);
     }
     ;; A cap below what the borrower already stakes without any accrual could never be honoured.
     throw_if(err::invalid_parameters, max_stake & (max_stake < loan_amount + stake_amount));
     throw_if(err::stopped, stopped?);
-    if shrink? {
-        throw_unless(err::not_accepting_loan_requests, loan_amount <= old_loan_amount);
-        ;; The exact seat fee per GRAM, not the rounded rate of the sort key: a lower key is always "not
-        ;; higher", so checking only the key would let a bidder cut its rate once nobody can answer.
-        ;; Both products are below 2^240.
-        throw_unless(err::not_accepting_loan_requests, seat_fee * old_loan_amount >= old_seat_fee * loan_amount);
-        ;; max_stake is compared after the raise to the ceiling above; 0 is uncapped.
-        throw_unless(
-            err::not_accepting_loan_requests,
-            (old_max_stake == 0) | ((max_stake > 0) & (max_stake <= old_max_stake))
-        );
+    ;; The last window: in the last `extension` seconds before participate_since an extension can no longer give the
+    ;; others a full window to answer, so a revision may not lower its loan or its exact seat fee per GRAM there. The
+    ;; exact rate, not the rounded rate of the sort key. Both products are below 2^240. The cap is not restricted.
+    if (~ new_request?) & (now() + auction::extension > participate_since) {
+        throw_if(err::not_accepting_loan_requests, loan_amount < old_loan_amount);
+        throw_if(err::not_accepting_loan_requests, seat_fee * old_loan_amount < old_seat_fee * loan_amount);
     }
 
     builder request = pack_request(
@@ -1222,34 +1174,20 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     size += 1;
 
     int sort_key = request_sort_key(seat_fee, loan_amount);
-    ;; A shrink's key can rise through rounding and the smaller-loan tie-break while its exact rate
-    ;; holds. That is allowed only when it passes nobody: no other key in (old, new] -- sorted no longer
-    ;; holds this request -- and no lower-address peer left behind in the old bucket.
-    if shrink? & (sort_key > old_sort_key) {
-        ( int next_key, _, int next? ) = sorted.udict_get_next?(120, old_sort_key);
-        if next? {
-            throw_if(err::not_accepting_loan_requests, next_key <= sort_key);
-        }
-        throw_if(err::not_accepting_loan_requests, lower_peer?);
-    }
     ( cell bucket, _ ) = sorted.udict_get_ref?(120, sort_key);
     bucket~udict_set_builder(256, borrower_addr, begin_cell());
     sorted~udict_set_ref(120, sort_key, bucket);
 
-    ;; A normal bid in the last `extension` seconds before the close moves the close; the stored close only
-    ;; grows, and is never written past participate_since. A shrink never moves it.
-    ifnot shrink? {
-        if now() >= close - auction::extension {
-            auction_close = max(auction_close, min(now() + auction::extension, participate_since));
-        }
+    ;; A bid in the last `extension` seconds before the close moves the close; the stored close only
+    ;; grows, and is never written past participate_since.
+    if now() >= close - auction::extension {
+        auction_close = max(auction_close, min(now() + auction::extension, participate_since));
     }
 
     ( int max_validators, _, _ ) = get_validators_config();
     max_validators = min(max_validators, 100); ;; before increasing 100, check gas usage using MaxGas
-    ;; A shrink never grows size, so it can only exceed max_validators after config 16 lowered it; the
-    ;; eviction would then remove a bottom borrower who cannot come back after the close. The eviction
-    ;; removes the lowest key: the lowest seat fee rate, then the larger loan, then the higher address.
-    if (size > max_validators) & (~ shrink?) {
+    ;; The eviction removes the lowest key: the lowest seat fee rate, then the larger loan, then the higher address.
+    if size > max_validators {
         ( int last_sort_key, slice v, _ ) = sorted~udict_delete_get_min?(120);
         cell last_bucket = v~load_ref();
         ( int last_borrower_addr, _, _ ) = last_bucket~udict_delete_get_max?(256);
@@ -2539,13 +2477,13 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     );
 }
 
-;; Whether no normal (non-shrink) bid can land for the open round, the one get_times names: its
-;; participation is past open (request_loan_v2 refuses every bid), or it is open and its close has passed
-;; (only shrinks land, which are not checked against the minimum seat rate), or it has none yet and
-;; participate_since has passed (a first bid lands until then: the soft close applies only to a round
+;; Whether no request can land for the open round, the one get_times names: its
+;; participation is past open (request_loan_v2 refuses every bid), or it is open and its close or
+;; participate_since has passed (request_loan_v2 refuses every request after either), or it has none yet
+;; and participate_since has passed (a first bid lands until then: the soft close applies only to a round
 ;; with a participation). The same cases as get_auction_close, except the last. It opens by
-;; participate_since at the latest, since an extension never passes it, and stays open until the round
-;; starts.
+;; participate_since at the latest, also when a config 15 change moves participate_since below a stored
+;; close, and stays open until the round starts. The minimum loan may be raised only while it is false.
 int seat_fee_change_window?() inline {
     ( _, int participate_since, _, int next_round_since, _, _ ) = get_times();
     ( slice ps, int f? ) = participations.udict_get?(32, next_round_since);
@@ -2556,7 +2494,7 @@ int seat_fee_change_window?() inline {
     if state != participation::open {
         return true;
     }
-    return now() >= max(participate_since - auction::base_close_before, auction_close);
+    return now() >= min(max(participate_since - auction::base_close_before, auction_close), participate_since);
 }
 
 ;; The minimum seat rate, in nanoGRAM per GRAM lent, and where every loan's seat fee goes. A normal bid
@@ -2678,13 +2616,66 @@ int seat_fee_change_window?() inline {
             >= config_min_stake + fee::new_stake_confirmation
     );
     ;; The pool floor rate changes only in the fee-change window, like the seat rate: a raise while bids
-    ;; are open would make bids in flight fail the collateral check. The stake floors may change at any
-    ;; time, as before.
+    ;; are open would make bids in flight fail the collateral check. The minimum loan may be lowered at any
+    ;; time, but raised only outside the window: a raise after the close would change who is lent at decide.
+    ;; The halter raises it with set_min_loan. See docs/specs/2026-12-14-close-ends-revisions-and-halter-min-loan.md.
     if new_pool_floor_rate != pool_floor_rate(auction_floors) {
         throw_unless(err::seat_fee_change_window, seat_fee_change_window?());
     }
+    if new_min_request_stake > min_request_stake(auction_floors) {
+        throw_if(err::seat_fee_change_window, seat_fee_change_window?());
+    }
 
     auction_floors = (new_pool_floor_rate << 64) + (new_min_request_stake << 32) + new_stake_cap_floor;
+
+    builder excess = begin_cell()
+        .store_uint(op::gas_excess, 32)
+        .store_uint(query_id, 64);
+    send_msg(false, src.to_builder(), null(), excess, 0, send::remaining_value + send::ignore_errors);
+
+    loan_config = pack_loan_config(
+        governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, min_seat_rate,
+        seat_fee_recipient, loan_codes,
+        last_measured_rate, previous_measured_rate, margin, assumed_fine
+    );
+}
+
+;; The minimum loan (whole GRAM) alone, from the governor or the halter. The governor may store any value that
+;; passes the checks of set_auction_floors_v2; the halter only a value strictly above the stored one, so it can follow
+;; the elector's smallest electable stake up but never lower it. A raise lands only outside the fee-change window, by
+;; anyone: a raise after the close would change who is lent at decide. The pool floor rate and the retired slot are
+;; kept. See docs/specs/2026-12-14-close-ends-revisions-and-halter-min-loan.md.
+() set_min_loan(slice src, slice s) impure inline {
+    unpack_extension();
+    ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors
+    , int min_seat_rate, slice seat_fee_recipient, cell loan_codes
+    , int last_measured_rate, int previous_measured_rate, int margin, int assumed_fine
+    ) = unpack_loan_config();
+
+    int query_id = s~load_uint(64);
+    int new_min_request_stake = s~load_uint(32);
+    s.end_parse();
+
+    int old_min_request_stake = min_request_stake(auction_floors);
+    if ~ equal_slice_bits(src, governor) {
+        throw_unless(err::access_denied, equal_slice_bits(src, halter));
+        throw_unless(err::access_denied, new_min_request_stake > old_min_request_stake);
+    }
+    ;; A minimum of 0 would make the stake ceiling 0, and a ceiling under the least stake config 17 allows plus the
+    ;; confirmation fee would refuse every bid. The ceiling is computed with this message's config 17.
+    throw_if(err::invalid_parameters, new_min_request_stake == 0);
+    ( int config_min_stake, int config_max_stake, _, int config_max_stake_factor ) = get_stake_config();
+    throw_unless(
+        err::invalid_parameters,
+        stake_ceiling(new_min_request_stake, config_max_stake, config_max_stake_factor)
+            >= config_min_stake + fee::new_stake_confirmation
+    );
+    if new_min_request_stake > old_min_request_stake {
+        throw_if(err::seat_fee_change_window, seat_fee_change_window?());
+    }
+
+    auction_floors = (pool_floor_rate(auction_floors) << 64) + (new_min_request_stake << 32)
+        + (auction_floors & 0xFFFFFFFF);
 
     builder excess = begin_cell()
         .store_uint(op::gas_excess, 32)
@@ -3490,6 +3481,9 @@ int calculate_min_coins() inline_ref {
     if op == op::set_assumed_fine {
         return set_assumed_fine(src, s);
     }
+    if op == op::set_min_loan {
+        return set_min_loan(src, s);
+    }
 
     if op == op::set_deposit_pricing {
         return set_deposit_pricing(src, s);
@@ -3848,8 +3842,8 @@ var get_participation(int round_since) method_id {
 ;;   0  round_since is the next round and nobody has bid yet: anyone may bid until participate_since,
 ;;      and a first bid at or after base_close - auction::extension sets the close to
 ;;      auction::extension seconds after it;
-;;   1  the next round, open: new bids while now < min(close, participate_since), shrink revisions of
-;;      a standing request from close until participate_since;
+;;   1  the next round, open: new bids and revisions of a standing request while
+;;      now < min(close, participate_since), nothing after;
 ;;   2  anything else (another round, or a round past open): nobody may bid; the times are 0.
 ;; Readers use min(close, participate_since): a config change can move participate_since below the stored close.
 (int, int, int, int) get_auction_close(int round_since) method_id {

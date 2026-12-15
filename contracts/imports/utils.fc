@@ -322,7 +322,7 @@ int request_sort_key(int seat_fee, int loan_amount) inline_ref {
     ;; and 80 for the loan amount complement. That is an exact fit, so the sorted dict is keyed at 120
     ;; and nothing here may widen without widening that too. The rate part never saturates: the treasury
     ;; refuses a bid with seat_fee * 2^48 >= 2^40 * loan_amount (a rate of 1/256 per GRAM or more), for
-    ;; normal bids and shrinks alike, so two different rates cannot tie at a cap. Within 2^-48 per
+    ;; every bid, so two different rates cannot tie at a cap. Within 2^-48 per
     ;; nanoGRAM two rates tie and fall through to the loan amount, where the smaller loan wins (and in a
     ;; bucket, the lower address). The reward share is not in the key: it is the protocol's, the same for
     ;; every request. See docs/specs/2026-12-09-seat-fee-auction.md.

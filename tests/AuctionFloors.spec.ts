@@ -252,12 +252,36 @@ describe('Auction Floors', () => {
     // (docs/specs/2026-12-09-seat-fee-auction.md), so the helper opens it through the config: for the
     // call, the current validator set ends so that participate_since of the round it names is now, with
     // no participation for that round. The config is put back after.
+    // The pool floor rate changes only inside the fee-change window and a raise of the minimum loan only outside it,
+    // so a call that does both is sent as two: the rate first, inside the window, then the minimum.
     async function setFloors(poolFloorRate: bigint, minRequestStake: bigint, stakeCapFloor: bigint) {
+        const stored = await treasury.getTreasuryState()
+        const rateChanges = poolFloorRate !== stored.poolFloorRate
+        const raises = minRequestStake > (stored.minRequestStake ?? 0n)
+        if (rateChanges && raises) {
+            await setFloorsOnce(poolFloorRate, stored.minRequestStake ?? 0n, stakeCapFloor, true)
+            return setFloorsOnce(poolFloorRate, minRequestStake, stakeCapFloor, false)
+        }
+        return setFloorsOnce(poolFloorRate, minRequestStake, stakeCapFloor, rateChanges)
+    }
+
+    async function setFloorsOnce(
+        poolFloorRate: bigint,
+        minRequestStake: bigint,
+        stakeCapFloor: bigint,
+        inWindow: boolean,
+    ) {
         const saved = blockchain.config
         const times = await treasury.getTimes()
         const gap = times.nextRoundSince - times.participateSince
         const electedFor = times.nextRoundSince - times.currentRoundSince
-        setConfig(blockchain, config.currentValidators, createVset(nowSec() + gap - electedFor, nowSec() + gap))
+        if (inWindow) {
+            setConfig(blockchain, config.currentValidators, createVset(nowSec() + gap - electedFor, nowSec() + gap))
+        }
+        if (!inWindow) {
+            // a round that started just now: its participate_since is hours away, so a raise lands
+            setConfig(blockchain, config.currentValidators, createVset(nowSec() - 100n, nowSec() - 100n + electedFor))
+        }
         try {
             const result = await treasury.sendSetAuctionFloorsV2(governor.getSender(), {
                 value: '1',

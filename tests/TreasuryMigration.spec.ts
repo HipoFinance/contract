@@ -250,6 +250,54 @@ describe('Treasury Migration', () => {
         }
     })
 
+    it('should refuse a revision between the close and participate_since after the upgrade, and leave the request alone', async () => {
+        const { blockchain, treasury, governor } = await stand()
+        const times = await treasury.getTimes()
+        expect(times.nextRoundSince).toEqual(nextRoundSince)
+        const participation = (await treasury.getTreasuryState()).participations.get(nextRoundSince)
+        const id = [...(participation?.requests?.keys() ?? [])][0]
+        const request = participation?.requests?.get(id)
+        if (request === undefined) throw new Error('the live fixture has no request in the next round')
+        const borrower = Address.parseRaw('0:' + id.toString(16).padStart(64, '0'))
+        const standing = await treasury.getLoanRequest(nextRoundSince, borrower)
+        expect(standing.found).toBe(true)
+
+        // between the close and participate_since: the close is the later of the base close and the stored one
+        const participateSince = Number(times.participateSince)
+        const close = Math.max(
+            participateSince - 14400,
+            Number((await treasury.getParticipation(nextRoundSince)).stakeHeldUntil),
+        )
+        const at = Math.min(close + 60, participateSince - 1)
+        expect(at).toBeGreaterThanOrEqual(close)
+        blockchain.now = at
+
+        const revise = () =>
+            treasury.sendRequestLoanV2(blockchain.sender(borrower), {
+                value: toNano('1'),
+                roundSince: nextRoundSince,
+                loanAmount: request.loanAmount,
+                seatFee: request.seatFee ?? 0n,
+                maxStake: request.maxStake ?? 0n,
+                newStakeMsg: request.newStakeMsg,
+            })
+
+        const up = await upgradeToReleased(blockchain, treasury, governor)
+        expectTreasurySucceeded(up.transactions)
+        const stateBefore = await readStorage(blockchain, treasuryAddress)
+        const refused = await revise()
+        expect(refused.transactions).toHaveTransaction({
+            from: borrower,
+            to: treasuryAddress,
+            body: bodyOp(op.requestLoanV2),
+            success: false,
+            exitCode: 201, // err::not_accepting_loan_requests
+        })
+        expect(refused.transactions).toHaveTransaction({ from: treasuryAddress, to: borrower, inMessageBounced: true })
+        expect((await readStorage(blockchain, treasuryAddress)).equals(stateBefore)).toBe(true)
+        expect(await treasury.getLoanRequest(nextRoundSince, borrower)).toEqual(standing)
+    })
+
     it('should reject an empty cell rather than treating it as no migrator', async () => {
         // Absent is the only way to say "no migration". An empty cell is not a second way.
         const { blockchain, treasury, governor } = await stand()

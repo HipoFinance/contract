@@ -442,8 +442,8 @@ export async function run(provider: NetworkProvider) {
 }
 
 // What request_loan lets in for an open round right now, from get_auction_close and this machine's
-// clock: new bids before the close (four hours before participate_since, moved later by a late bid),
-// only shrinks of a standing request from the close until participate_since, and nothing after it.
+// clock: bids and revisions before the close (four hours before participate_since, moved later by a late
+// bid), and nothing from the close on.
 // The contract compares with the time of the block that takes the message, so near a boundary a message
 // sent now may land on the other side of it.
 function showAuctionClose(auction: AuctionClose | undefined, c: Palette) {
@@ -453,7 +453,7 @@ function showAuctionClose(auction: AuctionClose | undefined, c: Palette) {
     }
     if (auction.status !== 1n) {
         // An open participation that is not the next round's: request_loan refuses every message for it.
-        console.info('                %s %s', label, c.red('closed: not the next round, no bid or shrink lands'))
+        console.info('                %s %s', label, c.red('closed: not the next round, no request lands'))
         return
     }
     const now = BigInt(Math.floor(Date.now() / 1000))
@@ -473,7 +473,7 @@ function showAuctionClose(auction: AuctionClose | undefined, c: Palette) {
         console.info(
             '                %s %s %s %s',
             label,
-            c.yellow('closed to new bids, shrinks allowed until'),
+            c.yellow('closed: no request lands until'),
             formatDate(ps),
             left(ps),
         )
@@ -540,7 +540,7 @@ function showRequests(
             const maxStake = request?.maxStake ?? 0n
             // rate is what the auction ranks the bid on: its seat fee per GRAM lent, in GRAM per million, and
             // what min_seat_rate is compared with. Red when below a minimum that is on: a request stored
-            // before it, a shrink, or one the minimum now refuses if it is sent again. min is the pool floor
+            // before it, or one the minimum now refuses if it is sent again. min is the pool floor
             // of the loan. A treasury before the seat fee auction shows the old bid columns instead.
             if (minSeatRate < 0n) {
                 const eff = request == null ? 0n : legacyBidEfficiency(request)

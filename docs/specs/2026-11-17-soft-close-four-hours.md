@@ -2,6 +2,8 @@
 
 **Status:** implemented, deployed 2026-11-22 09:33:56 UTC (treasury code `5f22ab65…`)
 
+Amended by docs/specs/2026-12-14-close-ends-revisions-and-halter-min-loan.md: nothing lands after the close, so the shrink and its checks are removed, and the halter may raise the minimum loan.
+
 ## Problem
 
 A borrower can place or replace a loan request until `participate_since`, 15 minutes before the

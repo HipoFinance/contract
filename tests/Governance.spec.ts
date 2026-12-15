@@ -576,10 +576,10 @@ describe('Governance', () => {
                     treasury.sendSetAuctionFloorsV2(governor.getSender(), {
                         value: '0.1',
                         poolFloorRate: 0n,
-                        minRequestStake: 300001n,
+                        minRequestStake: 299999n, // a lowering: a raise lands only outside the fee-change window
                         stakeCapFloor: 0n,
                     }),
-                () => (expected.floors = [0n, 300001n, 0n]),
+                () => (expected.floors = [0n, 299999n, 0n]),
             ],
             [
                 // a recipient change alone needs no window

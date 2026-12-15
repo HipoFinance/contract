@@ -151,21 +151,26 @@ collateral sets no limit on a top-up. If config 40 rose after the bid and even `
 the loan gets no top-up. `recover_stake_result` still bounds what it collects at `reward + stake_amount`,
 as a last guard.
 
-**Loan size limits.** The governor sets one number, the minimum loan `L_min` (`min_request_stake` in
+**Loan size limits.** The governor sets one number, the minimum loan (`min_request_stake` in
 `auction_floors`, whole GRAM). The stake ceiling follows from it and config 17 of the network:
 
-    T = min(floor(L_min × 10^9 × max_stake_factor / 65536), max_stake)      (config 17)
+    stake ceiling = min(floor(minimum loan × 10^9 × max_stake_factor / 65536), max_stake)      (config 17)
 
-It is 4.5 × `L_min` on mainnet, the elector's own rule (it elects at most 4.5 times the smallest elected
-stake), so `L_min` is kept close to the lowest stake a newcomer could be elected with. `request_loan_v2`
-refuses a bid when `L < L_min` (exit 102), when `L + S > T` (exit 109), or when the max_factor signed in
-its stake message is below config 17's (exit 109). A non-zero `max_stake` below `T` is raised to `T` and
-the request stores the raised value; 0 still means no cap of the borrower's own. A shrink after the close
-is held to the same checks, and its cap becomes `T` when the old one was 0, else `min(T, old cap)`. The
-slot that held `stake_cap_floor` is retired: always 0, never read, and the setter refuses anything else.
-`set_auction_floors_v2` also refuses `L_min = 0` and an `L_min` whose `T` is under config 17's
-`min_stake` plus 1 GRAM. The governor reviews `L_min` monthly; the contract has no time lock, so an urgent
-change is never blocked. See `docs/specs/2026-12-12-loan-size-limits.md`.
+It is 4.5 times the minimum loan on mainnet, the elector's own rule (it elects at most 4.5 times the
+smallest elected stake), so the minimum loan is kept close to the lowest stake a newcomer could be elected
+with (the electable line). `request_loan_v2` refuses a bid when the loan is below the minimum loan (exit
+102), when the loan plus collateral is above the stake ceiling (exit 109), or when the max_factor signed
+in its stake message is below config 17's (exit 109). A non-zero `max_stake` below the stake ceiling is
+raised to it and the request stores the raised value; 0 still means no cap of the borrower's own. A
+revision is a new bid under the same checks, and nothing lands after the close. The slot that held
+`stake_cap_floor` is retired: always 0, never read, and the setter refuses anything else.
+`set_auction_floors_v2` and `set_min_loan` also refuse a minimum loan of 0 and one whose stake ceiling is
+under config 17's `min_stake` plus 1 GRAM. The governor may set any value. The halter may only raise the
+minimum loan, with `set_min_loan`, and a raise by anyone lands only while bids are open: from the close
+until the next round starts the treasury refuses it with exit 113. So decide never runs under a minimum
+higher than the one bidders saw at the close. A raise refuses later bids below the new minimum; requests
+already standing stay. See `docs/specs/2026-12-12-loan-size-limits.md` and
+`docs/specs/2026-12-14-close-ends-revisions-and-halter-min-loan.md`.
 
 **The tail fill.** In `decide_loan_requests`, a bid with `L ≤ available` is lent whole, in rank order. The
 first bid that does not fit is lent what is left, `L′ = available`, when `L′ ≥ L_min` and
@@ -215,33 +220,31 @@ The old ops `request_loan`, `set_seat_fee` and `set_auction_floors` are refused 
 The units of the new setters differ from the old ones, so a multisig transaction built with the old
 units fails and does not set a wrong value.
 
-**The auction has a soft close.** New bids stop at the close E = max(B, S), where B is four hours
-before `participate_since` (`auction::base_close_before`). An accepted bid in the last 15 minutes
-before E (`auction::extension`) sets S := max(S, min(now + 15 min, participate_since)). So an outbid
-borrower always has 15 minutes to answer, and the last move before `participate_since` costs a sniper
-about sixteen paid requests. In a round nobody has bid in yet, the first bid after B opens such a
-window. S lives in the open participation's `stake_held_until` slot. `get_auction_close` returns it
+**The auction has a soft close.** Bids stop at the close, the later of the base close and the stored
+close, where the base close is four hours before `participate_since` (`auction::base_close_before`).
+An accepted bid in the last 15 minutes before the close (`auction::extension`) moves the stored close
+to the smaller of 15 minutes after now and `participate_since`. So an outbid borrower always has 15
+minutes to answer, and the last move before `participate_since` costs a sniper about sixteen paid
+requests. In a round nobody has bid in yet, the first bid after the base close opens such a window. The
+stored close lives in the open participation's `stake_held_until` slot. `get_auction_close` returns it
 without the reader knowing that.
 
-From E until `participate_since`, a borrower may only shrink its own standing request, and nobody
-new may enter. A shrink may not:
-- enlarge the loan;
-- lower the exact seat fee rate (`seat_fee × old_loan ≥ old_seat_fee × loan`);
-- raise `max_stake`;
-- pass another request in the order `decide_loan_requests` walks. Its key may rise only if no
-  other key lies in (old, new], and no lower-address peer is left in its old bucket.
+From the close until `participate_since`, every `request_loan_v2` is refused with exit 201 and
+bounced: a new bid and a revision of a standing request alike, whatever it asks for. The refusal
+comes before any state is written, so the standing request is unchanged. Before the close a revision
+may move in any direction and is priced at the current reward share, borrower fee rate and pool floor
+rate, and checked against the minimum seat rate, like a new bid.
 
-A shrink also:
-- keeps the reward share, the fee rate and the pool floor rate of the request it replaces;
-- is not checked against the minimum seat rate, so a minimum raised in the fee-change window cannot
-  refuse it;
-- never moves E;
-- never runs the max_validators eviction.
+In the last window, the last 15 minutes before `participate_since`, nobody could answer an extension, so
+a revision may not lower its loan or its exact seat fee rate (`seat_fee × old_loan_amount` below
+`old_seat_fee × loan_amount` is refused with 201). New bids and revisions that keep or raise both still
+land. A borrower that raises its loan there keeps its rate by rounding the new seat fee up.
 
-The point of shrinks is to let a loan made too large by withdrawals still fit. A shrink can still
-let a request that was skipped for want of room fit ahead of a lower-ranked one; that request
-outranked the other at the close, and this was accepted. See
-`docs/specs/2026-11-17-soft-close-four-hours.md`.
+Shrinking after the close is gone. It let a bidder fill the pool before the close and cut its loan once
+nobody could answer, which left the room idle. The tail fill in `decide_loan_requests` now lends a loan
+that late withdrawals made too large what is left, with no message from its borrower. See
+`docs/specs/2026-11-17-soft-close-four-hours.md` and
+`docs/specs/2026-12-14-close-ends-revisions-and-halter-min-loan.md`.
 
 ### The borrower fee
 
@@ -280,19 +283,19 @@ sets together with the minimum seat rate (`set_seat_rate`, at most `fee::max_sea
 nanoGRAM per GRAM lent, which is 1,000 GRAM per million). See `docs/specs/2026-12-09-seat-fee-auction.md`,
 which replaced the flat fee of `docs/specs/2026-12-01-seat-fee.md`.
 
-- **There is a minimum rate.** A normal bid with `seat_fee × 10^9 < min_seat_rate × loan_amount` is
+- **There is a minimum rate.** A bid with `seat_fee × 10^9 < min_seat_rate × loan_amount` is
   refused with `err::seat_fee_too_low` (114) and its collateral bounces. The rate is stored in the
-  `loan_config` slot that held the flat fee, which keeps the name `seat_fee` in storage. It, the pool
-  floor rate and the recipient change only in the fee-change window, when no normal bid can land for the
-  open round (`err::seat_fee_change_window`, 113). A change of the recipient alone, or of the minimum loan
-  alone, is allowed at any time.
+  `loan_config` slot that held the flat fee, which keeps the name `seat_fee` in storage. It and the pool
+  floor rate change only in the fee-change window, when no request can land for the open round: from
+  its close or `participate_since`, whichever comes first, until the round starts
+  (`err::seat_fee_change_window`, 113). A raise of the minimum loan lands only outside that window. A
+  change of the recipient alone, or a lowering of the minimum loan, is allowed at any time.
 - **It is charged last.** At recovery the order is punishment, the pool, the burner, the seat fee, then
   the borrower, and the fee is `min(collateral left, F)`. So `treasury_reward`, `new_coins`, the
   exchange rate, the deposit price and the burn are exactly what they would be with no fee, and the fee
   only ever takes what the borrower would otherwise get back.
 - **It is committed at request time.** `request_loan_v2` requires collateral covering
-  `m + burn floor + F + max punishment`, so a bid it cannot pay is refused with 102. A shrink after the
-  soft close keeps its pool floor rate and may not lower its rate. The top-up leaves `m` and `F` as they
+  `m + burn floor + F + max punishment`, so a bid it cannot pay is refused with 102. The top-up leaves `m` and `F` as they
   are, and its size is limited so the collateral still covers the fine (see *The room a loan has for a
   top-up*).
 - **Every staked loan pays it**, including one whose stake the elector rejects, so winning loans with
@@ -407,7 +410,7 @@ and `withdraw_surplus` cannot reach it either. See
 ## Governance and operations
 
 Two privileged roles live in the treasury extension: the **governor** (parameter changes,
-upgrades, surplus withdrawal, profit recipient) and the **halter** (emergency stop). Key
+upgrades, surplus withdrawal, profit recipient) and the **halter** (emergency stop, and raising the assumed fine and the minimum loan, never lowering them). Key
 operations, each with a graph and a script in `scripts/`:
 
 - Governor handover is two-step with a 24-hour delay (`propose_governor` →

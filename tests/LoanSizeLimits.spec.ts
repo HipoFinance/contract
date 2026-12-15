@@ -182,7 +182,6 @@ describe('Loan size limits', () => {
         await deploy()
     })
 
-
     // config 17: min_stake, max_stake (whole GRAM) and max_stake_factor (1/65536)
     function setStakeConfig(minStake: bigint, maxStake: bigint, factor: bigint) {
         setConfig(
@@ -274,6 +273,7 @@ describe('Loan size limits', () => {
 
     const INSUFFICIENT = 102 // err::insufficient_funds
     const INVALID = 109 // err::invalid_parameters
+    const NOT_ACCEPTING = 201 // err::not_accepting_loan_requests
 
     // T = 680,000 * 4.5 = 3,060,000 GRAM
     it('should refuse a loan below the minimum, and accept one at it', async () => {
@@ -334,17 +334,22 @@ describe('Loan size limits', () => {
         expect((await treasury.getLoanRequest(round.until1, none.borrower.address)).maxStake).toEqual(0n)
     })
 
-    it('should hold a shrink after the close to the same checks', async () => {
+    it('should hold a revision to the raised minimum while bids are open, and leave the standing request alone', async () => {
         const round = await openRound()
         const early = round.B - 1000
-        const late = round.B + 100
         const first = await bid(round, 'first', { loan: '1000000', collateral: '1000', maxStake: '3500000', at: early })
         accepted(first.result, first.borrower.address)
-        // the governor raises L_min after the bid: T = 800,000 * 4.5 = 3,600,000, above the standing cap
+        const standing = await treasury.getLoanRequest(round.until1, first.borrower.address)
+        // the governor raises L_min while bids are open: T = 800,000 * 4.5 = 3,600,000, above the standing cap
         const raised = await setFloors(800000n)
         expect(raised.transactions).toHaveTransaction({ to: treasury.address, success: true })
-        const shrink = async (borrower: SandboxContract<TreasuryContract>, loan: string, maxStake: string, maxFactor?: bigint) => {
-            blockchain.now = late
+        const revise = async (
+            borrower: SandboxContract<TreasuryContract>,
+            loan: string,
+            maxStake: string,
+            maxFactor?: bigint,
+        ) => {
+            blockchain.now = early + 10
             const loanAddress = await treasury.getLoanAddress(borrower.address, round.until1)
             return treasury.sendRequestLoanV2(borrower.getSender(), {
                 value: fees.requestLoanFee,
@@ -355,21 +360,24 @@ describe('Loan size limits', () => {
                 newStakeMsg: await createNewStakeMsg(loanAddress, round.until1, maxFactor),
             })
         }
-        // below the new minimum, over T and a low max_factor are each refused
-        refused(await shrink(first.borrower, '799999', '3500000'), first.borrower.address, INSUFFICIENT)
-        refused(await shrink(first.borrower, '900000', '3500000', 294911n), first.borrower.address, INVALID)
-        // keeping its cap: stored min(T, old max_stake) = 3,500,000, not raised to T
-        const kept = await shrink(first.borrower, '900000', '3500000')
-        accepted(kept, first.borrower.address)
+        // below the new minimum, over T and a low max_factor are each refused, and the old request stands
+        refused(await revise(first.borrower, '799999', '3500000'), first.borrower.address, INSUFFICIENT)
+        refused(await revise(first.borrower, '3600000', '3500000'), first.borrower.address, INVALID)
+        refused(await revise(first.borrower, '900000', '3500000', 294911n), first.borrower.address, INVALID)
+        expect(await treasury.getLoanRequest(round.until1, first.borrower.address)).toEqual(standing)
+        // a cap below the new T is raised to it, a cap above stays
+        const lower = await revise(first.borrower, '900000', '3500000')
+        accepted(lower, first.borrower.address)
         expect((await treasury.getLoanRequest(round.until1, first.borrower.address)).maxStake).toEqual(
-            toNano('3500000'),
+            toNano('3600000'),
         )
     })
 
-    it('should store T when a shrink adds a cap to a bid that had none', async () => {
+    it('should refuse a revision after the close with 201, and store no cap', async () => {
         const round = await openRound()
         const first = await bid(round, 'first', { loan: '1000000', collateral: '1000', at: round.B - 1000 })
         accepted(first.result, first.borrower.address)
+        const standing = await treasury.getLoanRequest(round.until1, first.borrower.address)
         blockchain.now = round.B + 100
         const loanAddress = await treasury.getLoanAddress(first.borrower.address, round.until1)
         const result = await treasury.sendRequestLoanV2(first.borrower.getSender(), {
@@ -380,10 +388,8 @@ describe('Loan size limits', () => {
             maxStake: '1500000',
             newStakeMsg: await createNewStakeMsg(loanAddress, round.until1),
         })
-        accepted(result, first.borrower.address)
-        expect((await treasury.getLoanRequest(round.until1, first.borrower.address)).maxStake).toEqual(
-            toNano('3060000'),
-        )
+        refused(result, first.borrower.address, NOT_ACCEPTING)
+        expect(await treasury.getLoanRequest(round.until1, first.borrower.address)).toEqual(standing)
     })
 
     it('should refuse every bid when the stored minimum is 0', async () => {
@@ -507,7 +513,11 @@ describe('Loan size limits', () => {
         setConfig(blockchain, config.nextValidators, null)
         const message: Message = {
             info: { type: 'external-in', dest: treasury.address, importFee: 0n },
-            body: beginCell().storeUint(op.participateInElection, 32).storeUint(0, 64).storeUint(round.until1, 32).endCell(),
+            body: beginCell()
+                .storeUint(op.participateInElection, 32)
+                .storeUint(0, 64)
+                .storeUint(round.until1, 32)
+                .endCell(),
         }
         const iter = await blockchain.sendMessageIter(message)
         await iter.next()
@@ -565,7 +575,10 @@ describe('Loan size limits', () => {
                 workchain: -1,
                 address: electorAddress,
                 code: electorCode,
-                data: electorConfigToCell({ currentElection: createElectionConfig({ electAt: round.until1 }), credits }),
+                data: electorConfigToCell({
+                    currentElection: createElectionConfig({ electAt: round.until1 }),
+                    credits,
+                }),
                 balance: credit + G(1),
             }),
         )
@@ -607,7 +620,8 @@ describe('Loan size limits', () => {
             decoys.push(d)
             for (const t of d.result.transactions) {
                 const info = t.inMessage?.info
-                if (info?.type === 'internal' && isOp(t.inMessage?.body, op.requestRejected)) evicted.add(idOf(info.dest))
+                if (info?.type === 'internal' && isOp(t.inMessage?.body, op.requestRejected))
+                    evicted.add(idOf(info.dest))
             }
         }
         // every real bid was evicted
@@ -637,7 +651,9 @@ describe('Loan size limits', () => {
         const loan = G(1000000) + 7n
         const seatFee = G(50) + 3n
         const b = await place(round, 'b', { loan, collateral: G(1000), seatFee, maxStake: G(3500000) })
-        const standing = must((await treasury.getTreasuryState()).participations.get(round.until1)?.requests?.get(b.addr))
+        const standing = must(
+            (await treasury.getTreasuryState()).participations.get(round.until1)?.requests?.get(b.addr),
+        )
         const V = G('700000.123456789')
         const { staked, lent } = await decide(round, V)
         const r = must(staked.get(b.addr))
@@ -729,7 +745,10 @@ describe('Loan size limits', () => {
         const round = await openRound('4500000')
         const decoys: bigint[] = []
         for (let i = 0; i < 100; i++) {
-            decoys.push((await place(round, 'decoy-' + String(i), { loan: G(3059000), collateral: G(1000), seatFee: G(306) })).addr)
+            decoys.push(
+                (await place(round, 'decoy-' + String(i), { loan: G(3059000), collateral: G(1000), seatFee: G(306) }))
+                    .addr,
+            )
         }
         decoys.sort((a, b) => (a < b ? -1 : 1))
         // the governor cuts the minimum loan after the bids: T = 500,000 * 4.5 = 2,250,000, under every stake

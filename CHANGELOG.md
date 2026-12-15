@@ -21,7 +21,8 @@ This file starts at **2026-07-16**. Earlier history is in the git log.
 **Not deployed** · Migrator `upgrade-code-test/GuardNotDistributing`, rollback `StripBundle202612` · Specs
 [`2026-12-12-loan-size-limits.md`](docs/specs/2026-12-12-loan-size-limits.md),
 [`2026-12-12-leftover-top-up-share-only.md`](docs/specs/2026-12-12-leftover-top-up-share-only.md) and
-[`2026-12-12-deposit-price-from-recent-rewards.md`](docs/specs/2026-12-12-deposit-price-from-recent-rewards.md)
+[`2026-12-12-deposit-price-from-recent-rewards.md`](docs/specs/2026-12-12-deposit-price-from-recent-rewards.md),
+amended by [`2026-12-14-close-ends-revisions-and-halter-min-loan.md`](docs/specs/2026-12-14-close-ends-revisions-and-halter-min-loan.md)
 
 One upgrade for three fixes. A report on 2026-12-11 showed that a bid has no upper bound: up to 100 decoy
 bids larger than the pool can lend evict every real bid and the round lends nothing. The seat fee auction
@@ -50,11 +51,36 @@ network pays, which let a timed deposit take part of a reward.
   The governor resets the assumed fine to 0 once the upgrade round has left `distributing`. The guard
   migrator refuses while a round is `distributing`. The rollback to `7cc86109` needs `StripBundle202612`;
   without it the live code cannot parse the new storage.
+- **The close ends every request.** From a round's close until `participate_since`, a revision of a
+  standing request is refused with exit 201, as a new bid already was. A shrink after the close let a
+  bidder fill the pool before the close and cut its loan once nobody could answer, leaving the room idle,
+  and the tail fill now does the one honest job a shrink had. In the last 15 minutes before
+  `participate_since` a revision may not lower its loan or its exact seat fee rate, because the close
+  cannot move past it and nobody could answer. A borrower that raises its loan there rounds the new seat
+  fee up.
+- **The halter may raise the minimum loan.** A new message, `set_min_loan`, sets index 29 alone: the
+  governor any valid value, the halter only a higher one, as with the assumed fine. A raise, by anyone and
+  also through `set_auction_floors_v2`, lands only while bids are open and is refused with exit 113 from
+  the close until the next round starts, so decide never runs under a minimum bidders did not see. The
+  reason is that the minimum has to follow the electable line, which a multisig order is too slow for. The
+  second order of the upgrade now sets 700,000 (the line 675,000 of election 1797213960 plus 25,000).
 - **Getters append.** `get_treasury_state` returns 39 values, the new ones at indices 35 to 38 (the two
   rates, the margin, the assumed fine), and its participation records gain a tail. Index 29 now means the
   minimum loan.
 - **Declined:** a partial fill with a cap and an idle remainder (`2026-12-12-oversized-bid-partial-fill.md`,
   superseded), a separate maximum number for the governor, and a time lock on the setter.
+- **`gas::request_loan` rises from 53,000 to 70,000**, so `request_loan_fee` rises by 17,000 gas at the config 21 price (at most about 7 mGRAM; the live fee is about 0.725 GRAM).
+  A new request or a revision that takes the eviction in a full book whose lowest key is a tie measured
+  up to about 66,000; the fee now covers every accepted path. Borrowers read the fee live.
+- **Declined, close and minimum:** a per-request minimum fill (the electable line is under the minimum
+  today, and the halter's right keeps it there), and a refund at decide of whole loans below a raised
+  minimum (one more way to cancel bids).
+- **Accepted, left open:** a raise while bids are open can invert rank. With a request standing at the old
+  minimum and a higher request whose remainder falls between the old and new minimum, decide lends the
+  lower one whole and the higher loses its round (about 9 to 20 GRAM for the pool). The policy keeps it
+  rare: raise early, and only by what is needed. The halter's raise has no upper bound, since a stolen key
+  can already refuse every bid by stopping the treasury. The contract does not refuse a raise in the last
+  30 minutes before the close; that is the halter's policy.
 - **Accepted, left open:** up to one minimum loan (680,000 GRAM) can idle in a round when what is left
   after the last whole loan is under the minimum and no winner has room. A borrower can arrange it on
   purpose; the live code has the same remainder, and the per-round reports watch for it.

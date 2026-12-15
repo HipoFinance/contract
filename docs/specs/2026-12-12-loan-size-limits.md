@@ -2,6 +2,8 @@
 
 **Status:** approved
 
+Amended by docs/specs/2026-12-14-close-ends-revisions-and-halter-min-loan.md: nothing lands after the close, so the shrink and its checks are removed, and the halter may raise the minimum loan.
+
 Replaces `2026-12-12-oversized-bid-partial-fill.md` (approved earlier on 2026-12-12, then simplified
 at the owner's request the same day). Amends `2026-12-12-leftover-top-up-share-only.md`.
 

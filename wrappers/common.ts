@@ -80,6 +80,7 @@ export const op = {
     setSeatFee: 0x13d0fae9,
     setSeatRate: 0x2e17c4b1,
     setAssumedFine: 0xe1438da8,
+    setMinLoan: 0x62215c27,
     setDepositPricing: 0x6046542a,
     participateInElection: 0x574a297b,
     decideLoanRequests: 0x6a31d344,

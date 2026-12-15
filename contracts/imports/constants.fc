@@ -108,6 +108,7 @@ const int op::set_reward_share = 0x5e2c7a08;
 const int op::set_auction_floors_v2 = 0x233420ab;
 const int op::set_seat_rate = 0x2e17c4b1;
 const int op::set_assumed_fine = 0xe1438da8;
+const int op::set_min_loan = 0x62215c27;
 const int op::set_deposit_pricing = 0x6046542a;
 const int op::set_rounds_imbalance = 0x1b4463b6;
 const int op::set_deficit = 0x75be0d1a;
@@ -222,7 +223,7 @@ const int gas::migrate_wallet_cost = 14796;
 const int gas::proxy_merge_wallet = 7841;
 const int gas::merge_wallet = 7443;
 
-const int gas::request_loan = 53000;
+const int gas::request_loan = 70000;
 const int gas::participate_in_election = 33000;
 const int gas::decide_loan_requests = 30000;
 const int gas::process_loan_requests = 33000;
@@ -258,9 +259,9 @@ const int fee::max_seat_rate = 1000000;
 ;; The auction floors' stakes are stored in whole GRAM; this turns them into nanoGRAM.
 const int one_gram = 1000000000;
 
-;; The soft close of the loan auction, in seconds. New bids stop at participate_since minus
-;; base_close_before; an accepted bid in the last `extension` seconds before the close moves it to
-;; now + extension, never past participate_since. After the close only shrink revisions are taken.
+;; The soft close of the loan auction, in seconds. Every request, new bid or revision, stops at
+;; participate_since minus base_close_before; an accepted bid in the last `extension` seconds before the close
+;; moves it to now + extension, never past participate_since. After the close nothing is taken.
 ;; See docs/specs/2026-11-17-soft-close-four-hours.md.
 const int auction::base_close_before = 14400; ;; 4 hours
 const int auction::extension = 900; ;; 15 minutes

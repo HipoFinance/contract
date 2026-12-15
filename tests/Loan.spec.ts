@@ -931,9 +931,9 @@ describe('Loan', () => {
         expect(treasuryState.totalBorrowersStake).toBeGramValue('0')
         expect(treasuryState.totalRequestFees).toBeGramValue('0') // released with the requests
         expect(treasuryState.previousRate).toBe(1_000_000_000n)
-        // 1 nanoGRAM above the 7cc86109 figure: the treasury pays its own gas, and the bundle's longer
-        // loan_config and participation records cost a little more of it.
-        expect(treasuryState.currentRate).toBe(1_000_160_482n)
+        // The treasury pays its own gas, so the rate follows the code's gas: with the close ending every request
+        // the figure is 1 nanoGRAM under the earlier bundle build's.
+        expect(treasuryState.currentRate).toBe(1_000_160_481n)
 
         accumulateFees(result.transactions)
     })

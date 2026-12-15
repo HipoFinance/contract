@@ -350,6 +350,7 @@ describe('Getters', () => {
         const written = await treasury.getTreasuryState()
         written.poolFloorRate = 585938n
         written.minSeatRate = 50000n
+        written.minRequestStake = 800000n
         written.seatFeeRecipient = governor.address
         await blockchain.setShardAccount(
             treasury.address,
@@ -361,12 +362,6 @@ describe('Getters', () => {
                 balance: await treasury.getBalance(),
             }),
         )
-        await treasury.sendSetAuctionFloorsV2(governor.getSender(), {
-            value: '1',
-            poolFloorRate: 585938n,
-            minRequestStake: 800000n,
-            stakeCapFloor: 0n,
-        })
         const contract = await blockchain.getContract(treasury.address)
         const stack = new TupleReader((await contract.get('get_treasury_state')).stack)
 

@@ -29,8 +29,8 @@ export interface Times {
  * The soft close of a round's loan auction (docs/specs/2026-11-17-soft-close-four-hours.md).
  * status 0: the next round, nobody has bid yet; anyone may bid until participateSince, and a first
  *           bid at or after baseClose - 15 minutes sets the close to 15 minutes after it.
- * status 1: the next round, open; new bids while now < min(close, participateSince), shrink revisions
- *           of a standing request from close until participateSince.
+ * status 1: the next round, open; new bids and revisions of a standing request while
+ *           now < min(close, participateSince), nothing after.
  * status 2: anything else; nobody may bid, and the times are 0.
  */
 export interface AuctionClose {
@@ -600,8 +600,7 @@ export class Treasury implements Contract {
             /**
              * The seat fee this request agrees to (docs/specs/2026-12-02-explicit-seat-fee.md): it must
              * equal what the treasury will store -- get_treasury_state index 31 for a new bid or a
-             * revision before the close, the request's own snapshot (getLoanRequest) for a shrink after
-             * it -- or the bid is refused with exit 112. Left out, the body states 0, which is also what
+             * revision before the close -- or the bid is refused with exit 112. Left out, the body states 0, which is also what
              * the code before the seat fee release accepts; send it only when the expected fee is not 0.
              */
             seatFee?: bigint | string
@@ -850,6 +849,34 @@ export class Treasury implements Contract {
                 .storeUint(op.setAssumedFine, 32)
                 .storeUint(opts.queryId ?? 0, 64)
                 .storeUint(opts.finePart, 32)
+                .endCell(),
+        })
+    }
+
+    /**
+     * The minimum loan alone, in whole GRAM (docs/specs/2026-12-14-close-ends-revisions-and-halter-min-loan.md).
+     * The governor may set any value; the halter only a value above the stored one. A raise is refused with
+     * exit 113 from the close until the next round starts.
+     */
+    async sendSetMinLoan(
+        provider: ContractProvider,
+        via: Sender,
+        opts: {
+            value: bigint | string
+            bounce?: boolean
+            sendMode?: SendMode
+            queryId?: bigint
+            minLoan: bigint
+        },
+    ) {
+        await this.sendMessage(provider, via, {
+            value: opts.value,
+            bounce: opts.bounce,
+            sendMode: opts.sendMode,
+            body: beginCell()
+                .storeUint(op.setMinLoan, 32)
+                .storeUint(opts.queryId ?? 0, 64)
+                .storeUint(opts.minLoan, 32)
                 .endCell(),
         })
     }

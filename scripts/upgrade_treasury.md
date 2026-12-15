@@ -165,14 +165,21 @@ leaves `distributing`, which takes seconds.
    actions each need a release before or with the upgrade; the list and what to check are in *Changing the
    shape of a getter*. The tuple grows from 35 to 39 values and the participation records in it grow.
    After the upgrade `fleet-borrower` drops its top-up headroom (`topup_headroom: off`), a production
-   change that needs its own go-ahead.
+   change that needs its own go-ahead. Both also drop any shrink they send after a round's close: from
+   this release nothing lands after the close, so a late shrink is refused with 201 and bounced. The
+   treasury lends a loan that late withdrawals made too large its remainder at decide (the tail fill).
+   (`docs/specs/2026-12-14-close-ends-revisions-and-halter-min-loan.md`.)
+   `request_loan_fee` rises with `gas::request_loan` (53000 → 70000), 17,000 gas at the config 21 price per request (at most about 7 mGRAM). Both
+   borrowers read it live from `get_treasury_fees`, so nothing needs a config change.
 2. **No participation is `distributing`.** The migrator refuses otherwise. Check it before the first
    signature, so the last signer does not meet the refusal.
-3. **Config 17 and the minimum loan.** Read config 17 (`min_stake` s_17, `max_stake`, `max_stake_factor`).
-   At L_min 680,000, T = min(680,000 × max_stake_factor / 65536, max_stake) must be at least s_17 + 1 GRAM
-   (on mainnet 3,060,000 against 300,000). Check that the lowest stake a newcomer could be elected with
-   is still within a few percent under 680,000 and not above it (673k on 2026-12-12). Look for standing
-   requests with L + S above T: they are lent as usual, possibly past the elector's limit.
+3. **Config 17 and the minimum loan.** Read config 17 (`min_stake`, `max_stake`, `max_stake_factor`).
+   At a minimum loan of 700,000, the stake ceiling min(700,000 × max_stake_factor / 65536, max_stake) must
+   be at least `min_stake` + 1 GRAM (on mainnet 3,150,000 against 300,000). Check that the lowest stake a
+   newcomer could be elected with (the electable line) is still under 700,000 and by a margin, not above it
+   (675,000 for election 1797213960), and that 700,000 is below the smallest elected stake (839,046 then).
+   Look for standing requests whose loan plus collateral is above the ceiling: they are lent as usual,
+   possibly past the elector's limit.
 4. **Config 40 is absent**, with no proposal for it pending. Else seed the assumed fine first.
 5. **Dry run.** `scripts/upgradeCode.ts` replays the upgrade against live state. It must report ok.
 6. **The rates.** Work out the last two settled rounds' measured rates off-chain (the run-book names the
@@ -194,25 +201,33 @@ window (the last signature must not land near `participate_since`):
    signature away from a round's settlement: a round that settles under the new code before this message
    lands has its measured rate overwritten by the stale pair.
 
+**Keep the upgrade away from a round's close.** If it lands between a round's close and
+`participate_since`, the new code refuses every revision at once (201), so a borrower that would have
+revised in that stretch cannot. Time it outside that window, as the earlier soft close release asked.
+
 Messages from one sender to one destination arrive in order. If the upgrade is refused, the old code
 rejects `set_assumed_fine` and `set_deposit_pricing` (ops it does not handle) with no effect.
 
-`set_auction_floors_v2(585938, 680000, 0)` is not in this order. The live minimum loan is already 680,000;
-the setter only clears the retired slot, which still holds the old `stake_cap_floor` 2,500,000 (nothing
-reads it, but the getter shows it at index 30). The old code accepts this setter too and reads the 0 as
+`set_auction_floors_v2(585938, 700000, 0)` is not in this order. The live minimum loan is 680,000; the
+second order raises it to 700,000 and clears the retired slot, which still holds the old `stake_cap_floor`
+2,500,000 (nothing reads it, but the getter shows it at index 30). The old code accepts this setter too and reads the 0 as
 no cap floor, so if it rode in the batch and the upgrade were refused, the leftover could go unlent until
 the setter was sent again with 2,500,000. Send it in a second order once the new code hash is confirmed.
+It raises the minimum, so it lands only while bids are open: from a round's close until the next round
+starts the treasury refuses it with exit 113 (the fee-change window), and the order has to be signed
+again. Keep its last signature away from that window.
 
 ### After it lands
 
 1. The code hash matches, and the source is verified (`npm run verify`).
-2. `get_treasury_state` returns 39 values: the minimum loan 680,000 at index 29, 2,500,000 at index 30
+2. `get_treasury_state` returns 39 values: the minimum loan 680,000 at index 29 (700,000 after the second order), 2,500,000 at index 30
    (the retired slot, until the second order), the two rates, 1311 and 4,294,967,295 at indices 35 to 38.
-3. **The second order:** `set_auction_floors_v2(585938, 680000, 0)` with `scripts/setAuctionFloors.ts`.
-   Index 30 then reads 0.
+3. **The second order:** `set_auction_floors_v2(585938, 700000, 0)` with `scripts/setAuctionFloors.ts`,
+   sent while bids are open (a raise is refused with 113 in the fee-change window). Index 29 then reads
+   700,000, the stake ceiling 3,150,000, and index 30 reads 0.
 4. **Once the upgrade round has left `distributing`** (not mid-chain), the governor resets the assumed fine
    to 0 with `scripts/setAssumedFine.ts`.
-5. A bid below the minimum loan or above T is refused (exit 102, 109). A deposit succeeds, and
+5. A bid below the minimum loan or above the stake ceiling is refused (exit 102, 109). A deposit succeeds, and
    `get_pending_take` reads the new take.
 6. Set `migratorName` in `scripts/upgradeCode.ts` back to `null`, so the next upgrade does not carry the
    migrator again.
@@ -239,8 +254,11 @@ reports not ok in that case: **never sign a rollback whose dry run is not ok.**
   upgrade.
 - It leaves each owing round's `pending_take` as stored (the sum of `k`, not of the pool floors), so
   deposits are priced slightly high, in stakers' favour, until those rounds settle.
+- The live code refuses `set_min_loan` (exit 107), takes shrinks after the close again, and reads a stored
+  700,000 as the old least loan plus collateral.
 - **After the rollback**, the governor sets `stake_cap_floor` back to 2,500,000 with the old setter: send
-  `set_auction_floors_v2` with the pool floor rate unchanged, 680,000, and 2,500,000
+  `set_auction_floors_v2` with the pool floor rate unchanged, the minimum you want (700,000 or back to
+  680,000), and 2,500,000
   (`sendSetAuctionFloorsV2` of `wrappers/Treasury.ts`; `scripts/setAuctionFloors.ts` now always sends 0 for
   that value, so use a one-off call). The live code reads the retired 0 as no cap floor.
 - Every getter consumer takes the 35-value tuple again; check each against it, as after the seat fee

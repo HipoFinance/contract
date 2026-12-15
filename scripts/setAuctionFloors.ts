@@ -15,18 +15,30 @@ import { makePalette } from '../wrappers/colors'
 //     (exit 113 outside), like the minimum seat rate. Do not type a min_efficiency here: 600 would be read
 //     as 600 GRAM per million, and the prompt asks for the number back to catch it.
 //   - minimum loan (min_request_stake in the getter and the message): the least loan_amount a bid may ask
-//     for, in WHOLE GRAM. The stake ceiling T, the most a borrower may stake (loan + collateral), follows
-//     from it: T = min(minimum loan x config 17 max_stake_factor / 65536, config 17 max_stake), which is 4.5
+//     for, in WHOLE GRAM. The stake ceiling, the most a borrower may stake (loan + collateral), follows
+//     from it: min(minimum loan x config 17 max_stake_factor / 65536, config 17 max_stake), which is 4.5
 //     times the minimum on mainnet. Keep the minimum at, or a little above, the lowest stake a newcomer
-//     could be elected with, and review it monthly. It must be above 0, and T must be at least config 17's
+//     could be elected with (the electable line). Policy: when the line comes within 10,000 GRAM of the
+//     minimum, raise it to the line plus 25,000, never above the smallest elected stake, early in the auction
+//     and not in the last 30 minutes before the close. The halter does that with scripts/setMinLoan.ts; the
+//     governor lowers it when the line falls. It must be above 0, and the ceiling must be at least config 17's
 //     min_stake plus 1 GRAM; the contract refuses anything else. Before the loan size limits release
 //     this was the least loan + collateral; the value stored then is the same number now read as the
 //     minimum loan.
 //   - the retired value: always 0.
 //
+// A raise of the minimum lands only while bids are open: from the close until the next round starts the
+// treasury refuses it with exit 113, which is the fee-change window. The pool floor rate changes only INSIDE
+// that window. So an order that does both can never land, and this script refuses to build one: send the rate
+// change in the window and the raise while bids are open, as two orders. A lowering lands at any time.
+//
+// A halter may raise the minimum while this order waits for signatures, and the order sets the minimum it
+// carries when it lands, which can undo that raise. Read index 29 of get_treasury_state again (showState)
+// before the last signature, and drop the order if it moved.
+//
 // The pool floor rate is snapshotted into each request as an amount when it arrives, and the minimum loan
-// and T are checked then, so a change applies to the requests sent after it. A request already standing is
-// decided as usual, even above a lowered T. Revisit the minimum when the election's limits move.
+// and the ceiling are checked then, so a change applies to the requests sent after it. A request already standing is
+// decided as usual, even above a lowered ceiling. Revisit the minimum when the election's limits move.
 //
 // See docs/specs/2026-12-12-loan-size-limits.md, docs/specs/2026-09-28-auction-floors-and-forced-accrual.md
 // and docs/specs/2026-12-09-seat-fee-auction.md.
@@ -114,8 +126,26 @@ export async function run(provider: NetworkProvider) {
         return
     }
 
+    if (next.poolFloorRate !== current.poolFloorRate && next.minRequestStake > current.minRequestStake) {
+        ui.write(
+            c.red(
+                'This order changes the pool floor rate (only inside the fee-change window) and raises the minimum ' +
+                    'loan (only outside it), so it could never land. Send them as two orders. Nothing was sent.',
+            ),
+        )
+        return
+    }
+
     console.info()
     show(c, 'new', next)
+    console.info()
+    if (next.minRequestStake > current.minRequestStake) {
+        console.info(
+            '  %s',
+            c.yellowBold('This RAISES the minimum loan: it lands only while bids are open (exit 113 from the close).'),
+        )
+    }
+    console.info('  %s', c.grey('Read index 29 again before the last signature of a multisig order.'))
     console.info()
     const confirm = await ui.input('Type "yes" to send')
     if (confirm.trim() !== 'yes') {

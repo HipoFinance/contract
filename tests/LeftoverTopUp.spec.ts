@@ -372,7 +372,7 @@ describe('Leftover top-up', () => {
         await treasury.sendSetAuctionFloorsV2(governor.getSender(), {
             value: '1',
             poolFloorRate: 0n,
-            minRequestStake: 700000n,
+            minRequestStake: 660000n, // a lowering: a raise lands only outside the fee-change window
             stakeCapFloor: 0n,
         })
         await treasury.sendSetBorrowerFee(governor.getSender(), { value: '1', newBorrowerFee: 5n })
@@ -380,7 +380,7 @@ describe('Leftover top-up', () => {
         expect([state.assumedFine, state.rewardShare, state.minRequestStake, state.borrowerFee]).toEqual([
             4242n,
             1000n,
-            700000n,
+            660000n,
             5n,
         ])
     })

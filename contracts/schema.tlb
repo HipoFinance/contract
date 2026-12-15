@@ -251,8 +251,10 @@ new_stake_msg#_
 // with the top-up. Collateral (everything sent less the request fee) must cover that pool floor, the
 // burn floor, seat_fee and the max punishment of loan + collateral (exit 102), and more collateral lets
 // the loan take more of the leftover. max_stake is required, 0 for no cap, as in request_loan below.
-// After the soft close a borrower may only shrink its own request: not a larger loan, not a lower exact
-// rate (seat_fee * old_loan >= old_seat_fee * loan), not a raised max_stake, not past another request.
+// The soft close ends every request: from the close until participate_since a new bid and a revision of a
+// standing request alike are refused with exit 201 and bounce, and the standing request stays as it was. In the
+// last 15 minutes before participate_since a revision may not lower its loan or its exact rate
+// (seat_fee * old_loan >= old_seat_fee * loan), exit 201.
 request_loan_v2#77d54089
     query_id:uint64
     round_since:uint32
@@ -285,9 +287,8 @@ request_loan_v2#77d54089
 //
 // seat_fee is OPTIONAL and trailing (the seat fee release): the seat fee the borrower agrees to,
 // absent read as 0. It must equal the fee the request will store -- get_treasury_state index 31 for a
-// new bid or a revision before the close, the request's own snapshot (get_loan_request) for a shrink
-// after it -- or the bid is refused with exit 112 and bounced. Send it only when that fee is not 0: the
-// code before this release refuses a body with it. With this tail, 512 of the 65,536 pre-September
+// new bid or a revision before the close -- or the bid is refused with exit 112 and bounced. Send it
+// only when that fee is not 0: the code before this release refuses a body with it. With this tail, 512 of the 65,536 pre-September
 // 16-bit-share bodies parse (an accepted residual). See docs/specs/2026-12-02-explicit-seat-fee.md.
 request_loan#36335da9
     query_id:uint64
@@ -379,7 +380,8 @@ set_reward_share#5e2c7a08
 // The auction floors since the seat fee auction, all 0 for off. pool_floor_rate is what every loan owes
 // the pool at least, in nanoGRAM per GRAM lent (585938 is about 586 GRAM per million); it changes only
 // in the fee-change window (exit 113 outside it). min_request_stake is the minimum loan, in WHOLE GRAM,
-// above 0, and may change at any time; the stake ceiling follows from it and config 17. stake_cap_floor
+// above 0; it may be lowered at any time, but a raise lands only outside the fee-change window (exit 113 inside
+// it), and the halter raises it with set_min_loan; the stake ceiling follows from it and config 17. stake_cap_floor
 // is retired and must be 0. Both are refused with exit 109 otherwise. See
 // docs/specs/2026-12-12-loan-size-limits.md and docs/specs/2026-12-09-seat-fee-auction.md.
 set_auction_floors_v2#233420ab
@@ -389,13 +391,24 @@ set_auction_floors_v2#233420ab
     stake_cap_floor:uint32
         = InternalMsgBody;
 
-// The fine part f_g that decide_loan_requests assumes, out of 2^32, for the top-up room (see
+// The fine part that decide_loan_requests assumes, out of 2^32, for the top-up room (see
 // docs/specs/2026-12-12-leftover-top-up-share-only.md). The governor may set any value; the halter only
 // a value above the stored one, so a reaction does not wait for a multisig. 2^32 - 1 turns top-ups off.
 // Anyone else, and the halter with a value not above, is refused (exit 103) and nothing changes.
 set_assumed_fine#e1438da8
     query_id:uint64
     fine_part:uint32
+        = InternalMsgBody;
+
+// The minimum loan alone (min_request_stake of set_auction_floors_v2), in WHOLE GRAM. The governor may set any
+// value that passes the checks of set_auction_floors_v2 (exit 109 for 0 or a ceiling under config 17's min_stake plus
+// 1 GRAM); the halter only a value above the stored one, so a reaction does not wait for a multisig. Anyone else,
+// and the halter with a value not above, is refused (exit 103) and nothing changes. A raise, by anyone, is refused
+// with exit 113 from the close until the next round starts. The pool floor rate is never touched. See
+// docs/specs/2026-12-14-close-ends-revisions-and-halter-min-loan.md.
+set_min_loan#62215c27
+    query_id:uint64
+    min_loan:uint32
         = InternalMsgBody;
 
 // The deposit pricing's margin (out of 65535, at most 6554, 10%), its two measured rates (nanoGRAM per

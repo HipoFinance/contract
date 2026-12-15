@@ -1116,10 +1116,11 @@ describe('Deposit Pricing', () => {
                     treasury.sendSetAuctionFloorsV2(governor.getSender(), {
                         value: '1',
                         poolFloorRate: RF,
-                        minRequestStake: 120000n,
+                        minRequestStake: 100000n,
                         stakeCapFloor: 0n,
                     }),
             ],
+            ['minimum loan', () => treasury.sendSetMinLoan(governor.getSender(), { value: '1', minLoan: 90000n })],
             [
                 'borrower fee',
                 () => treasury.sendSetBorrowerFee(governor.getSender(), { value: '1', newBorrowerFee: 5n }),
@@ -1155,7 +1156,7 @@ describe('Deposit Pricing', () => {
             state.borrowerFee,
             state.governanceFee,
             state.assumedFine,
-        ]).toEqual([1000n, 120000n, 5n, 100n, 4242n])
+        ]).toEqual([1000n, 90000n, 5n, 100n, 4242n])
     })
 
     // Criterion 18
