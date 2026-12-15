@@ -749,7 +749,7 @@ describe('Loan size limits', () => {
     // none of the new tails.
     async function liveLayoutRequest(round: Round, addr: bigint, change: Partial<Request>) {
         const state = await treasury.getTreasuryState()
-        Object.assign(state, { rateLast: -1n, ratePrev: -1n, margin: -1n, assumedFine: -1n })
+        Object.assign(state, { lastMeasuredRate: -1n, previousMeasuredRate: -1n, margin: -1n, assumedFine: -1n })
         const p = must(state.participations.get(round.until1))
         const r = must(p.requests?.get(addr))
         p.requests?.set(addr, { ...r, ...change })

@@ -403,7 +403,7 @@ set_assumed_fine#e1438da8
 // rates are always set together. Only the governor; anyone else is refused with exit 103, a margin above
 // 6554 with exit 109, and a refused message changes nothing. A round already open keeps its pricing rate.
 // See docs/specs/2026-12-12-deposit-price-from-recent-rewards.md.
-deposit_rates$_ rate_last:uint24 rate_prev:uint24 = DepositRates;
+deposit_rates$_ last_measured_rate:uint24 previous_measured_rate:uint24 = DepositRates;
 set_deposit_pricing#6046542a
     query_id:uint64
     margin:(Maybe uint16)
@@ -935,8 +935,8 @@ loan_config#_
     // optional blocks, each absent on a config packed before it (read as 0, 0, 1311 and 0); every pack
     // writes both. The deposit pricing's two measured rates (nanoGRAM per GRAM of weighted lent amount)
     // and its margin (out of 65535), then the assumed fine part (out of 2^32).
-    rate_last:uint24
-    rate_prev:uint24
+    last_measured_rate:uint24
+    previous_measured_rate:uint24
     margin:uint16
     assumed_fine:uint32
     loan_codes:^(Hashmap 32 ^Cell)

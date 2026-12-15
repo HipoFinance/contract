@@ -409,8 +409,8 @@ describe('Getters', () => {
             'seat_fee_recipient',
             'min_seat_rate',
             'pool_floor_rate',
-            'rate_last',
-            'rate_prev',
+            'last_measured_rate',
+            'previous_measured_rate',
             'margin',
             'assumed_fine',
         ]
@@ -453,8 +453,8 @@ describe('Getters', () => {
         expect(stack.readAddress()).toEqualAddress(governor.address) // seat_fee_recipient
         expect(stack.readBigNumber()).toEqual(50000n) // min_seat_rate, nanoGRAM per GRAM lent
         expect(stack.readBigNumber()).toEqual(585938n) // pool_floor_rate, nanoGRAM per GRAM lent
-        expect(stack.readBigNumber()).toEqual(0n) // rate_last
-        expect(stack.readBigNumber()).toEqual(0n) // rate_prev
+        expect(stack.readBigNumber()).toEqual(0n) // last_measured_rate
+        expect(stack.readBigNumber()).toEqual(0n) // previous_measured_rate
         expect(stack.readBigNumber()).toEqual(1311n) // margin, 2%
         expect(stack.readBigNumber()).toEqual(0n) // assumed_fine
         expect(stack.remaining).toEqual(0)
@@ -488,8 +488,8 @@ describe('Getters', () => {
         state.minSeatRate = -1n
         state.seatFeeRecipient = governor.address
         // the old code knows none of the deposit pricing blocks: leave them out of the cell
-        state.rateLast = -1n
-        state.ratePrev = -1n
+        state.lastMeasuredRate = -1n
+        state.previousMeasuredRate = -1n
         state.margin = -1n
         state.assumedFine = -1n
         await rewrite(previousCode)
@@ -503,7 +503,12 @@ describe('Getters', () => {
             -1n,
         ])
         expect(old.seatFeeRecipient).toEqualAddress(governor.address)
-        expect([old.rateLast, old.ratePrev, old.margin, old.assumedFine]).toEqual([-1n, -1n, -1n, -1n])
+        expect([old.lastMeasuredRate, old.previousMeasuredRate, old.margin, old.assumedFine]).toEqual([
+            -1n,
+            -1n,
+            -1n,
+            -1n,
+        ])
 
         await rewrite(treasuryCode)
         expect(new TupleReader((await contract.get('get_treasury_state')).stack).remaining).toEqual(39)
@@ -515,11 +520,16 @@ describe('Getters', () => {
             600n,
         ])
         expect(now.seatFeeRecipient).toEqualAddress(governor.address)
-        expect([now.rateLast, now.ratePrev, now.margin, now.assumedFine]).toEqual([0n, 0n, 1311n, 0n])
+        expect([now.lastMeasuredRate, now.previousMeasuredRate, now.margin, now.assumedFine]).toEqual([
+            0n,
+            0n,
+            1311n,
+            0n,
+        ])
         // and a state read from either writes back the same storage, once the blocks the old code
         // cannot hold are given their absent-block values
-        state.rateLast = 0n
-        state.ratePrev = 0n
+        state.lastMeasuredRate = 0n
+        state.previousMeasuredRate = 0n
         state.margin = 1311n
         state.assumedFine = 0n
         expect(treasuryConfigToCell(now).hash()).toEqual(treasuryConfigToCell(state).hash())
@@ -548,12 +558,22 @@ describe('Getters', () => {
         await rewrite(liveCode)
         expect(new TupleReader((await contract.get('get_treasury_state')).stack).remaining).toEqual(35)
         const before = await treasury.getTreasuryState()
-        expect([before.rateLast, before.ratePrev, before.margin, before.assumedFine]).toEqual([-1n, -1n, -1n, -1n])
+        expect([before.lastMeasuredRate, before.previousMeasuredRate, before.margin, before.assumedFine]).toEqual([
+            -1n,
+            -1n,
+            -1n,
+            -1n,
+        ])
 
         await rewrite(treasuryCode)
         expect(new TupleReader((await contract.get('get_treasury_state')).stack).remaining).toEqual(39)
         const after = await treasury.getTreasuryState()
-        expect([after.rateLast, after.ratePrev, after.margin, after.assumedFine]).toEqual([0n, 0n, 1311n, 0n])
+        expect([after.lastMeasuredRate, after.previousMeasuredRate, after.margin, after.assumedFine]).toEqual([
+            0n,
+            0n,
+            1311n,
+            0n,
+        ])
         // every other value reads as it did under the live code
         expect(after.minSeatRate).toEqual(before.minSeatRate)
         expect(after.poolFloorRate).toEqual(before.poolFloorRate)
@@ -564,13 +584,19 @@ describe('Getters', () => {
             expect(participations.get(key)?.rateP).toBeUndefined()
         }
         // and the live-layout config writes back byte-exact when the blocks are left out
-        const asLive = { ...after, rateLast: -1n, ratePrev: -1n, margin: -1n, assumedFine: -1n }
+        const asLive = { ...after, lastMeasuredRate: -1n, previousMeasuredRate: -1n, margin: -1n, assumedFine: -1n }
         expect(treasuryConfigToCell(asLive).hash()).toEqual(liveData.hash())
     })
 
     it('should round-trip the deposit pricing blocks of loan_config and the participation tail', async () => {
         const state = await treasury.getTreasuryState()
-        const withBlocks = { ...state, rateLast: 700000n, ratePrev: 650000n, margin: 2000n, assumedFine: 123456n }
+        const withBlocks = {
+            ...state,
+            lastMeasuredRate: 700000n,
+            previousMeasuredRate: 650000n,
+            margin: 2000n,
+            assumedFine: 123456n,
+        }
         await blockchain.setShardAccount(
             treasury.address,
             createShardAccount({
@@ -582,7 +608,7 @@ describe('Getters', () => {
             }),
         )
         const read = await treasury.getTreasuryState()
-        expect([read.rateLast, read.ratePrev, read.margin, read.assumedFine]).toEqual([
+        expect([read.lastMeasuredRate, read.previousMeasuredRate, read.margin, read.assumedFine]).toEqual([
             700000n,
             650000n,
             2000n,
@@ -592,7 +618,7 @@ describe('Getters', () => {
         await treasury.sendSetRewardShare(governor.getSender(), { value: '1', newRewardShare: 1800n })
         const after = await treasury.getTreasuryState()
         expect(after.rewardShare).toEqual(1800n)
-        expect([after.rateLast, after.ratePrev, after.margin, after.assumedFine]).toEqual([
+        expect([after.lastMeasuredRate, after.previousMeasuredRate, after.margin, after.assumedFine]).toEqual([
             700000n,
             650000n,
             2000n,

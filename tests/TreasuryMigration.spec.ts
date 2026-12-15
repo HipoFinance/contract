@@ -411,8 +411,8 @@ describe('Treasury Migration', () => {
         // load_data() reads the root, which is unchanged, so the upgrade itself succeeds, and only the
         // getters that unpack a record fail. That is the shape of a migrator that rewrites the root but
         // forgets the records, so the dry run has to refuse it rather than report a partial diff.
-        const original = 'part_g = s~load_coins();\n    }\n    s.end_parse();'
-        const longer = 'part_g = s~load_coins();\n    }\n    s~load_coins();\n    s.end_parse();'
+        const original = 'measured_pool_gain = s~load_coins();\n    }\n    s.end_parse();'
+        const longer = 'measured_pool_gain = s~load_coins();\n    }\n    s~load_coins();\n    s.end_parse();'
         const compiled = await compileFunc({
             targets: ['contracts/treasury.fc'],
             sources: (path: string) => {
@@ -580,7 +580,7 @@ describe('Treasury Migration', () => {
         await env.treasury.sendSetDepositPricing(governorSender, {
             value: toNano('1'),
             margin: 1311n,
-            rates: { rateLast: 585938n, ratePrev: 585938n },
+            rates: { lastMeasuredRate: 585938n, previousMeasuredRate: 585938n },
         })
         const floors = await env.treasury.sendSetAuctionFloorsV2(governorSender, {
             value: toNano('1'),

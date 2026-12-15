@@ -6,11 +6,11 @@
 ;; unpack_loan_config and unpack_participation with end_parse, so it cannot read what the new code
 ;; appends. This migrator removes it:
 ;;
-;;   1. loan_config: the two optional blocks after the recipient, [rate_last u24, rate_prev u24,
-;;      margin u16] and [assumed_fine u32], if present. Everything before them and the loan_codes ref
-;;      are kept.
-;;   2. every participation record: the optional tail [part_rate u24, part_w coins, part_g coins] after
-;;      pending_take, if present.
+;;   1. loan_config: the two optional blocks after the recipient, [last_measured_rate u24,
+;;      previous_measured_rate u24, margin u16] and [assumed_fine u32], if present. Everything before
+;;      them and the loan_codes ref are kept.
+;;   2. every participation record: the optional tail [pricing_rate u24, measured_weighted_lent coins,
+;;      measured_pool_gain coins] after pending_take, if present.
 ;;
 ;; Nothing else changes. pending_take stays as stored: the old code reads it as it reads any record, and
 ;; recover_stake_result clamps it at 0 (docs/specs/2026-12-12-leftover-top-up-share-only.md,

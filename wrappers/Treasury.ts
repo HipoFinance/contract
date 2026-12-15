@@ -261,15 +261,15 @@ export interface TreasuryConfig {
     poolFloorRate?: bigint
     /**
      * The deposit pricing's settings (docs/specs/2026-12-12-*), appended to `get_treasury_state` at
-     * indices 35-38. `rateLast` and `ratePrev` are uint24 rates in nanoGRAM per GRAM lent, `margin` is
-     * uint16 out of 65535 (1311, 2%, when absent from storage), `assumedFine` is uint32. In storage they
-     * are optional blocks after the seat fee recipient: [rateLast, ratePrev, margin] then
+     * indices 35-38. `lastMeasuredRate` and `previousMeasuredRate` are uint24 rates in nanoGRAM per GRAM
+     * lent, `margin` is uint16 out of 65535 (1311, 2%, when absent from storage), `assumedFine` is uint32. In storage they
+     * are optional blocks after the seat fee recipient: [lastMeasuredRate, previousMeasuredRate, margin] then
      * [assumedFine]. In a config they are written only when set and not negative, so a live-layout
      * fixture stays byte-exact (setting `assumedFine` writes the first block too). Read from a treasury
      * that predates them (35 values), all four are -1.
      */
-    rateLast?: bigint
-    ratePrev?: bigint
+    lastMeasuredRate?: bigint
+    previousMeasuredRate?: bigint
     margin?: bigint
     assumedFine?: bigint
 }
@@ -322,10 +322,15 @@ export function treasuryConfigToCell(config: TreasuryConfig): Cell {
     // that predates them
     const isSet = (v: bigint | undefined): v is bigint => v !== undefined && v >= 0n
     const assumedFine = isSet(config.assumedFine) ? config.assumedFine : undefined
-    if (assumedFine !== undefined || isSet(config.rateLast) || isSet(config.ratePrev) || isSet(config.margin)) {
+    if (
+        assumedFine !== undefined ||
+        isSet(config.lastMeasuredRate) ||
+        isSet(config.previousMeasuredRate) ||
+        isSet(config.margin)
+    ) {
         loanConfig
-            .storeUint(isSet(config.rateLast) ? config.rateLast : 0n, 24)
-            .storeUint(isSet(config.ratePrev) ? config.ratePrev : 0n, 24)
+            .storeUint(isSet(config.lastMeasuredRate) ? config.lastMeasuredRate : 0n, 24)
+            .storeUint(isSet(config.previousMeasuredRate) ? config.previousMeasuredRate : 0n, 24)
             .storeUint(isSet(config.margin) ? config.margin : 1311n, 16)
     }
     if (assumedFine !== undefined) {
@@ -863,7 +868,7 @@ export class Treasury implements Contract {
             sendMode?: SendMode
             queryId?: bigint
             margin?: bigint
-            rates?: { rateLast: bigint; ratePrev: bigint }
+            rates?: { lastMeasuredRate: bigint; previousMeasuredRate: bigint }
         },
     ) {
         const body = beginCell()
@@ -875,7 +880,7 @@ export class Treasury implements Contract {
             body.storeBit(0)
         }
         if (opts.rates !== undefined) {
-            body.storeBit(1).storeUint(opts.rates.rateLast, 24).storeUint(opts.rates.ratePrev, 24)
+            body.storeBit(1).storeUint(opts.rates.lastMeasuredRate, 24).storeUint(opts.rates.previousMeasuredRate, 24)
         } else {
             body.storeBit(0)
         }
@@ -1583,8 +1588,8 @@ export class Treasury implements Contract {
             // Appended by the deposit pricing bundle (indices 35-38). A treasury that has not been
             // upgraded yet returns 35 values, and these read -1 -- ABSENT. Delete the branch once
             // mainnet is upgraded: showState and the dry run both read the OLD contract before it.
-            rateLast: stack.remaining > 0 ? stack.readBigNumber() : -1n,
-            ratePrev: stack.remaining > 0 ? stack.readBigNumber() : -1n,
+            lastMeasuredRate: stack.remaining > 0 ? stack.readBigNumber() : -1n,
+            previousMeasuredRate: stack.remaining > 0 ? stack.readBigNumber() : -1n,
             margin: stack.remaining > 0 ? stack.readBigNumber() : -1n,
             assumedFine: stack.remaining > 0 ? stack.readBigNumber() : -1n,
         }

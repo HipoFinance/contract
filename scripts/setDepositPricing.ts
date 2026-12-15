@@ -49,8 +49,13 @@ export function grossedFloorRate(poolFloorRate: bigint, rewardShare: bigint): bi
 
 // The pricing rate rho_p a round opening now would get: ceil(max(last, prev, grossed floor) x (65535 + margin) / 65535),
 // capped at 2^24 - 1.
-export function pricingRate(rateLast: bigint, ratePrev: bigint, grossedFloor: bigint, margin: bigint): bigint {
-    const base = [rateLast, ratePrev, grossedFloor].reduce((a, b) => (a > b ? a : b))
+export function pricingRate(
+    lastMeasuredRate: bigint,
+    previousMeasuredRate: bigint,
+    grossedFloor: bigint,
+    margin: bigint,
+): bigint {
+    const base = [lastMeasuredRate, previousMeasuredRate, grossedFloor].reduce((a, b) => (a > b ? a : b))
     const value = (base * (65535n + margin) + 65534n) / 65535n
     return value > maxRate ? maxRate : value
 }
@@ -58,16 +63,16 @@ export function pricingRate(rateLast: bigint, ratePrev: bigint, grossedFloor: bi
 // The range guard of the spec: both rates within [grossed floor rate, 1.5 x max(current last, current prev,
 // grossed floor rate)].
 export function checkRates(
-    rates: { rateLast: bigint; ratePrev: bigint },
-    current: { rateLast: bigint; ratePrev: bigint },
+    rates: { lastMeasuredRate: bigint; previousMeasuredRate: bigint },
+    current: { lastMeasuredRate: bigint; previousMeasuredRate: bigint },
     grossedFloor: bigint,
 ): RateCheck {
-    const top = [current.rateLast, current.ratePrev, grossedFloor].reduce((a, b) => (a > b ? a : b))
+    const top = [current.lastMeasuredRate, current.previousMeasuredRate, grossedFloor].reduce((a, b) => (a > b ? a : b))
     const high = (top * 3n) / 2n
     const low = grossedFloor
     for (const [name, rate] of [
-        ['last', rates.rateLast],
-        ['previous', rates.ratePrev],
+        ['last', rates.lastMeasuredRate],
+        ['previous', rates.previousMeasuredRate],
     ] as const) {
         if (rate < low) {
             return {
@@ -109,8 +114,8 @@ export async function run(provider: NetworkProvider) {
         return
     }
     const current = {
-        rateLast: state.rateLast ?? 0n,
-        ratePrev: state.ratePrev ?? 0n,
+        lastMeasuredRate: state.lastMeasuredRate ?? 0n,
+        previousMeasuredRate: state.previousMeasuredRate ?? 0n,
         margin: state.margin ?? defaultMargin,
     }
     const poolFloorRate = state.poolFloorRate ?? 0n
@@ -119,13 +124,20 @@ export async function run(provider: NetworkProvider) {
     console.info()
     console.info('  %s', c.bold('Deposit pricing'))
     console.info('  %s', c.grey('---------------'))
-    show(c, 'current', current.rateLast, current.ratePrev, current.margin)
+    show(c, 'current', current.lastMeasuredRate, current.previousMeasuredRate, current.margin)
     console.info(
         '  %s %s  %s %s',
         c.grey('grossed floor rate:'),
         c.yellow(grossedFloor.toString()),
         c.grey('pricing rate for the next round:'),
-        c.yellow(pricingRate(current.rateLast, current.ratePrev, grossedFloor, current.margin).toString()),
+        c.yellow(
+            pricingRate(
+                current.lastMeasuredRate,
+                current.previousMeasuredRate,
+                grossedFloor,
+                current.margin,
+            ).toString(),
+        ),
     )
 
     const readUint = async (question: string, max: bigint): Promise<bigint | undefined | null> => {
@@ -145,37 +157,41 @@ export async function run(provider: NetworkProvider) {
         maxMargin,
     )
     if (margin === null) return
-    const rateLast = await readUint(
+    const lastMeasuredRate = await readUint(
         'New last rate, nanoGRAM per GRAM of weighted lent amount (empty keeps both rates)',
         maxRate,
     )
-    if (rateLast === null) return
-    let ratePrev: bigint | undefined
-    if (rateLast !== undefined) {
+    if (lastMeasuredRate === null) return
+    let previousMeasuredRate: bigint | undefined
+    if (lastMeasuredRate !== undefined) {
         const answer = await readUint(
-            `New previous rate (empty: the same as the last, ${rateLast.toString()})`,
+            `New previous rate (empty: the same as the last, ${lastMeasuredRate.toString()})`,
             maxRate,
         )
         if (answer === null) return
-        ratePrev = answer ?? rateLast
+        previousMeasuredRate = answer ?? lastMeasuredRate
     }
-    if (margin === undefined && rateLast === undefined) {
+    if (margin === undefined && lastMeasuredRate === undefined) {
         ui.write(c.grey('Nothing to change. Nothing was sent.'))
         return
     }
 
     const next = {
-        rateLast: rateLast ?? current.rateLast,
-        ratePrev: ratePrev ?? current.ratePrev,
+        lastMeasuredRate: lastMeasuredRate ?? current.lastMeasuredRate,
+        previousMeasuredRate: previousMeasuredRate ?? current.previousMeasuredRate,
         margin: margin ?? current.margin,
     }
-    if (next.rateLast === current.rateLast && next.ratePrev === current.ratePrev && next.margin === current.margin) {
+    if (
+        next.lastMeasuredRate === current.lastMeasuredRate &&
+        next.previousMeasuredRate === current.previousMeasuredRate &&
+        next.margin === current.margin
+    ) {
         ui.write(c.grey('Already set to those values. Nothing was sent.'))
         return
     }
 
-    if (rateLast !== undefined && ratePrev !== undefined) {
-        const check = checkRates({ rateLast, ratePrev }, current, grossedFloor)
+    if (lastMeasuredRate !== undefined && previousMeasuredRate !== undefined) {
+        const check = checkRates({ lastMeasuredRate, previousMeasuredRate }, current, grossedFloor)
         if (!check.ok) {
             console.info()
             console.info(
@@ -197,10 +213,10 @@ export async function run(provider: NetworkProvider) {
         }
     }
 
-    const oldRho = pricingRate(current.rateLast, current.ratePrev, grossedFloor, current.margin)
-    const newRho = pricingRate(next.rateLast, next.ratePrev, grossedFloor, next.margin)
+    const oldRho = pricingRate(current.lastMeasuredRate, current.previousMeasuredRate, grossedFloor, current.margin)
+    const newRho = pricingRate(next.lastMeasuredRate, next.previousMeasuredRate, grossedFloor, next.margin)
     console.info()
-    show(c, 'new', next.rateLast, next.ratePrev, next.margin)
+    show(c, 'new', next.lastMeasuredRate, next.previousMeasuredRate, next.margin)
     console.info(
         '  %s %s -> %s',
         c.grey('pricing rate of a round opening after this:'),
@@ -231,17 +247,26 @@ export async function run(provider: NetworkProvider) {
     await treasury.sendSetDepositPricing(provider.sender(), {
         value: '0.1',
         margin,
-        rates: rateLast !== undefined && ratePrev !== undefined ? { rateLast, ratePrev } : undefined,
+        rates:
+            lastMeasuredRate !== undefined && previousMeasuredRate !== undefined
+                ? { lastMeasuredRate, previousMeasuredRate }
+                : undefined,
     })
     ui.write(c.green('Sent. Check with showState that the rates and the margin read as above.'))
 }
 
-function show(c: ReturnType<typeof makePalette>, label: string, rateLast: bigint, ratePrev: bigint, margin: bigint) {
+function show(
+    c: ReturnType<typeof makePalette>,
+    label: string,
+    lastMeasuredRate: bigint,
+    previousMeasuredRate: bigint,
+    margin: bigint,
+) {
     console.info(
         '  %s last rate %s   previous rate %s   margin %s %s',
         c.grey(label + ':'),
-        c.yellow(rateLast.toString()),
-        c.yellow(ratePrev.toString()),
+        c.yellow(lastMeasuredRate.toString()),
+        c.yellow(previousMeasuredRate.toString()),
         c.yellow(margin.toString()),
         c.grey(`/ 65535 (${((Number(margin) / 65535) * 100).toFixed(2)}%)`),
     )

@@ -220,9 +220,9 @@ Use the get method `get_treasury_state` of **treasury** with no parameters, whic
 
 1. `pool_floor_rate`: What every loan owes the pool at least, in nanoGRAM per GRAM lent, the same for every loan. Each request stores it applied to its loan, rounded up, as the pool floor (`get_loan_request`'s third value). Appended at index 34.
 
-1. `rate_last`: The deposit pricing's last measured rate: what the loans of the most recently settled round paid the pool, in nanoGRAM per GRAM of weighted lent amount (`(loan_amount + accrue_amount) × (65535 − borrower_reward_share) / 65535`), before the governance fee. 0 when none is known. Appended at index 35.
+1. `last_measured_rate`: The deposit pricing's last measured rate: what the loans of the most recently settled round paid the pool, in nanoGRAM per GRAM of weighted lent amount (`(loan_amount + accrue_amount) × (65535 − borrower_reward_share) / 65535`), before the governance fee. 0 when none is known. Appended at index 35.
 
-1. `rate_prev`: The measured rate of the round before. Appended at index 36.
+1. `previous_measured_rate`: The measured rate of the round before. Appended at index 36.
 
 1. `margin`: The markup the deposit price adds to the higher of the two measured rates, out of 65535. 1311 (2%) by default, at most 6554 (10%). Appended at index 37.
 

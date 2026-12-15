@@ -814,7 +814,7 @@ describe('Seat Auction', () => {
         const state = await e.treasury.getTreasuryState()
         if (code === previousCode) {
             // the code before the deposit pricing bundle cannot hold its loan_config blocks or record tails
-            Object.assign(state, { rateLast: -1n, ratePrev: -1n, margin: -1n, assumedFine: -1n })
+            Object.assign(state, { lastMeasuredRate: -1n, previousMeasuredRate: -1n, margin: -1n, assumedFine: -1n })
             for (const key of state.participations.keys()) {
                 const p = state.participations.get(key)
                 if (p) state.participations.set(key, { ...p, rateP: undefined, weightW: undefined, gainG: undefined })

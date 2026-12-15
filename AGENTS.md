@@ -37,6 +37,20 @@ gas costs (`MaxGas.spec.ts` / `MinGas.spec.ts` must stay green).
 For any new feature or behavior change, run the `/spec` skill first: it interviews the
 requester, records a short spec in `docs/specs/`, and only then moves to implementation.
 
+## Names
+
+Behrang's rule (2026-12-14): names in code, comments, commit messages and the changelog are whole
+words that say what the value is, in the style the code already uses.
+
+- No abbreviated names (`part_w`, `rate_prev`, `phi_17`, `f_e`) and no one-letter symbols from a
+  spec's formulas (`L`, `S`, `T`, `W`, `m′`, `F′`), in comments as well as in identifiers. Write
+  `pricing_rate`, `previous_measured_rate`, `stake_ceiling`, "the loan", "the collateral".
+- Reuse the name the code already has for the same thing: `loan_amount`, `stake_amount` (the
+  collateral), `accrue_amount` (the top-up), `min_payment`, `seat_fee`, `max_stake`, `min_loan`.
+- The short forms the code has always used stay: `addr`, `msg`, `op`, `query_id`, stdlib names.
+- A spec may keep symbols in its Formula parameters table, as the `/spec` skill asks. Code, comments
+  and commits written from that spec spell each symbol out.
+
 ## Agents and orchestration
 
 Hard reasoning goes to `team:deep-reasoner` and fully specified edits to `team:fast-worker`, the

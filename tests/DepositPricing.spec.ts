@@ -37,7 +37,7 @@ import { buildBlockchainLibraries, exportLibCode } from '../wrappers/Librarian'
 // The deposit price from recent rewards: a round is priced at rho_p, fixed in distribute from the higher of
 // the last two measured rates (never below the floor rate grossed up by the share) plus the margin; each
 // loan adds k = max(m', ceil(rho_p * (L + A) * (65535 - b) / (65535 * 10^9))) to the round's pending take,
-// and a settled round with measured loans measures G / W into rate_last. See
+// and a settled round with measured loans measures G / W into last_measured_rate. See
 // docs/specs/2026-12-12-deposit-price-from-recent-rewards.md; each test names the acceptance criteria it
 // proves. The models below are written from the spec, not from the contract.
 
@@ -51,8 +51,14 @@ const max = (a: bigint, b: bigint) => (a > b ? a : b)
 // the floor rate grossed up by the share, ceil(r_f * 65535 / (65535 - b_cfg))
 const grossed = (rf: bigint, b: bigint) => ceilDiv(rf * 65535n, 65535n - b)
 // Decision 2
-function pricingRate(s: { rateLast: bigint; ratePrev: bigint; rf: bigint; b: bigint; margin: bigint }): bigint {
-    const base = max(max(s.rateLast, s.ratePrev), grossed(s.rf, s.b))
+function pricingRate(s: {
+    lastMeasuredRate: bigint
+    previousMeasuredRate: bigint
+    rf: bigint
+    b: bigint
+    margin: bigint
+}): bigint {
+    const base = max(max(s.lastMeasuredRate, s.previousMeasuredRate), grossed(s.rf, s.b))
     return min(RATE_MAX, ceilDiv(base * (65535n + s.margin), 65535n))
 }
 // Decision 3
@@ -210,13 +216,16 @@ describe('Deposit Pricing', () => {
         return value
     }
 
-    async function pricing(opts: { margin?: bigint; rates?: { rateLast: bigint; ratePrev: bigint } }, from = governor) {
+    async function pricing(
+        opts: { margin?: bigint; rates?: { lastMeasuredRate: bigint; previousMeasuredRate: bigint } },
+        from = governor,
+    ) {
         return treasury.sendSetDepositPricing(from.getSender(), { value: '1', queryId: 9n, ...opts })
     }
 
     async function settings() {
         const s = await treasury.getTreasuryState()
-        return { rateLast: s.rateLast, ratePrev: s.ratePrev, margin: s.margin }
+        return { lastMeasuredRate: s.lastMeasuredRate, previousMeasuredRate: s.previousMeasuredRate, margin: s.margin }
     }
 
     // Writes `state` back as the treasury's data, keeping its code (or `code`) and balance.
@@ -468,7 +477,7 @@ describe('Deposit Pricing', () => {
 
     // Criteria 1 and 8
     it('should price a deposit at k per loan, from the measured rates above the floor and from the grossed floor below it', async () => {
-        const run = async (rates: { rateLast: bigint; ratePrev: bigint } | null) => {
+        const run = async (rates: { lastMeasuredRate: bigint; previousMeasuredRate: bigint } | null) => {
             await deploy()
             if (rates != null) expect((await pricing({ rates })).transactions).not.toHaveTransaction({ success: false })
             const round = await openRound(G(500000))
@@ -476,8 +485,8 @@ describe('Deposit Pricing', () => {
             await bid(round, 'b', { loan: G(200000), collateral: G(2000) })
             const { p, staked } = await decide(round)
             const rateP = pricingRate({
-                rateLast: rates?.rateLast ?? 0n,
-                ratePrev: rates?.ratePrev ?? 0n,
+                lastMeasuredRate: rates?.lastMeasuredRate ?? 0n,
+                previousMeasuredRate: rates?.previousMeasuredRate ?? 0n,
                 rf: RF,
                 b: SHARE,
                 margin: 1311n,
@@ -496,12 +505,14 @@ describe('Deposit Pricing', () => {
             return rateP
         }
         // the higher measured rate plus 2%
-        expect(await run({ rateLast: 650000n, ratePrev: 700000n })).toEqual(ceilDiv(700000n * (65535n + 1311n), 65535n))
+        expect(await run({ lastMeasuredRate: 650000n, previousMeasuredRate: 700000n })).toEqual(
+            ceilDiv(700000n * (65535n + 1311n), 65535n),
+        )
         // with no rates, or rates below it, the grossed floor rate plus 2%
         const floorPriced = ceilDiv(GF * (65535n + 1311n), 65535n)
         expect(GF).toEqual(602477n) // ceil(585938 * 65535 / 63736)
         expect(await run(null)).toEqual(floorPriced)
-        expect(await run({ rateLast: 600000n, ratePrev: 1n })).toEqual(floorPriced)
+        expect(await run({ lastMeasuredRate: 600000n, previousMeasuredRate: 1n })).toEqual(floorPriced)
     })
 
     // Criterion 1, the floor side of the max: a loan bid at a higher share than the one in force at distribute
@@ -526,7 +537,7 @@ describe('Deposit Pricing', () => {
     // Criterion 2
     it('should price and measure a loan lent alone in the no-top-up branch at its stored A = 0', async () => {
         await deploy({ governanceFee: 0n })
-        await pricing({ rates: { rateLast: 700000n, ratePrev: 700000n } })
+        await pricing({ rates: { lastMeasuredRate: 700000n, previousMeasuredRate: 700000n } })
         const round = await openRound(G(500000))
         // S = m + F + 101 GRAM, the edge of the request check with config 40 absent
         const edgeLoan = G(300000)
@@ -569,8 +580,8 @@ describe('Deposit Pricing', () => {
             { name: 'thick', staked: t, delta: G(133) },
         ])
         const gain = newCoinsOf(round, s.repayments, 'edge') + newCoinsOf(round, s.repayments, 'thick')
-        expect(s.after.rateLast).toEqual(measured(gain, wOf(e) + wOf(t), 0n, 700000n))
-        expect(s.after.ratePrev).toEqual(700000n)
+        expect(s.after.lastMeasuredRate).toEqual(measured(gain, wOf(e) + wOf(t), 0n, 700000n))
+        expect(s.after.previousMeasuredRate).toEqual(700000n)
         expect(s.pendings[s.pendings.length - 1]).toEqual(0n)
     })
 
@@ -581,7 +592,7 @@ describe('Deposit Pricing', () => {
     // Criterion 3
     it('should measure a settled round to the nanoGRAM with g > 0, leaving a punished loan out', async () => {
         await deploy()
-        await pricing({ rates: { rateLast: 690000n, ratePrev: 650000n } })
+        await pricing({ rates: { lastMeasuredRate: 690000n, previousMeasuredRate: 650000n } })
         const round = await openRound(G(600000))
         await bid(round, 'a', { loan: G(100000), collateral: G(1000) })
         await bid(round, 'b', { loan: G(150000), collateral: G(1500) })
@@ -601,8 +612,8 @@ describe('Deposit Pricing', () => {
         const expected = measured(gain, wOf(a) + wOf(b), GFEE, 690000n)
         expect(expected).toBeLessThan(capOf(690000n)) // not capped
         expect(expected).toBeGreaterThan(700000n)
-        expect(s.after.rateLast).toEqual(expected)
-        expect(s.after.ratePrev).toEqual(690000n)
+        expect(s.after.lastMeasuredRate).toEqual(expected)
+        expect(s.after.previousMeasuredRate).toEqual(690000n)
         expect(s.after.margin).toEqual(1311n)
         // counting the punished loan would have given another rate
         const withIt = measured(
@@ -621,20 +632,26 @@ describe('Deposit Pricing', () => {
         const rates: bigint[] = []
         for (const share of [1803n, 8192n]) {
             await treasury.sendSetRewardShare(governor.getSender(), { value: '1', newRewardShare: share })
-            await pricing({ rates: { rateLast: 700000n, ratePrev: 700000n } })
+            await pricing({ rates: { lastMeasuredRate: 700000n, previousMeasuredRate: 700000n } })
             const round = await openRound(G(400000))
             await bid(round, 'a' + String(share), { loan: G(200000), collateral: G(2000) })
             const { p, staked } = await decide(round, { available: () => G(300000) })
             const a = stakedOf(round, staked, 'a' + String(share))
             expect([a.accrueAmount, a.borrowerRewardShare]).toEqual([G(100000), share])
-            const rateP = pricingRate({ rateLast: 700000n, ratePrev: 700000n, rf: RF, b: share, margin: 1311n })
+            const rateP = pricingRate({
+                lastMeasuredRate: 700000n,
+                previousMeasuredRate: 700000n,
+                rf: RF,
+                b: share,
+                margin: 1311n,
+            })
             expect(p.rateP).toEqual(rateP)
             expect(p.pendingTake).toEqual(kOf(rateP, a))
             // the same reward per GRAM lent: 0.07%
             const s = await settle(round, [{ name: 'a' + String(share), staked: a, delta: G(210) }])
             const gain = newCoinsOf(round, s.repayments, 'a' + String(share))
-            expect(s.after.rateLast).toEqual(measured(gain, wOf(a), GFEE, 700000n))
-            rates.push(must(s.after.rateLast))
+            expect(s.after.lastMeasuredRate).toEqual(measured(gain, wOf(a), GFEE, 700000n))
+            rates.push(must(s.after.lastMeasuredRate))
         }
         console.info('measured rates at b = 1803 and b = 8192: %s, %s', rates[0], rates[1])
         const diff = rates[0] > rates[1] ? rates[0] - rates[1] : rates[1] - rates[0]
@@ -645,7 +662,7 @@ describe('Deposit Pricing', () => {
     it('should measure the same rate with or without a rejected thin loan or a floor-only loan in the round', async () => {
         const run = async (extra: 'none' | 'rejected' | 'floor') => {
             await deploy()
-            await pricing({ rates: { rateLast: 700000n, ratePrev: 700000n } })
+            await pricing({ rates: { lastMeasuredRate: 700000n, previousMeasuredRate: 700000n } })
             const round = await openRound(G(700000))
             // there is enough for every loan's whole room, so the measured loan takes A = L in every run
             await bid(round, 'measured', { loan: G(200000), collateral: G(2000) })
@@ -672,10 +689,10 @@ describe('Deposit Pricing', () => {
                 const f = stakedOf(round, staked, 'floor')
                 expect(newCoinsOf(round, s.repayments, 'floor')).toEqual(net(f.minPayment, GFEE))
             }
-            expect(s.after.rateLast).toEqual(
+            expect(s.after.lastMeasuredRate).toEqual(
                 measured(newCoinsOf(round, s.repayments, 'measured'), wOf(mm), GFEE, 700000n),
             )
-            return must(s.after.rateLast)
+            return must(s.after.lastMeasuredRate)
         }
         const alone = await run('none')
         expect(await run('rejected')).toEqual(alone)
@@ -693,7 +710,7 @@ describe('Deposit Pricing', () => {
     it('should not count an accepted but unelected loan as measured, with the pool floor rate at 0', async () => {
         const run = async (withUnelected: boolean) => {
             await deploy({ poolFloorRate: 0n })
-            await pricing({ rates: { rateLast: 700000n, ratePrev: 700000n } })
+            await pricing({ rates: { lastMeasuredRate: 700000n, previousMeasuredRate: 700000n } })
             const round = await openRound(G(2000000))
             // enough for both loans' whole room, so the honest loan takes A = L in both runs
             await bid(round, 'honest', { loan: G(200000), collateral: G(2000) })
@@ -715,7 +732,7 @@ describe('Deposit Pricing', () => {
             }
             const s = await settle(round, loans)
             if (withUnelected) expect(newCoinsOf(round, s.repayments, 'unelected')).toBeGreaterThan(0n)
-            return must(s.after.rateLast)
+            return must(s.after.lastMeasuredRate)
         }
         const alone = await run(false)
         expect(await run(true)).toEqual(alone)
@@ -729,8 +746,8 @@ describe('Deposit Pricing', () => {
         const a = stakedOf(round, (await decide(round)).staked, 'a')
         const s = await settle(round, [{ name: 'a', staked: a, delta: G(150) }], { name: 'a', amount: G(5000) })
         expect(newCoinsOf(round, s.repayments, 'a')).toBeGreaterThan(G(4000)) // the gift counted as reward
-        expect(s.after.rateLast).toEqual(ceilDiv(GF * 5n, 4n))
-        expect(s.after.ratePrev).toEqual(0n)
+        expect(s.after.lastMeasuredRate).toEqual(ceilDiv(GF * 5n, 4n))
+        expect(s.after.previousMeasuredRate).toEqual(0n)
     })
 
     // Criterion 6
@@ -742,13 +759,13 @@ describe('Deposit Pricing', () => {
         const s = await settle(round, [{ name: 'a', staked: a, delta: G(5000) }])
         const uncapped = ceilDiv(newCoinsOf(round, s.repayments, 'a') * billion * 65535n, wOf(a) * (65535n - GFEE))
         expect(uncapped).toBeGreaterThan(10_000_000n)
-        expect(s.after.rateLast).toEqual(uncapped)
+        expect(s.after.lastMeasuredRate).toEqual(uncapped)
     })
 
     // Criterion 19
     it.each([
         ['no base', null],
-        ['a base at the limit', { rateLast: RATE_MAX, ratePrev: RATE_MAX }],
+        ['a base at the limit', { lastMeasuredRate: RATE_MAX, previousMeasuredRate: RATE_MAX }],
     ])('should cap the measured rate at the uint24 limit from %s without a throw', async (_, rates) => {
         await deploy({ poolFloorRate: 0n })
         if (rates != null) await pricing({ rates })
@@ -756,40 +773,40 @@ describe('Deposit Pricing', () => {
         await bid(round, 'a', { loan: G(200000), collateral: G(2000) })
         const a = stakedOf(round, (await decide(round)).staked, 'a')
         const s = await settle(round, [{ name: 'a', staked: a, delta: G(20000) }])
-        expect(s.after.rateLast).toEqual(RATE_MAX)
-        expect(s.after.ratePrev).toEqual(rates == null ? 0n : RATE_MAX)
+        expect(s.after.lastMeasuredRate).toEqual(RATE_MAX)
+        expect(s.after.previousMeasuredRate).toEqual(rates == null ? 0n : RATE_MAX)
     })
 
     // Criteria 7 and 19
     it('should leave both rates unchanged after a round that lent nothing', async () => {
         await deploy()
-        await pricing({ rates: { rateLast: 700000n, ratePrev: 650000n } })
+        await pricing({ rates: { lastMeasuredRate: 700000n, previousMeasuredRate: 650000n } })
         const round = await openRound(G(400000))
         await bid(round, 'a', { loan: G(200000), collateral: G(2000) })
         // nothing available: the bid is refunded and the round settles in process_loan_requests, and is gone
         const { found } = await decide(round, { available: () => 0n })
         expect(found).toBe(false)
-        expect(await settings()).toEqual({ rateLast: 700000n, ratePrev: 650000n, margin: 1311n })
+        expect(await settings()).toEqual({ lastMeasuredRate: 700000n, previousMeasuredRate: 650000n, margin: 1311n })
     })
 
     // Criterion 9, settling in recover_stake_result
     it('should leave both rates unchanged after a round the elector rejected', async () => {
         await deploy()
-        await pricing({ rates: { rateLast: 700000n, ratePrev: 650000n } })
+        await pricing({ rates: { lastMeasuredRate: 700000n, previousMeasuredRate: 650000n } })
         const round = await openRound(G(400000))
         await bid(round, 'a', { loan: G(100000), collateral: G(1000), unsigned: true })
         await bid(round, 'b', { loan: G(100000), collateral: G(1000), unsigned: true })
         const { found } = await decide(round)
         // both stakes came straight back, and the round settled and is gone
         expect(found).toBe(false)
-        expect(await settings()).toEqual({ rateLast: 700000n, ratePrev: 650000n, margin: 1311n })
+        expect(await settings()).toEqual({ lastMeasuredRate: 700000n, previousMeasuredRate: 650000n, margin: 1311n })
     })
 
     // Criterion 9, settling in process_loan_requests: a round whose last refund is in its last continuation
     it('should settle a round in process_loan_requests, measuring only when it has measured loans', async () => {
         const run = async (weightW: bigint, gainG: bigint) => {
             await deploy()
-            await pricing({ rates: { rateLast: 700000n, ratePrev: 650000n } })
+            await pricing({ rates: { lastMeasuredRate: 700000n, previousMeasuredRate: 650000n } })
             const roundSince = 2_000_000_000n
             const request: Request = {
                 minPayment: G(60),
@@ -836,11 +853,11 @@ describe('Deposit Pricing', () => {
             return settings()
         }
         // the elector rejected every loan: W = 0, nothing measured
-        expect(await run(0n, 0n)).toEqual({ rateLast: 700000n, ratePrev: 650000n, margin: 1311n })
+        expect(await run(0n, 0n)).toEqual({ lastMeasuredRate: 700000n, previousMeasuredRate: 650000n, margin: 1311n })
         // loans that recovered with their share before the last continuation: measured here
         expect(await run(G(97000), G(70))).toEqual({
-            rateLast: measured(G(70), G(97000), GFEE, 700000n),
-            ratePrev: 700000n,
+            lastMeasuredRate: measured(G(70), G(97000), GFEE, 700000n),
+            previousMeasuredRate: 700000n,
             margin: 1311n,
         })
     })
@@ -857,17 +874,17 @@ describe('Deposit Pricing', () => {
         await bid(round, 'a', { loan: G(100000), collateral: G(1000) })
         await bid(round, 'b', { loan: G(150000), collateral: G(1500) })
         await bid(round, 'c', { loan: G(200000), collateral: G(2000) })
-        const rateP = pricingRate({ rateLast: 0n, ratePrev: 0n, rf: RF, b: SHARE, margin: 1311n })
+        const rateP = pricingRate({ lastMeasuredRate: 0n, previousMeasuredRate: 0n, rf: RF, b: SHARE, margin: 1311n })
         const { p, decides, staked } = await decide(round, {
             between: async () => {
                 // a margin change and a settlement elsewhere land between two decide messages
                 const state = await treasury.getTreasuryState()
                 expect(state.participations.get(round.until)?.rateP).toEqual(rateP)
-                await rewrite({ ...state, margin: 6554n, rateLast: 900000n, ratePrev: 800000n })
+                await rewrite({ ...state, margin: 6554n, lastMeasuredRate: 900000n, previousMeasuredRate: 800000n })
             },
         })
         expect(decides).toBeGreaterThan(3)
-        expect(await settings()).toEqual({ rateLast: 900000n, ratePrev: 800000n, margin: 6554n })
+        expect(await settings()).toEqual({ lastMeasuredRate: 900000n, previousMeasuredRate: 800000n, margin: 6554n })
         expect(p.rateP).toEqual(rateP)
         const loans = ['a', 'b', 'c'].map((name) => ({ name, staked: stakedOf(round, staked, name) }))
         for (const l of loans) expect(l.staked.accrueAmount).toBeGreaterThan(0n)
@@ -881,14 +898,14 @@ describe('Deposit Pricing', () => {
         // each recovery took off exactly its own k
         expect(s.pendings[0]).toBeLessThan(must(p.pendingTake))
         // and the settlement measured against the rates in force then
-        expect(s.after.ratePrev).toEqual(900000n)
+        expect(s.after.previousMeasuredRate).toEqual(900000n)
     })
 
     // Criterion 11
     it("should bring every round's pending take back to 0, with and without a top-up", async () => {
         for (const topUp of [true, false]) {
             await deploy()
-            await pricing({ rates: { rateLast: 690000n, ratePrev: 0n } })
+            await pricing({ rates: { lastMeasuredRate: 690000n, previousMeasuredRate: 0n } })
             const round = await openRound(G(600000))
             await bid(round, 'a', { loan: G(100000), collateral: G(1000) })
             await bid(round, 'b', { loan: G(200000), collateral: G(2000) })
@@ -911,7 +928,7 @@ describe('Deposit Pricing', () => {
     // Criterion 16
     it('should clamp rho_p at the uint24 limit with the largest rates and margin, and price and settle from it', async () => {
         await deploy()
-        await pricing({ margin: 6554n, rates: { rateLast: RATE_MAX, ratePrev: RATE_MAX } })
+        await pricing({ margin: 6554n, rates: { lastMeasuredRate: RATE_MAX, previousMeasuredRate: RATE_MAX } })
         const round = await openRound(G(500000))
         await bid(round, 'a', { loan: G(100000), collateral: G(1000) })
         await bid(round, 'b', { loan: G(200000), collateral: G(2000) })
@@ -950,10 +967,15 @@ describe('Deposit Pricing', () => {
             delete p.weightW
             delete p.gainG
             p.pendingTake = a.minPayment + b.minPayment
-            await rewrite({ ...state, rateLast: -1n, ratePrev: -1n, margin: -1n, assumedFine: -1n })
+            await rewrite({ ...state, lastMeasuredRate: -1n, previousMeasuredRate: -1n, margin: -1n, assumedFine: -1n })
             const read = await treasury.getTreasuryState()
             expect(read.participations.get(round.until)?.rateP).toBeUndefined()
-            expect([read.rateLast, read.ratePrev, read.margin, read.assumedFine]).toEqual([0n, 0n, 1311n, 0n])
+            expect([read.lastMeasuredRate, read.previousMeasuredRate, read.margin, read.assumedFine]).toEqual([
+                0n,
+                0n,
+                1311n,
+                0n,
+            ])
             const s = await settle(round, [
                 { name: 'a', staked: a, delta: share(a) },
                 { name: 'b', staked: b, delta: share(b) },
@@ -966,15 +988,15 @@ describe('Deposit Pricing', () => {
         }
         // the loans pay their floors: none measured, no update
         const floors = await run((r) => r.minPayment)
-        expect(await settings()).toEqual({ rateLast: 0n, ratePrev: 0n, margin: 1311n })
+        expect(await settings()).toEqual({ lastMeasuredRate: 0n, previousMeasuredRate: 0n, margin: 1311n })
         expect(floors.s.after.participations.size).toEqual(0)
         // the loans earn their share: measured from those recoveries alone, capped from the grossed floor
         const shares = await run((r) => ((r.loanAmount + r.accrueAmount) * 65n) / 100000n)
         const gain =
             newCoinsOf(shares.round, shares.s.repayments, 'a') + newCoinsOf(shares.round, shares.s.repayments, 'b')
         expect(await settings()).toEqual({
-            rateLast: measured(gain, wOf(shares.a) + wOf(shares.b), GFEE, GF),
-            ratePrev: 0n,
+            lastMeasuredRate: measured(gain, wOf(shares.a) + wOf(shares.b), GFEE, GF),
+            previousMeasuredRate: 0n,
             margin: 1311n,
         })
     })
@@ -1002,14 +1024,17 @@ describe('Deposit Pricing', () => {
     it('should refuse set_deposit_pricing from anyone but the governor and above a 10% margin, changing nothing', async () => {
         await deploy()
         const stranger = await blockchain.treasury('stranger')
-        setterOk(await pricing({ margin: 3000n, rates: { rateLast: 1000n, ratePrev: 2000n } }), governor.address)
+        setterOk(
+            await pricing({ margin: 3000n, rates: { lastMeasuredRate: 1000n, previousMeasuredRate: 2000n } }),
+            governor.address,
+        )
         const before = await dataHash()
         for (const [from, opts, exitCode] of [
             [halter, { margin: 100n }, 103],
-            [stranger, { rates: { rateLast: 5n, ratePrev: 5n } }, 103],
+            [stranger, { rates: { lastMeasuredRate: 5n, previousMeasuredRate: 5n } }, 103],
             [stranger, { margin: 6555n }, 103],
             [governor, { margin: 6555n }, 109],
-            [governor, { margin: 65535n, rates: { rateLast: 5n, ratePrev: 5n } }, 109],
+            [governor, { margin: 65535n, rates: { lastMeasuredRate: 5n, previousMeasuredRate: 5n } }, 109],
         ] as const) {
             const result = await pricing(opts, from)
             expect(result.transactions).toHaveTransaction({
@@ -1021,7 +1046,7 @@ describe('Deposit Pricing', () => {
             })
             expect(await dataHash()).toEqual(before)
         }
-        expect(await settings()).toEqual({ rateLast: 1000n, ratePrev: 2000n, margin: 3000n })
+        expect(await settings()).toEqual({ lastMeasuredRate: 1000n, previousMeasuredRate: 2000n, margin: 3000n })
     })
 
     // Criteria 14 and 15
@@ -1029,18 +1054,21 @@ describe('Deposit Pricing', () => {
         await deploy()
         const before = await treasury.getTreasuryState()
         setterOk(await pricing({ margin: 0n }), governor.address)
-        expect(await settings()).toEqual({ rateLast: 0n, ratePrev: 0n, margin: 0n })
+        expect(await settings()).toEqual({ lastMeasuredRate: 0n, previousMeasuredRate: 0n, margin: 0n })
         setterOk(await pricing({ margin: 6554n }), governor.address)
-        expect(await settings()).toEqual({ rateLast: 0n, ratePrev: 0n, margin: 6554n })
-        setterOk(await pricing({ rates: { rateLast: RATE_MAX, ratePrev: 0n } }), governor.address)
-        expect(await settings()).toEqual({ rateLast: RATE_MAX, ratePrev: 0n, margin: 6554n })
-        setterOk(await pricing({ rates: { rateLast: 0n, ratePrev: RATE_MAX } }), governor.address)
-        expect(await settings()).toEqual({ rateLast: 0n, ratePrev: RATE_MAX, margin: 6554n })
-        setterOk(await pricing({ margin: 1n, rates: { rateLast: 123n, ratePrev: 456n } }), governor.address)
-        expect(await settings()).toEqual({ rateLast: 123n, ratePrev: 456n, margin: 1n })
+        expect(await settings()).toEqual({ lastMeasuredRate: 0n, previousMeasuredRate: 0n, margin: 6554n })
+        setterOk(await pricing({ rates: { lastMeasuredRate: RATE_MAX, previousMeasuredRate: 0n } }), governor.address)
+        expect(await settings()).toEqual({ lastMeasuredRate: RATE_MAX, previousMeasuredRate: 0n, margin: 6554n })
+        setterOk(await pricing({ rates: { lastMeasuredRate: 0n, previousMeasuredRate: RATE_MAX } }), governor.address)
+        expect(await settings()).toEqual({ lastMeasuredRate: 0n, previousMeasuredRate: RATE_MAX, margin: 6554n })
+        setterOk(
+            await pricing({ margin: 1n, rates: { lastMeasuredRate: 123n, previousMeasuredRate: 456n } }),
+            governor.address,
+        )
+        expect(await settings()).toEqual({ lastMeasuredRate: 123n, previousMeasuredRate: 456n, margin: 1n })
         // neither part: nothing changes
         setterOk(await pricing({}), governor.address)
-        expect(await settings()).toEqual({ rateLast: 123n, ratePrev: 456n, margin: 1n })
+        expect(await settings()).toEqual({ lastMeasuredRate: 123n, previousMeasuredRate: 456n, margin: 1n })
         // the other loan settings are as they were
         const after = await treasury.getTreasuryState()
         const rest = (s: typeof before) => [
@@ -1058,25 +1086,25 @@ describe('Deposit Pricing', () => {
     // Criterion 15
     it('should leave a settlement in place on a margin-only change, and the margin on a rates-only one', async () => {
         await deploy()
-        await pricing({ rates: { rateLast: 700000n, ratePrev: 650000n } })
+        await pricing({ rates: { lastMeasuredRate: 700000n, previousMeasuredRate: 650000n } })
         const round = await openRound(G(400000))
         await bid(round, 'a', { loan: G(200000), collateral: G(2000) })
         const a = stakedOf(round, (await decide(round)).staked, 'a')
         const s = await settle(round, [{ name: 'a', staked: a, delta: G(280) }])
-        const settled = { rateLast: must(s.after.rateLast), ratePrev: 700000n }
-        expect(settled.rateLast).not.toEqual(700000n)
+        const settled = { lastMeasuredRate: must(s.after.lastMeasuredRate), previousMeasuredRate: 700000n }
+        expect(settled.lastMeasuredRate).not.toEqual(700000n)
         // the multisig's margin order lands after the settlement
         setterOk(await pricing({ margin: 2000n }), governor.address)
         expect(await settings()).toEqual({ ...settled, margin: 2000n })
-        setterOk(await pricing({ rates: { rateLast: 1n, ratePrev: 2n } }), governor.address)
-        expect(await settings()).toEqual({ rateLast: 1n, ratePrev: 2n, margin: 2000n })
+        setterOk(await pricing({ rates: { lastMeasuredRate: 1n, previousMeasuredRate: 2n } }), governor.address)
+        expect(await settings()).toEqual({ lastMeasuredRate: 1n, previousMeasuredRate: 2n, margin: 2000n })
     })
 
     // Criterion 13
     it('should keep the rates and the margin through every other governor setter', async () => {
         await deploy()
-        await pricing({ margin: 2000n, rates: { rateLast: 700001n, ratePrev: 650002n } })
-        const expected = { rateLast: 700001n, ratePrev: 650002n, margin: 2000n }
+        await pricing({ margin: 2000n, rates: { lastMeasuredRate: 700001n, previousMeasuredRate: 650002n } })
+        const expected = { lastMeasuredRate: 700001n, previousMeasuredRate: 650002n, margin: 2000n }
         const calls: [string, () => Promise<SendMessageResult>][] = [
             [
                 'reward share',
@@ -1131,26 +1159,30 @@ describe('Deposit Pricing', () => {
     })
 
     // Criterion 18
-    it('should use a hand-set rate for the next round to open only, shift it into rate_prev and cap from it', async () => {
+    it('should use a hand-set rate for the next round to open only, shift it into previous_measured_rate and cap from it', async () => {
         await deploy()
         const round = await openRound(G(400000))
         await bid(round, 'a', { loan: G(200000), collateral: G(2000) })
         const { p, staked } = await decide(round)
         const a = stakedOf(round, staked, 'a')
-        const opened = pricingRate({ rateLast: 0n, ratePrev: 0n, rf: RF, b: SHARE, margin: 1311n })
+        const opened = pricingRate({ lastMeasuredRate: 0n, previousMeasuredRate: 0n, rf: RF, b: SHARE, margin: 1311n })
         expect(p.rateP).toEqual(opened)
         // set by hand while the round is open: its rho_p and its pending take stay
         const H = 800000n
-        await pricing({ rates: { rateLast: H, ratePrev: 0n } })
+        await pricing({ rates: { lastMeasuredRate: H, previousMeasuredRate: 0n } })
         const still = await participation(round)
         expect([still.rateP, still.pendingTake]).toEqual([opened, kOf(opened, a)])
-        // a gift-sized round: capped a quarter above the hand-set rate, which moves to rate_prev
+        // a gift-sized round: capped a quarter above the hand-set rate, which moves to previous_measured_rate
         const s = await settle(round, [{ name: 'a', staked: a, delta: G(150) }], { name: 'a', amount: G(5000) })
         expect(s.pendings[s.pendings.length - 1]).toEqual(0n)
-        expect(await settings()).toEqual({ rateLast: ceilDiv(H * 5n, 4n), ratePrev: H, margin: 1311n })
+        expect(await settings()).toEqual({
+            lastMeasuredRate: ceilDiv(H * 5n, 4n),
+            previousMeasuredRate: H,
+            margin: 1311n,
+        })
 
         // a rate set by hand now prices the next round to open
-        await pricing({ rates: { rateLast: 750000n, ratePrev: 760000n } })
+        await pricing({ rates: { lastMeasuredRate: 750000n, previousMeasuredRate: 760000n } })
         const next = await openRound(G(0))
         await bid(next, 'b', { loan: G(200000), collateral: G(2000) })
         const n = await decide(next)
