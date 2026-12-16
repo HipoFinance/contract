@@ -236,7 +236,7 @@ export async function run(provider: NetworkProvider) {
     // The pool floor rate (set_auction_floors_v2): what every loan owes the pool at least, per GRAM lent.
     // A request stores it applied to its loan as its min_payment.
     console.info(
-        '        %s %s   %s',
+        '          %s %s   %s',
         c.grey('pool_floor_rate:'),
         absentOr(treasuryState.poolFloorRate, (v) =>
             v > 0n ? c.yellow(perMillion(v) + ' GRAM per million lent') : c.grey('off'),
@@ -250,19 +250,19 @@ export async function run(provider: NetworkProvider) {
         '        %s %s   %s',
         c.grey('min_request_stake:'),
         floor(treasuryState.minRequestStake, (treasuryState.minRequestStake ?? 0n).toLocaleString() + ' GRAM'),
-        c.grey('(loan + collateral below this is refused)'),
+        c.grey('(the minimum loan, whole GRAM: a bid asking less is refused)'),
     )
     console.info(
         '          %s %s   %s',
         c.grey('stake_cap_floor:'),
         floor(treasuryState.stakeCapFloor, (treasuryState.stakeCapFloor ?? 0n).toLocaleString() + ' GRAM'),
-        c.grey('(a non-zero max_stake below this is raised to it)'),
+        c.grey('(retired, never read: a floors order sets it to 0)'),
     )
     // The least seat fee rate a normal bid may offer (set_seat_rate), and where every seat fee goes. A
     // bid's seat fee is stored in its request, so a change shows here at once but a request already
     // stored keeps its own: the rate column of each row below.
     console.info(
-        '          %s %s   %s',
+        '            %s %s   %s',
         c.grey('min_seat_rate:'),
         absentOr(treasuryState.minSeatRate, (v) =>
             v > 0n ? c.yellow(perMillion(v) + ' GRAM per million lent') : c.grey('off'),

@@ -9,15 +9,15 @@ import { join } from 'path'
 // Set this to the name of a migrator under wrappers/upgrade-code-test/ to run a one-off storage
 // migration as part of this upgrade, or leave it null for an ordinary upgrade.
 //
-// This release (the December 2026 bundle) carries the guard-only migrator: it rewrites nothing and
-// refuses the upgrade (0xa101) while a participation is distributing. For a rollback to 7cc86109 use
-// 'upgrade-code-test/StripBundle202612' instead.
+// The December 2026 bundle (bd1bec3c) landed on 2026-12-16 09:19:58 UTC with the guard-only migrator
+// 'upgrade-code-test/GuardNotDistributing', which rewrites nothing and refuses the upgrade (0xa101) while a
+// participation is distributing. For a rollback to 7cc86109 use 'upgrade-code-test/StripBundle202612'.
 //
 // The migrator is NOT deployed. It rides inside the upgrade message and the treasury executes it once,
 // in the same transaction, before checking that the migrated storage still parses and still names the
 // same governor. It is code, not data: it runs with the treasury's full authority. Read it before you
 // sign, and read scripts/upgrade_treasury.md.
-const migratorName: string | null = 'upgrade-code-test/GuardNotDistributing' // null for an upgrade without a migration
+const migratorName: string | null = null // null for an upgrade without a migration
 
 // The config contract. Its data holds the blockchain config dictionary as its first ref, which is what
 // the dry run needs: the migrators read config 15 and 34, and the built-in sandbox config is long past.
