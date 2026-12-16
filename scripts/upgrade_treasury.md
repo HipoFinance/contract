@@ -140,11 +140,19 @@ Verification is per code hash, so every upgrade needs it again; code already lis
 
 ## The December 2026 Bundle
 
-> **Not deployed yet.** Three specs, one upgrade, from `7cc86109…` (the seat fee auction, live since
-> 2026-12-11): `docs/specs/2026-12-12-loan-size-limits.md`,
+> **Already performed on mainnet, 2026-12-16 09:19:58 UTC** (code hash `bd1bec3c…`, source verified),
+> from `7cc86109…` (the seat fee auction, live since 2026-12-11). Three specs, one upgrade:
+> `docs/specs/2026-12-12-loan-size-limits.md`,
 > `docs/specs/2026-12-12-leftover-top-up-share-only.md` and
-> `docs/specs/2026-12-12-deposit-price-from-recent-rewards.md`. The code, the migrator
-> `GuardNotDistributing` and the rollback migrator `StripBundle202612` are in the repo and tested.
+> `docs/specs/2026-12-12-deposit-price-from-recent-rewards.md`. The rollback migrator `StripBundle202612`
+> stays in the repo.
+>
+> The order carried only the upgrade. `set_assumed_fine` and `set_deposit_pricing` were not sent: the
+> assumed fine stayed 0 (top-ups on), which was safe because the live code had accepted no bids for the
+> upgrade round, and both measured rates started at 0, so rounds price at the grossed floor until
+> rounds settle under the new code. The halter raised the minimum loan to 700,000 with `set_min_loan`
+> (2026-12-16 11:09:43 UTC) in place of the second order, so index 30 keeps 2,500,000 until the next
+> `set_auction_floors_v2`. The steps below are the plan as written before the upgrade.
 
 The new code reads the live storage as it is: `loan_config`'s two new blocks (the measured rates and the
 margin, then the assumed fine) and each participation's tail are optional and read as absent. So the
@@ -250,6 +258,12 @@ tails the new code appends. Without the migrator the upgrade lands anyway (its o
 root), but the live code then cannot parse `loan_config` or the participations, `get_treasury_state`
 fails with exit 9, and so would every operation that reads them. The dry run in `scripts/upgradeCode.ts`
 reports not ok in that case: **never sign a rollback whose dry run is not ok.**
+
+**Build it from the old source.** `scripts/upgradeCode.ts` compiles the `contracts/` that are checked out,
+so a run from `main` would send the bundle's code again. Put the `contracts/` of commit `c127fbd` (it builds
+`7cc86109…`) in the tree, keep `wrappers/upgrade-code-test/` from `main` for the migrator, and set
+`migratorName` to `upgrade-code-test/StripBundle202612`. Check that the script prints the new code hash
+`7cc8610979975320…` before anyone signs.
 
 - The strip migrator removes the optional blocks of `loan_config` and the tail of every participation. It
   throws `0xa101` while a participation is `distributing`, like the guard.
