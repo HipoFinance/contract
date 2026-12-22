@@ -1,14 +1,21 @@
 digraph {
-    label="the current halter retries recovering stakes"
+    label="the current halter or governor retries recovering stakes; an answer that carries less than the principal (the elector has nothing to give yet) is put back: nothing is booked, the request returns to staked, the whole answer goes back to the loan; the retry's sender pays for the attempt (get_retry_recover_stakes_fee) or is refused with exit 101"
     node [ colorscheme=pastel19 style=filled ]
 
     /* Entities */
     halter [ color=2 ]
     treasury [ color=4 ]
+    loan [ color=8 ]
+    elector [ color=1 ]
 
     /* Relationships */
-    halter -> treasury [ label="1\l op::retry_recover_stakes\l 0.10 GRAM\l" ]
+    halter -> treasury [ label="1\l op::retry_recover_stakes\l get_retry_recover_stakes_fee\l" ]
     treasury -> treasury [ label="2\l op::recover_stakes\l 0.9 GRAM\l" ]
+    treasury -> loan [ label="3\l op::proxy_recover_stake\l 1 GRAM\l" ]
+    loan -> elector [ label="4\l op::recover_stake\l" ]
+    elector -> loan [ label="5\l op::recover_stake_error\l 1 GRAM (no credit yet)\l" ]
+    loan -> treasury [ label="6\l op::recover_stake_result\l ok: false\l 1 GRAM\l" ]
+    treasury -> loan [ label="7\l op::top_up\l the whole answer, less its forward fee\l" ]
 
     /* Ranks */
     { rank=min halter }

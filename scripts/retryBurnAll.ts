@@ -6,7 +6,7 @@ import { NetworkProvider } from '@ton/blueprint'
 export async function run(provider: NetworkProvider) {
     const ui = provider.ui()
 
-    console.info('Sending retry_burn_all')
+    console.info('Sending retry_burn_all (governor only: the treasury refuses the halter)')
 
     const addressString = await ui.input('Enter the friendly address of the treasury')
     const treasuryAddress = Address.parse(addressString)

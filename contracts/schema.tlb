@@ -247,8 +247,9 @@ new_stake_msg#_
 // proportion, and it is paid at recovery after the pool and the burner. A normal bid is refused with
 // exit 114 when seat_fee * 10^9 < min_seat_rate * loan_amount (get_treasury_state index 33), and any bid
 // with seat_fee * 2^48 >= 2^40 * loan_amount (1/256 per GRAM or more) with exit 109. The pool's part is
-// not bid: the request owes it ceil(pool_floor_rate * loan_amount / 10^9) at least (index 34), scaled
-// with the top-up. Collateral (everything sent less the request fee) must cover that pool floor, the
+// not bid: the request owes it ceil(max(last, previous measured rate) * (65535 - reward_share) * loan_amount /
+// (65535 * 10^9)) at least, the pool floor (index 34 is the rate part, rounded up), 0 with no measured history,
+// scaled for a tail fill. Collateral (everything sent less the request fee) must cover that pool floor, the
 // burn floor, seat_fee and the max punishment of loan + collateral (exit 102), and more collateral lets
 // the loan take more of the leftover. max_stake is required, 0 for no cap, as in request_loan below.
 // The soft close ends every request: from the close until participate_since a new bid and a revision of a
@@ -279,7 +280,7 @@ request_loan_v2#77d54089
 // and since the auction-floors release the excess goes on to the other accepted loans that still have
 // room. A non-zero cap below the treasury's stake ceiling T is raised to it. The bid is refused with a
 // loan below the minimum loan, loan + collateral above T, or a signed max_factor below config 17's
-// (see set_auction_floors_v2).
+// (see set_loan_limits).
 // A cap below loan_amount + collateral (after the raise) is refused. BREAKING: a
 // body without it has no bits left for it and is refused and bounced. The treasury code before this
 // release refuses a body WITH it, so senders switch on the treasury's code hash. See
@@ -330,11 +331,17 @@ recover_stakes#4f173d3e
     round_since:uint32
         = InternalMsgBody;
 
+// A loan's answer. A loan of the code added in the recovery release appends elector_value: what the elector
+// paid out of the loan's credit, the answer's value less the value proxy_recover_stake sent, which the loan
+// put in query_id (0 for an error answer, a bounce or a new_stake answer). A loan of the older code ends at
+// round_since, and the treasury reads the missing field as 0. The op is still the crc32 of the line without
+// elector_value. See docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 11.
 recover_stake_result#0fca4c86
     query_id:uint64
     ok:Bool
     borrower:MsgAddress
     round_since:uint32
+    elector_value:Coins
         = InternalMsgBody;
 
 last_bill_burned#c6d8b51f
@@ -377,18 +384,14 @@ set_reward_share#5e2c7a08
     new_reward_share:uint16
         = InternalMsgBody;
 
-// The auction floors since the seat fee auction, all 0 for off. pool_floor_rate is what every loan owes
-// the pool at least, in nanoGRAM per GRAM lent (585938 is about 586 GRAM per million); it changes only
-// in the fee-change window (exit 113 outside it). min_request_stake is the minimum loan, in WHOLE GRAM,
-// above 0; it may be lowered at any time, but a raise lands only outside the fee-change window (exit 113 inside
-// it), and the halter raises it with set_min_loan; the stake ceiling follows from it and config 17. stake_cap_floor
-// is retired and must be 0. Both are refused with exit 109 otherwise. See
-// docs/specs/2026-12-12-loan-size-limits.md and docs/specs/2026-12-09-seat-fee-auction.md.
+// RETIRED: refused with exit 107 (invalid_op) since the pool floor follows the measured rates, and replaced by
+// set_loan_limits. It set the pool floor rate (the top 24 bits of the auction floors) with the two loan limits.
+// Never reuse the op.
 set_auction_floors_v2#233420ab
     query_id:uint64
     pool_floor_rate:uint24
     min_request_stake:uint32
-    stake_cap_floor:uint32
+    max_stake_limit:uint32
         = InternalMsgBody;
 
 // The fine part that decide_loan_requests assumes, out of 2^32, for the top-up room (see
@@ -400,12 +403,25 @@ set_assumed_fine#e1438da8
     fine_part:uint32
         = InternalMsgBody;
 
-// The minimum loan alone (min_request_stake of set_auction_floors_v2), in WHOLE GRAM. The governor may set any
-// value that passes the checks of set_auction_floors_v2 (exit 109 for 0 or a ceiling under config 17's min_stake plus
-// 1 GRAM); the halter only a value above the stored one, so a reaction does not wait for a multisig. Anyone else,
-// and the halter with a value not above, is refused (exit 103) and nothing changes. A raise, by anyone, is refused
-// with exit 113 from the close until the next round starts. The pool floor rate is never touched. See
-// docs/specs/2026-12-14-close-ends-revisions-and-halter-min-loan.md.
+// The minimum loan and the maximum stake (loan + top-up + collateral), both in WHOLE GRAM, the maximum 0 for none,
+// governor only; the halter is refused with exit 103. The top 24 bits of the stored auction floors, the old pool
+// floor rate, are kept as they are (nothing reads them; a rollback to bd1bec3c does). Refused with exit 109 for a
+// minimum of 0, a non-zero maximum below 1.1 times the minimum, or a stake ceiling, min(min_loan x config 17
+// max_stake_factor, config 17 max_stake, max_stake_limit), under config 17's min_stake plus 1 GRAM; each check
+// compares the message's own values.
+// A change of either limit is refused with exit 113 from the close until the next round starts. Anyone else is
+// refused with exit 103. A refused message changes nothing. See
+// docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 12.
+set_loan_limits#acf67f28
+    query_id:uint64
+    min_loan:uint32
+    max_stake_limit:uint32
+        = InternalMsgBody;
+
+// RETIRED: replaced by set_loan_limits and refused with exit 107 (invalid_op). Never reuse the op.
+//
+// The minimum loan alone, in WHOLE GRAM. The governor could set any value; the halter only a value above the stored
+// one. See docs/specs/2026-12-14-close-ends-revisions-and-halter-min-loan.md.
 set_min_loan#62215c27
     query_id:uint64
     min_loan:uint32
@@ -483,7 +499,33 @@ send_message_to_loan#0e93f65b
     message:^Cell
         = InternalMsgBody;
 
+// Halter or governor. The round must be recovering, and the message must carry at least
+// get_retry_recover_stakes_fee(round_since), or it is refused with exit 101.
 retry_recover_stakes#2b7ad9e8
+    query_id:uint64
+    round_since:uint32
+        = InternalMsgBody;
+
+// Governor only. The round must be recovering: its stake_held_until becomes 1 (given up), and every
+// loan still in staked is asked once more; a no-credit answer then settles as a loss.
+settle_lost_loans#104784e7
+    query_id:uint64
+    round_since:uint32
+        = InternalMsgBody;
+
+// The treasury's own message, refused from anyone else: the batch settlement of a recovering round's parked
+// answers. It settles them in address order from cursor, charging fines against the round's reference yield
+// (nanoGRAM of elector reward per GRAM of stake), which the participation record holds. See
+// docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decisions 8 and 9.
+settle_parked_loans#f19f5d93
+    query_id:uint64
+    round_since:uint32
+    cursor:uint256
+        = InternalMsgBody;
+
+// Halter or governor. Restarts a stopped batch settlement from the lowest address. Refused unless the round is
+// recovering with no answer outstanding and some answer parked.
+retry_settle_parked#4b95cf73
     query_id:uint64
     round_since:uint32
         = InternalMsgBody;
@@ -499,6 +541,7 @@ retry_mint_bill#654de488
     ownership_assigned_amount:Coins
         = InternalMsgBody;
 
+// Governor only.
 retry_burn_all#106b8001
     query_id:uint64
     round_since:uint32
@@ -866,7 +909,7 @@ proposed_governor#_
 // borrower_fee and borrower_reward_share are both snapshotted from the loan config when the request is
 // made, so a later set_borrower_fee or set_reward_share cannot reprice a loan already committed.
 // max_stake is absent on requests packed before the stake-cap release, which read as uncapped (0).
-// It is stored as raised to stake_cap_floor, not necessarily as sent.
+// It is stored as raised to the stake ceiling, not necessarily as sent.
 request#_
     min_payment:Coins
     borrower_reward_share:uint16
@@ -914,6 +957,11 @@ participation#_
     rate_p:uint24
     weight_w:Coins
     gain_g:Coins
+    // the reference yield's tail, absent on a record packed before it (read as 0); every pack writes it. The
+    // best elector reward per GRAM of stake (nanoGRAM) among the round's elected loans whose answers have
+    // parked, a running maximum that settle_parked_loans reads to charge fines. See
+    // docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 8.
+    reference_yield:uint64
         = Participation;
 
 extension#_
@@ -937,10 +985,12 @@ loan_config#_
     borrower_fee:uint16
     reward_share:uint16
     rounds_imbalance:uint8
-    // the auction floors, all 0 for off; the two stakes are whole GRAM
+    // the auction floors: the old pool floor rate (min_efficiency until the seat fee auction; no longer read, kept
+    // for a rollback to bd1bec3c), the minimum loan and the maximum stake (stake_cap_floor until it was retired),
+    // the two limits in whole GRAM, the maximum 0 for none
     min_efficiency:uint24
     min_request_stake:uint32
-    stake_cap_floor:uint32
+    max_stake_limit:uint32
     // both absent on a config packed before the seat fee, which reads as no fee and recipient addr_none;
     // every pack writes both. See docs/specs/2026-12-01-seat-fee.md.
     seat_fee:Coins

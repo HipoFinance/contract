@@ -1,0 +1,92 @@
+#include "../../contracts/imports/stdlib.fc";
+#include "../../contracts/imports/constants.fc";
+#include "loan_code_2026_12.fc";
+
+;; The migrator of the recovery release (docs/specs/2026-12-16-recovery-retry-and-governance-guards.md,
+;; Compatibility and Decision 11). It refuses to run inside a decide chain, as the guard-only migrator does,
+;; because the live code it upgrades from has no guard of its own. Then it adds the new loan code, which
+;; reports the elector value, to loan_codes for the rounds after the upgrade, and changes nothing else.
+;;
+;; The new code's key is the first round_since past every existing round and past now. A round that already
+;; exists keeps the code it was bid under: its borrowers signed their new_stake messages for the loan address
+;; that code gives, and a new address would make the elector refuse every stake. Such rounds settle with no
+;; fine charge, which is how a loan of the older code settles. Rounds created after the upgrade start after
+;; now, so they take the new code.
+;;
+;; It throws 0xa101 while any participation is distributing, and 0xa106 unless some participation has a round_since
+;; after now (strictly: the key is then at least now + 2). Without a participation for the next round, the key
+;; would be now and the next round would take the new code, so a bid for it signed before the upgrade, against
+;; the old code's loan address, would be rejected by the elector and charged the pool floor. A latest round
+;; that starts this very second is refused too: config 34 may rotate in the same second and open bidding for
+;; the round after it, which would take the new code. With a round still to come, the next round keeps the old
+;; code, and the first round of the new code opens for bids only after that round starts.
+;;
+;; It throws 0xa108 when the newest loan_codes entry already is the new loan code: the migrator ran before. A
+;; second entry for the same code would leave two keys, and the rollback migrator removes only the newest, so
+;; the new code would stay in force after a rollback.
+;;
+;; The same three rules as every migrator, enforced by tests/TreasuryMigration.spec.ts: no COMMIT, no
+;; SETCODE, everything inlined so the compiled cell holds exactly method ids 0 and 0x6d67. It parses the
+;; layout by hand; loan_config has one reference, loan_codes, after its bits.
+
+() migrate() impure method_id(0x6d67) {
+    slice root = get_data().begin_parse();
+    int total_coins = root~load_coins();
+    int total_tokens = root~load_coins();
+    int total_staking = root~load_coins();
+    int total_unstaking = root~load_coins();
+    int total_borrowers_stake = root~load_coins();
+    int total_request_fees = root~load_coins();
+    int deficit = root~load_coins();
+    slice parent = root~load_msg_addr();
+    cell participations = root~load_dict();
+    int stopped? = root~load_int(1);
+    cell loan_config = root~load_ref();
+    cell extension = root~load_ref();
+    root.end_parse();
+
+    int first_round = now();
+    int round_since = -1;
+    do {
+        ( round_since, slice participation, int found? ) = participations.udict_get_next?(32, round_since);
+        if found? {
+            throw_if(0xa101, participation~load_uint(4) == participation::distributing);
+            first_round = max(first_round, round_since + 1);
+        }
+    } until ~ found?;
+    throw_unless(0xa106, first_round > now() + 1);
+
+    slice config = loan_config.begin_parse();
+    cell loan_codes = config~load_ref();
+    ( _, cell newest_code, int newest_found? ) = loan_codes.udict_get_max_ref?(32);
+    if newest_found? {
+        throw_if(0xa108, newest_code.cell_hash() == loan_code_2026_12().cell_hash());
+    }
+    loan_codes~udict_set_ref(32, first_round, loan_code_2026_12());
+    loan_config = begin_cell()
+        .store_slice(config)
+        .store_ref(loan_codes)
+        .end_cell();
+
+    begin_cell()
+        .store_coins(total_coins)
+        .store_coins(total_tokens)
+        .store_coins(total_staking)
+        .store_coins(total_unstaking)
+        .store_coins(total_borrowers_stake)
+        .store_coins(total_request_fees)
+        .store_coins(deficit)
+        .store_slice(parent)
+        .store_dict(participations)
+        .store_int(stopped?, 1)
+        .store_ref(loan_config)
+        .store_ref(extension)
+        .end_cell()
+        .set_data();
+}
+
+;; A migrator is never deployed and never receives a message. This exists only because a compiled
+;; contract needs an entry point, and it is the other half of the two-method-id rule above.
+() recv_internal(cell in_msg_full, slice in_msg_body) impure {
+    throw(0xffff);
+}

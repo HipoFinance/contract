@@ -345,10 +345,11 @@ describe('Getters', () => {
     // coordinated with every reader anyone could name, and still broke vesting, club and dune. This
     // pins the result rather than trusting a reviewer to notice.
     it('should keep every get_treasury_state field at its established position', async () => {
-        // distinct values, so that the floors and rates cannot pass this test in the wrong order. The two
-        // rates change only in the fee-change window, so they are written into storage directly.
+        // distinct values, so that the floors and rates cannot pass this test in the wrong order. They are written
+        // into storage directly. The measured rates give the pool floor at index 34, which is not stored.
         const written = await treasury.getTreasuryState()
-        written.poolFloorRate = 585938n
+        written.lastMeasuredRate = 628060n
+        written.previousMeasuredRate = 632675n
         written.minSeatRate = 50000n
         written.minRequestStake = 800000n
         written.seatFeeRecipient = governor.address
@@ -397,9 +398,9 @@ describe('Getters', () => {
             'mid_round',
             'reward_share',
             'total_request_fees',
-            'min_efficiency', // 0 since the seat fee auction: the slot is the pool floor rate's, at 34
+            'min_efficiency', // 0 since the seat fee auction: the pool floor rate's bits, which nothing reads now
             'min_request_stake',
-            'stake_cap_floor',
+            'max_stake_limit', // the stored maximum stake, whole GRAM, 0 for none (was stake_cap_floor)
             'seat_fee', // 0 since the seat fee auction: the slot is the minimum seat rate's, at 33
             'seat_fee_recipient',
             'min_seat_rate',
@@ -443,13 +444,14 @@ describe('Getters', () => {
         expect(stack.readBigNumber()).toEqual(0n) // total_request_fees
         expect(stack.readBigNumber()).toEqual(0n) // min_efficiency: "no floor" to an old reader
         expect(stack.readBigNumber()).toEqual(800000n) // min_request_stake, whole GRAM
-        expect(stack.readBigNumber()).toEqual(0n) // stake_cap_floor, retired: always 0
+        expect(stack.readBigNumber()).toEqual(0n) // max_stake_limit: none stored
         expect(stack.readBigNumber()).toEqual(0n) // seat_fee: "no fee" to an old reader
         expect(stack.readAddress()).toEqualAddress(governor.address) // seat_fee_recipient
         expect(stack.readBigNumber()).toEqual(50000n) // min_seat_rate, nanoGRAM per GRAM lent
-        expect(stack.readBigNumber()).toEqual(585938n) // pool_floor_rate, nanoGRAM per GRAM lent
-        expect(stack.readBigNumber()).toEqual(0n) // last_measured_rate
-        expect(stack.readBigNumber()).toEqual(0n) // previous_measured_rate
+        // pool_floor_rate, nanoGRAM per GRAM lent: ceil(max(last, previous) * (65535 - reward_share) / 65535)
+        expect(stack.readBigNumber()).toEqual((632675n * (65535n - 1799n) + 65534n) / 65535n)
+        expect(stack.readBigNumber()).toEqual(628060n) // last_measured_rate
+        expect(stack.readBigNumber()).toEqual(632675n) // previous_measured_rate
         expect(stack.readBigNumber()).toEqual(1311n) // margin, 2%
         expect(stack.readBigNumber()).toEqual(0n) // assumed_fine
         expect(stack.remaining).toEqual(0)
@@ -474,8 +476,8 @@ describe('Getters', () => {
             )
         }
         // the same storage, read by each code: the slots hold 600 and 50 GRAM under the old meaning, and
-        // 600 nanoGRAM per GRAM and 50 GRAM per GRAM (an absurd rate, but only the reading matters) under
-        // the new one
+        // 600 nanoGRAM per GRAM (no longer read: index 34 comes from the measured rates) and 50 GRAM per GRAM
+        // (an absurd rate, but only the reading matters) under the new one
         state.minEfficiency = 600n
         state.seatFee = toNano('50')
         // -1 makes the config writer use the old fields above for the two slots
@@ -508,12 +510,7 @@ describe('Getters', () => {
         await rewrite(treasuryCode)
         expect(new TupleReader((await contract.get('get_treasury_state')).stack).remaining).toEqual(39)
         const now = await treasury.getTreasuryState()
-        expect([now.minEfficiency, now.seatFee, now.minSeatRate, now.poolFloorRate]).toEqual([
-            0n,
-            0n,
-            toNano('50'),
-            600n,
-        ])
+        expect([now.minEfficiency, now.seatFee, now.minSeatRate, now.poolFloorRate]).toEqual([0n, 0n, toNano('50'), 0n])
         expect(now.seatFeeRecipient).toEqualAddress(governor.address)
         expect([now.lastMeasuredRate, now.previousMeasuredRate, now.margin, now.assumedFine]).toEqual([
             0n,
@@ -527,6 +524,8 @@ describe('Getters', () => {
         state.previousMeasuredRate = 0n
         state.margin = 1311n
         state.assumedFine = 0n
+        // index 34 is derived from the rates now, so the stored 600 is put back by hand
+        now.poolFloorRate = 600n
         expect(treasuryConfigToCell(now).hash()).toEqual(treasuryConfigToCell(state).hash())
     })
 
@@ -571,7 +570,7 @@ describe('Getters', () => {
         ])
         // every other value reads as it did under the live code
         expect(after.minSeatRate).toEqual(before.minSeatRate)
-        expect(after.poolFloorRate).toEqual(before.poolFloorRate)
+        expect(after.poolFloorRate).toEqual(0n) // from the absent measured rates
         expect(after.totalCoins).toEqual(before.totalCoins)
         // the live records end at pending_take: no tail, which the contract reads as 0, 0, 0
         const participations = after.participations
@@ -579,7 +578,14 @@ describe('Getters', () => {
             expect(participations.get(key)?.rateP).toBeUndefined()
         }
         // and the live-layout config writes back byte-exact when the blocks are left out
-        const asLive = { ...after, lastMeasuredRate: -1n, previousMeasuredRate: -1n, margin: -1n, assumedFine: -1n }
+        const asLive = {
+            ...after,
+            poolFloorRate: before.poolFloorRate,
+            lastMeasuredRate: -1n,
+            previousMeasuredRate: -1n,
+            margin: -1n,
+            assumedFine: -1n,
+        }
         expect(treasuryConfigToCell(asLive).hash()).toEqual(liveData.hash())
     })
 
@@ -880,7 +886,7 @@ describe('Getters', () => {
             }),
         )
 
-        await treasury.sendRetryBurnAll(halter.getSender(), { value: '0.1', roundSince })
+        await treasury.sendRetryBurnAll(governor.getSender(), { value: '0.1', roundSince })
 
         const result3 = await bill1.sendDestroy(staker.getSender(), { value: '0.1' })
         expect(result3.transactions).toHaveTransaction({
@@ -955,7 +961,7 @@ describe('Getters', () => {
             }),
         )
 
-        const result4 = await treasury.sendRetryBurnAll(halter.getSender(), { value: '0.1', roundSince })
+        const result4 = await treasury.sendRetryBurnAll(governor.getSender(), { value: '0.1', roundSince })
         expect(result4.transactions).toHaveTransaction({
             from: collection.address,
             to: bill1.address,

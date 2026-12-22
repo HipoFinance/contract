@@ -817,18 +817,22 @@ describe('Loan', () => {
             success: true,
             outMessagesCount: 1,
         })
+        // the loan code of this release sends recover_stake with what proxy_recover_stake brought, less gas,
+        // and keeps its own confirmation coin until the answer
         expect(result.transactions).toHaveTransaction({
             from: loan2.address,
             to: electorAddress,
-            value: between('1.2', '1.3'),
+            value: between('0.2', '0.3'),
             body: bodyOp(op.recoverStake),
             success: true,
             outMessagesCount: 1,
         })
+        // the loan code of this release sends recover_stake with what proxy_recover_stake brought, less gas,
+        // and keeps its own confirmation coin until the answer
         expect(result.transactions).toHaveTransaction({
             from: loan3.address,
             to: electorAddress,
-            value: between('1.2', '1.3'),
+            value: between('0.2', '0.3'),
             body: bodyOp(op.recoverStake),
             success: true,
             outMessagesCount: 1,
@@ -836,7 +840,7 @@ describe('Loan', () => {
         expect(result.transactions).toHaveTransaction({
             from: electorAddress,
             to: loan2.address,
-            value: between('350261', '350262'),
+            value: between('350260.2', '350260.3'),
             body: bodyOp(op.recoverStakeOk),
             success: true,
             outMessagesCount: 1,
@@ -844,7 +848,7 @@ describe('Loan', () => {
         expect(result.transactions).toHaveTransaction({
             from: electorAddress,
             to: loan3.address,
-            value: between('350271', '350272'),
+            value: between('350270.2', '350270.3'),
             body: bodyOp(op.recoverStakeOk),
             success: true,
             outMessagesCount: 1,
@@ -855,7 +859,8 @@ describe('Loan', () => {
             value: between('350261', '350262'),
             body: bodyOp(op.recoverStakeResult),
             success: true,
-            outMessagesCount: (x) => x === 2 + 1 || x === 3 + 1,
+            // each answer parks; the last one sends settle_parked_loans
+            outMessagesCount: (x) => x === 0 || x === 1,
         })
         expect(result.transactions).toHaveTransaction({
             from: loan3.address,
@@ -863,13 +868,23 @@ describe('Loan', () => {
             value: between('350271', '350272'),
             body: bodyOp(op.recoverStakeResult),
             success: true,
-            outMessagesCount: (x) => x === 2 + 1 || x === 3 + 1,
+            // each answer parks; the last one sends settle_parked_loans
+            outMessagesCount: (x) => x === 0 || x === 1,
+        })
+        // the batch settles both loans in one message: two loan_result, one take_profit, the burn_all and
+        // two log_repayment
+        expect(result.transactions).toHaveTransaction({
+            from: treasury.address,
+            to: treasury.address,
+            body: bodyOp(op.settleParkedLoans),
+            success: true,
+            outMessagesCount: 6,
         })
         expect(result.transactions).toHaveTransaction({
             from: treasury.address,
             to: borrower2.address,
             // no pool floor is set, so the pool takes its share of the reward (~59.86); the seat fee of 6,
-            // which the share-only top-up leaves as it is, goes to take_profit, as no recipient is set
+            // which the share-only top-up leaves as it is, stays in the treasury, as no recipient is set
             value: between('194.9', '195'),
             body: bodyOp(op.loanResult),
             success: true,
@@ -883,20 +898,13 @@ describe('Loan', () => {
             success: true,
             outMessagesCount: 0,
         })
-        // the governance fee on the pool's ~59.86 (~3.74) and the remainder of recover_stake_fee, plus
-        // each loan's seat fee (6 and 7), which has no recipient to go to
+        // one take_profit for the batch, with the governance fees on the pool's two shares of ~59.86 (~3.74
+        // each) and the seat fees (6 and 7), which have no recipient to go to; the remainder of
+        // recover_stake_fee stays in the treasury as surplus
         expect(result.transactions).toHaveTransaction({
             from: treasury.address,
             to: governor.address,
-            value: between('10', '10.1'),
-            body: bodyOp(op.takeProfit),
-            success: true,
-            outMessagesCount: 0,
-        })
-        expect(result.transactions).toHaveTransaction({
-            from: treasury.address,
-            to: governor.address,
-            value: between('11', '11.1'),
+            value: between('20.48', '20.5'),
             body: bodyOp(op.takeProfit),
             success: true,
             outMessagesCount: 0,
@@ -922,8 +930,9 @@ describe('Loan', () => {
 
         const treasuryBalance = await treasury.getBalance()
         const treasuryState = await treasury.getTreasuryState()
-        // the pool's two shares of ~59.86, less the 6.25% governance fee
-        expect(treasuryBalance).toBeBetween('700121', '700122')
+        // the pool's two shares of ~59.86, less the 6.25% governance fee, and the surplus: the remainder of
+        // recover_stake_fee (the seat fees of 13 went to the governor)
+        expect(treasuryBalance).toBeBetween('700122', '700123')
         expect(treasuryState.totalCoins).toBeBetween('700122', '700123')
         expect(treasuryState.totalTokens).toBeGramValue(deadShares + toNano('700000'))
         expect(treasuryState.totalStaking).toBeGramValue('0')
@@ -932,8 +941,9 @@ describe('Loan', () => {
         expect(treasuryState.totalRequestFees).toBeGramValue('0') // released with the requests
         expect(treasuryState.previousRate).toBe(1_000_000_000n)
         // The treasury pays its own gas, so the rate follows the code's gas: with the close ending every request
-        // the figure is 1 nanoGRAM under the earlier bundle build's.
-        expect(treasuryState.currentRate).toBe(1_000_160_481n)
+        // the figure was 1 nanoGRAM under the earlier bundle build's; the loan code of this release relays a
+        // slightly different answer value, 8 nanoGRAM lower.
+        expect(treasuryState.currentRate).toBe(1_000_160_473n)
 
         accumulateFees(result.transactions)
     })
@@ -1856,12 +1866,7 @@ describe('Loan', () => {
                 .storeUint(4294901760, 32)
                 .endCell(),
         )
-        await treasury.sendSetAuctionFloorsV2(governor.getSender(), {
-            value: '1',
-            poolFloorRate: 0n,
-            minRequestStake: 1000n,
-            stakeCapFloor: 0n,
-        })
+        await treasury.sendSetLoanLimits(governor.getSender(), { value: '1', minLoan: 1000n, maxStakeLimit: 0n })
         const wideStakeMsg = beginCell()
             .storeUint(0, 256)
             .storeUint(0, 32)
@@ -1920,5 +1925,249 @@ describe('Loan', () => {
         // within 282 rate steps of the top of the 40-bit rate field, and the loan field at its top
         expect(keys[2] >> 80n).toEqual((1n << 40n) - 282n)
         expect(keys[2] & ((1n << 80n) - 1n)).toEqual((1n << 80n) - 1n)
+    })
+})
+
+// The loan code of docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 11, on its own: a
+// wallet stands in for the treasury, and the sandbox elector answers.
+describe('Loan code', () => {
+    let electorCode: Cell
+    let loanCode: Cell
+
+    beforeAll(async () => {
+        electorCode = await compile('elector-test/Elector')
+        loanCode = await compile('Loan')
+    })
+
+    let blockchain: Blockchain
+    let treasury: SandboxContract<TreasuryContract>
+    let borrower: SandboxContract<TreasuryContract>
+    let electorAddress: Address
+    const roundSince = 1000n
+
+    beforeEach(async () => {
+        blockchain = await Blockchain.create()
+        updateFeeConfig(blockchain)
+        treasury = await blockchain.treasury('treasury')
+        borrower = await blockchain.treasury('borrower')
+        electorAddress = getElector(blockchain)
+        await setElector(null, roundSince)
+    })
+
+    // The elector holding `credit` for `loan` (none for null), accepting stakes for `electAt` (0 bounces them).
+    async function setElector(credit: { loan: Address; amount: bigint } | null, electAt: bigint) {
+        const credits = Dictionary.empty(Dictionary.Keys.BigUint(256), Dictionary.Values.BigVarUint(4))
+        if (credit != null) {
+            credits.set(BigInt('0x' + credit.loan.hash.toString('hex')), credit.amount)
+        }
+        await blockchain.setShardAccount(
+            electorAddress,
+            createShardAccount({
+                workchain: -1,
+                address: electorAddress,
+                code: electorCode,
+                data: electorConfigToCell({ currentElection: createElectionConfig({ electAt }), credits }),
+                balance: (credit?.amount ?? 0n) + toNano('1'),
+            }),
+        )
+    }
+
+    function openLoan(elector?: Address) {
+        return blockchain.openContract(
+            Loan.createFromConfig(
+                { elector, treasury: treasury.address, borrower: borrower.address, roundSince },
+                loanCode,
+            ),
+        )
+    }
+
+    async function proxyNewStake(loan: Address) {
+        return beginCell()
+            .storeUint(op.proxyNewStake, 32)
+            .storeUint(1, 64)
+            .storeRef(await createNewStakeMsg(loan, roundSince))
+            .endCell()
+    }
+
+    // Deploys a loan holding 1 GRAM of its own, as the confirmation coin the elector returns leaves it.
+    async function deployWithCoin(loan: SandboxContract<Loan>) {
+        await treasury.send({
+            to: loan.address,
+            value: toNano('1'),
+            init: loan.init,
+            body: beginCell().storeUint(op.topUp, 32).storeUint(0, 64).endCell(),
+        })
+    }
+
+    const proxyRecoverStake = beginCell().storeUint(op.proxyRecoverStake, 32).storeUint(777, 64).endCell()
+
+    interface Result {
+        value: bigint
+        queryId: bigint
+        ok: boolean
+        electorValue: bigint
+    }
+
+    function resultOf(transactions: { inMessage?: { info: { type: string }; body: Cell } | null }[]): Result {
+        for (const tx of transactions) {
+            const message = tx.inMessage
+            if (message?.info.type !== 'internal') continue
+            if (!bodyOp(op.recoverStakeResult)(message.body)) continue
+            const s = message.body.beginParse()
+            s.skip(32)
+            const queryId = s.loadUintBig(64)
+            const ok = s.loadBit()
+            expect(s.loadAddress().equals(borrower.address)).toBe(true)
+            expect(s.loadUintBig(32)).toBe(roundSince)
+            const electorValue = s.loadCoins()
+            s.endParse()
+            const info = message.info as unknown as { value: { coins: bigint } }
+            return { value: info.value.coins, queryId, ok, electorValue }
+        }
+        throw new Error('no recover_stake_result')
+    }
+
+    function valueOf(tx: { inMessage?: { info: unknown } | null } | undefined): bigint {
+        const info = tx?.inMessage?.info as { type?: string; value?: { coins: bigint } } | undefined
+        if (info?.type !== 'internal' || info.value == null) throw new Error('not an internal message')
+        return info.value.coins
+    }
+
+    it('should stake the value of the treasury message less gas, and keep coins it held before', async () => {
+        const loan = openLoan()
+        // 50 GRAM sent to the address before the loan is deployed
+        const sender = await blockchain.treasury('sender')
+        await sender.send({ to: loan.address, value: toNano('50'), bounce: false })
+        const result = await treasury.send({
+            to: loan.address,
+            value: toNano('1000'),
+            init: loan.init,
+            body: await proxyNewStake(loan.address),
+        })
+        const stake = result.transactions.find(
+            (tx) => tx.inMessage?.info.type === 'internal' && bodyOp(op.newStake)(tx.inMessage.body),
+        )
+        expect(stake?.inMessage?.info.dest?.toString()).toBe(electorAddress.toString())
+        expect(valueOf(stake)).toBeBetween('999.9', '1000')
+        // the 50 GRAM stay in the loan, with the confirmation coin the elector returned (about 0.98)
+        expect(await loan.getBalance()).toBeBetween('50.9', '51')
+    })
+
+    it('should send recover_stake with what it got, less gas, and that value as the query id', async () => {
+        const loan = openLoan(electorAddress)
+        await deployWithCoin(loan)
+        const balance = await loan.getBalance()
+        const result = await treasury.send({ to: loan.address, value: toNano('0.7'), body: proxyRecoverStake })
+        const pull = result.transactions.find(
+            (tx) => tx.inMessage?.info.type === 'internal' && bodyOp(op.proxyRecoverStake)(tx.inMessage.body),
+        )
+        const recover = result.transactions.find(
+            (tx) => tx.inMessage?.info.type === 'internal' && bodyOp(op.recoverStake)(tx.inMessage.body),
+        )
+        const body = recover?.inMessage?.body.beginParse()
+        body?.skip(32)
+        expect(body?.loadUintBig(64)).toBe(valueOf(pull))
+        expect(valueOf(recover)).toBeBetween('0.6', '0.7')
+        // no credit: the error answer reports 0, and the loan relays its whole balance, its own coin included
+        const answer = resultOf(result.transactions)
+        expect(answer.ok).toBe(false)
+        expect(answer.queryId).toBe(valueOf(pull))
+        expect(answer.electorValue).toBe(0n)
+        expect(answer.value).toBeGreaterThan(balance)
+        expect(await loan.getBalance()).toBe(0n)
+    })
+
+    it('should report the credit less the fees as elector_value, whatever is sent to the loan', async () => {
+        const credit = toNano('350000')
+        const values: bigint[] = []
+        for (const [index, [attached, donation]] of [
+            [toNano('0.7'), 0n],
+            [toNano('5'), toNano('10000')],
+        ].entries()) {
+            // a loan of its own for each run
+            borrower = await blockchain.treasury('borrower ' + index.toString())
+            const loan = openLoan(electorAddress)
+            await deployWithCoin(loan)
+            if (donation > 0n) {
+                const sender = await blockchain.treasury('sender')
+                await sender.send({ to: loan.address, value: donation, bounce: false })
+            }
+            await setElector({ loan: loan.address, amount: credit }, roundSince)
+            const result = await treasury.send({ to: loan.address, value: attached, body: proxyRecoverStake })
+            const ok = result.transactions.find(
+                (tx) => tx.inMessage?.info.type === 'internal' && bodyOp(op.recoverStakeOk)(tx.inMessage.body),
+            )
+            const answer = resultOf(result.transactions)
+            expect(answer.ok).toBe(true)
+            // the answer's value less the query id, the value proxy_recover_stake brought
+            expect(answer.electorValue).toBe(valueOf(ok) - answer.queryId)
+            expect(answer.electorValue).toBeBetween(credit - toNano('0.1'), credit)
+            // and the whole balance relayed: the credit, what was attached and sent, less gas
+            expect(answer.value).toBeBetween(
+                credit + donation + toNano('0.9'),
+                credit + donation + toNano('1') + attached,
+            )
+            expect(await loan.getBalance()).toBe(0n)
+            values.push(answer.electorValue)
+        }
+        // the same for both: a pull's attachment and coins sent to the loan are not in it
+        expect(values[0]).toBe(values[1])
+    })
+
+    it('should report 0 for a bounced recover_stake and for a new_stake answer', async () => {
+        // the stored elector is an address with no account: recover_stake bounces
+        const nowhere = new Address(-1, Buffer.alloc(32, 9))
+        const lost = openLoan(nowhere)
+        await deployWithCoin(lost)
+        const bounced = await treasury.send({ to: lost.address, value: toNano('0.7'), body: proxyRecoverStake })
+        expect(bounced.transactions).toHaveTransaction({ from: nowhere, to: lost.address, inMessageBounced: true })
+        const bounceAnswer = resultOf(bounced.transactions)
+        expect(bounceAnswer.ok).toBe(false)
+        expect(bounceAnswer.electorValue).toBe(0n)
+
+        // the elector refuses the stake: new_stake_error with the whole stake
+        await setElector(null, 0n)
+        borrower = await blockchain.treasury('refused borrower')
+        const refused = openLoan()
+        const staked = await treasury.send({
+            to: refused.address,
+            value: toNano('1000'),
+            init: refused.init,
+            body: await proxyNewStake(refused.address),
+        })
+        expect(staked.transactions).toHaveTransaction({ from: electorAddress, body: bodyOp(op.newStakeError) })
+        const refusedAnswer = resultOf(staked.transactions)
+        expect(refusedAnswer.ok).toBe(false)
+        expect(refusedAnswer.electorValue).toBe(0n)
+        expect(refusedAnswer.value).toBeBetween('999', '1000')
+    })
+
+    it('should still recover after 100 put-back cycles with no balance of its own left', async () => {
+        const loan = openLoan(electorAddress)
+        await deployWithCoin(loan)
+        const fee = toNano('0.278') // about the treasury's recover_stake_fee
+        // each cycle: a pull with the fee, a no-credit answer, and the treasury's put-back, which keeps one fee
+        // and sends the rest back as top_up
+        for (let cycle = 0; cycle < 100; cycle++) {
+            const result = await treasury.send({ to: loan.address, value: fee, body: proxyRecoverStake })
+            const answer = resultOf(result.transactions)
+            expect(answer.ok).toBe(false)
+            const rest = answer.value - (answer.value < fee ? answer.value : fee)
+            if (rest > toNano('0.01')) {
+                await treasury.send({
+                    to: loan.address,
+                    value: rest,
+                    body: beginCell().storeUint(op.topUp, 32).storeUint(0, 64).endCell(),
+                })
+            }
+        }
+        expect(await loan.getBalance()).toBeLessThan(toNano('0.01'))
+        const credit = toNano('350000')
+        await setElector({ loan: loan.address, amount: credit }, roundSince)
+        const result = await treasury.send({ to: loan.address, value: fee, body: proxyRecoverStake })
+        const answer = resultOf(result.transactions)
+        expect(answer.ok).toBe(true)
+        expect(answer.electorValue).toBeBetween(credit - toNano('0.1'), credit)
+        expect(answer.value).toBeBetween(credit - toNano('0.1'), credit + fee)
     })
 })

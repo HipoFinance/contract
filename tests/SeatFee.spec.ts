@@ -1,7 +1,15 @@
 import { compile } from '@ton/blueprint'
 import { Blockchain, BlockchainTransaction, SandboxContract, TreasuryContract, createShardAccount } from '@ton/sandbox'
 import { Address, Cell, Dictionary, toNano } from '@ton/core'
-import { bodyOp, createNewStakeMsg, createVset, getElector, setConfig, updateFeeConfig } from './helper'
+import {
+    bodyOp,
+    createNewStakeMsg,
+    createVset,
+    getElector,
+    measuredRatesForFloor,
+    setConfig,
+    updateFeeConfig,
+} from './helper'
 import { config, err, op } from '../wrappers/common'
 import { Loan } from '../wrappers/Loan'
 import {
@@ -60,7 +68,8 @@ describe('Seat Fee', () => {
 
     // A fresh chain with a deployed treasury whose loan_config has no seat fee fields, as on mainnet before
     // the seat fee release: no minimum seat rate and no recipient.
-    // `poolFloorRate` 166,667 makes the pool floor of a 300,000 GRAM loan ceil(50.0001) GRAM, the old 50.
+    // `poolFloorRate` 166,667 seeds the measured rates so that the pool floor of a 300,000 GRAM loan is about
+    // 50.0001 GRAM, the old 50.
     async function makeEnv(governanceFee = 4096n, poolFloorRate = 166667n): Promise<Env> {
         const blockchain = await Blockchain.create()
         blockchain.libs = blockchainLibs
@@ -108,7 +117,8 @@ describe('Seat Fee', () => {
                     oldParents: Dictionary.empty(Dictionary.Keys.BigUint(256), emptyDictionaryValue),
                     midRate: 1_000_000_000n,
                     midRound: 0n,
-                    poolFloorRate,
+                    minSeatRate: 0n,
+                    ...measuredRatesForFloor(poolFloorRate),
                 },
                 treasuryCode,
             ),
@@ -220,8 +230,14 @@ describe('Seat Fee', () => {
             Loan.createFromAddress(await treasury.getLoanAddress(borrower.address, until1)),
         )
         const newStakeMsg = await createNewStakeMsg(loan.address, opts.rejectedStake ? until1 + 1n : until1)
-        const poolFloorRate = (await treasury.getTreasuryState()).poolFloorRate ?? 0n
-        const minPayment = (poolFloorRate * toNano('300000') + 999_999_999n) / 1_000_000_000n
+        const rates = await treasury.getTreasuryState()
+        const rate =
+            (rates.lastMeasuredRate ?? 0n) > (rates.previousMeasuredRate ?? 0n)
+                ? (rates.lastMeasuredRate ?? 0n)
+                : (rates.previousMeasuredRate ?? 0n)
+        const share = 65535n - rates.rewardShare
+        const floorRate = (rate * share + 65534n) / 65535n
+        const minPayment = (floorRate * toNano('300000') + 999_999_999n) / 1_000_000_000n
         const collateral = toNano('101') + minPayment + toNano('1') + seatFee + toNano(opts.extra ?? '0')
         const requestResult = await treasury.sendRequestLoanV2(borrower.getSender(), {
             value: collateral + fees.requestLoanFee,
@@ -231,7 +247,11 @@ describe('Seat Fee', () => {
             maxStake: '0',
             newStakeMsg,
         })
-        expect(requestResult.transactions).toHaveTransaction({ from: borrower.address, to: treasury.address, success: true })
+        expect(requestResult.transactions).toHaveTransaction({
+            from: borrower.address,
+            to: treasury.address,
+            success: true,
+        })
 
         const since2 = BigInt(Math.floor(Date.now() / 1000)) - times.participateSince + times.currentRoundSince
         setConfig(blockchain, config.currentValidators, createVset(since2, since2 + electedFor))
@@ -260,6 +280,7 @@ describe('Seat Fee', () => {
                 staked,
                 borrower,
                 until1,
+                surplus: await treasury.getSurplus(),
                 newCoins: 0n,
                 seat: valueTo(result, e.recipient.address, op.takeSeatFee),
                 burned: valueTo(result, burner, op.takeBorrowerFee),
@@ -321,6 +342,7 @@ describe('Seat Fee', () => {
             staked,
             borrower,
             until1,
+            surplus: await treasury.getSurplus(),
             newCoins: coinsAfter - coinsBefore,
             seat: valueTo(result, e.recipient.address, op.takeSeatFee),
             burned: valueTo(result, burner, op.takeBorrowerFee),
@@ -346,12 +368,12 @@ describe('Seat Fee', () => {
         await setSeatRate(env, 7000n)
         await treasury.sendSetBorrowerFee(governor.getSender(), { value: '0.1', newBorrowerFee: 100n })
         await treasury.sendSetRewardShare(governor.getSender(), { value: '0.1', newRewardShare: 2000n })
-        // the same pool floor rate, so no window is needed
-        await treasury.sendSetAuctionFloorsV2(governor.getSender(), {
+        const before = await treasury.getTreasuryState()
+        // the same limits, so no window is needed
+        await treasury.sendSetLoanLimits(governor.getSender(), {
             value: '0.1',
-            poolFloorRate: 166667n,
-            minRequestStake: 300000n,
-            stakeCapFloor: 0n,
+            minLoan: 300000n,
+            maxStakeLimit: 0n,
         })
         await treasury.sendSetGovernanceFee(governor.getSender(), { value: '0.1', newGovernanceFee: 10n })
         await treasury.sendSetRoundsImbalance(governor.getSender(), { value: '0.1', newRoundsImbalance: 128n })
@@ -360,7 +382,10 @@ describe('Seat Fee', () => {
         expect(state.rewardShare).toEqual(2000n)
         expect(state.governanceFee).toEqual(10n)
         expect(state.roundsImbalance).toEqual(128n)
-        expect(state.poolFloorRate).toEqual(166667n)
+        expect([state.lastMeasuredRate, state.previousMeasuredRate]).toEqual([
+            before.lastMeasuredRate,
+            before.previousMeasuredRate,
+        ])
         expect(state.minSeatRate).toEqual(7000n)
         expect(state.seatFeeRecipient?.equals(recipient.address)).toBe(true)
     })
@@ -569,16 +594,18 @@ describe('Seat Fee', () => {
         expect(round.result.transactions).not.toHaveTransaction({ success: false, to: env.treasury.address })
     })
 
-    it('should leave the fee to take_profit when there is no recipient to send it to', async () => {
+    it('should send the fee to the governor with the batch take_profit when there is no recipient', async () => {
         // unreachable through set_seat_rate, which always sets a recipient; forced here to pin the guard
         const withRecipient = await runRound(await makeEnv(), { seatFee: toNano('16'), reward: '400' })
         const noRecipient = await runRound(env, { seatFee: toNano('16'), reward: '400', forceNoRecipient: true })
         expect(noRecipient.seat).toEqual(0n)
         expect(noRecipient.result.transactions).not.toHaveTransaction({ body: bodyOp(op.takeSeatFee) })
-        // the governor gets the fee, plus the forward fee the skipped send did not spend (and a few
-        // nanoGRAM of storage noise between two wall-clock runs)
+        // the round recovers through the batch, whose one take_profit carries the governance fees and, with no
+        // recipient, the seat fee too (a few nanoGRAM of storage noise between two wall-clock runs)
         expect(noRecipient.profit - withRecipient.profit).toBeGreaterThan(toNano('15.999'))
         expect(noRecipient.profit - withRecipient.profit).toBeLessThan(toNano('16.001'))
+        expect(noRecipient.surplus - withRecipient.surplus).toBeGreaterThan(-toNano('0.001'))
+        expect(noRecipient.surplus - withRecipient.surplus).toBeLessThan(toNano('0.01'))
         const diff = noRecipient.newCoins - withRecipient.newCoins
         expect(diff > 0n ? diff : -diff).toBeLessThan(1000n)
     })

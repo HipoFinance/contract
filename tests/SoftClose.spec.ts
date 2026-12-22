@@ -674,7 +674,14 @@ describe('Soft Close', () => {
         expect([after.loanAmount, after.seatFee, after.maxStake]).toEqual([G(450000), G(500), 0n])
         expect(after.borrowerRewardShare).toEqual(26214n)
         expect(after.requestFee).toEqual(3277n)
-        expect(after.minPayment).toEqual(((state.poolFloorRate ?? 0n) * G(450000) + G(1) - 1n) / G(1))
+        // the pool's take of the higher measured rate on the loan, rounded up, at the borrower's reward share
+        const rate =
+            (state.lastMeasuredRate ?? 0n) > (state.previousMeasuredRate ?? 0n)
+                ? state.lastMeasuredRate
+                : state.previousMeasuredRate
+        expect(after.minPayment).toEqual(
+            ((rate ?? 0n) * G(450000) * (65535n - after.borrowerRewardShare) + 65535n * G(1) - 1n) / (65535n * G(1)),
+        )
         // a raised cap: a cap above the ceiling stays as the borrower set it
         const capped = await req(r, 'x', G(450000), G(500), early(r) + 6, { collateral: '0', maxStake: G(760000) })
         accepted(capped.result, x.borrower.address)
@@ -788,6 +795,55 @@ describe('Soft Close', () => {
         expect(staked?.get(idOf(x.borrower.address))?.loanAmount).toEqual(L0)
         expect(staked?.get(idOf(z.borrower.address))?.loanAmount).toEqual(L1)
         expect(staked?.get(idOf(y.borrower.address))?.loanAmount ?? 0n).toBeLessThan(L0)
+    })
+
+    // The loan size limits follow the soft close (docs/specs/2026-12-16-recovery-retry-and-governance-guards.md,
+    // Decision 12): a change lands until the stored close, not the base one, and none lands from it.
+    it('should take a limit change past the base close, refuse one at the stored close', async () => {
+        const r = await setup()
+        const lead = await req(r, 'lead', L0, P0, r.B - 600)
+        accepted(lead.result, lead.borrower.address)
+        const S = await storedS(r)
+        expect(S).toBeGreaterThan(r.B)
+        const limits = async () => {
+            const state = await treasury.getTreasuryState()
+            return [state.poolFloorRate, state.minRequestStake, state.maxStakeLimit]
+        }
+        const outcome = (result: SendMessageResult, success: boolean) => {
+            expect(result.transactions).toHaveTransaction(
+                success ? { to: treasury.address, success } : { to: treasury.address, success, exitCode: 113 },
+            )
+        }
+        // after B and before S bids still land, and so does a change of either limit
+        blockchain.now = r.B + 10
+        outcome(
+            await treasury.sendSetLoanLimits(governor.getSender(), {
+                value: '1',
+                minLoan: 310000n,
+                maxStakeLimit: 1350000n,
+            }),
+            true,
+        )
+        expect(await limits()).toEqual([0n, 310000n, 1350000n])
+        // at S every change is refused
+        blockchain.now = S
+        outcome(
+            await treasury.sendSetLoanLimits(governor.getSender(), {
+                value: '1',
+                minLoan: 320000n,
+                maxStakeLimit: 1350000n,
+            }),
+            false,
+        )
+        outcome(
+            await treasury.sendSetLoanLimits(governor.getSender(), {
+                value: '1',
+                minLoan: 310000n,
+                maxStakeLimit: 0n,
+            }),
+            false,
+        )
+        expect(await limits()).toEqual([0n, 310000n, 1350000n])
     })
 
     describe('distribute with S set', () => {

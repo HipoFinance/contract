@@ -454,31 +454,52 @@ describe('Deficit', () => {
             body: bodyOp(op.recoverStakeResult),
             success: true,
         })
-        const shortfall1 = loanAmount + rsf - incomingTonOf(result1.externals)
-        const deficit1 = (await treasury.getTreasuryState()).deficit
-        expect(deficit1).toEqual(shortfall1)
+        // the round is recovering, so the first answer parks and books nothing yet
+        expect(logs(result1.externals, repaymentTopic)).toHaveLength(0)
+        expect((await treasury.getTreasuryState()).deficit).toEqual(0n)
 
+        // the last answer starts the batch, which books both losses
         const result2 = await settle(second, toNano('50000'))
         expect(result2.transactions).toHaveTransaction({
             to: treasury.address,
-            body: bodyOp(op.recoverStakeResult),
+            body: bodyOp(op.settleParkedLoans),
             success: true,
         })
-        const shortfall2 = loanAmount + rsf - incomingTonOf(result2.externals)
+        const incoming = new Map<string, bigint>()
+        for (const body of logs(result2.externals, repaymentTopic)) {
+            const s = body.beginParse()
+            s.loadUint(32)
+            const incomingTon = s.loadCoins()
+            for (let i = 0; i < 6; i++) s.loadCoins()
+            incoming.set(s.loadAddress().toString(), incomingTon)
+        }
+        expect(incoming.size).toBe(2)
+        const shortfall1 = loanAmount + rsf - (incoming.get(first.toString()) ?? 0n)
+        const shortfall2 = loanAmount + rsf - (incoming.get(second.toString()) ?? 0n)
         expect(shortfall2).toBeGreaterThan(shortfall1) // the second borrower defaulted harder
 
         const deficit2 = (await treasury.getTreasuryState()).deficit
         expect(deficit2).toEqual(shortfall1 + shortfall2)
         expect(deficit2).toBeBetween(toNano('449990'), toNano('450010')) // 600000 lent, 150000 back
 
-        // and the second log carries the running total, not just its own loan's shortfall
-        const log = logs(result2.externals, deficitTopic)[0].beginParse()
-        log.loadUint(32)
-        log.loadCoins()
-        log.loadCoins()
-        log.loadCoins()
-        expect(log.loadCoins()).toEqual(shortfall2)
-        expect(log.loadCoins()).toEqual(deficit2)
+        // each log carries its own loan's shortfall and the running total after it, in the order booked
+        const deficitLogs = logs(result2.externals, deficitTopic).map((body) => {
+            const log = body.beginParse()
+            log.loadUint(32)
+            log.loadCoins()
+            log.loadCoins()
+            log.loadCoins()
+            return { shortfall: log.loadCoins(), total: log.loadCoins(), borrower: log.loadAddress().toString() }
+        })
+        expect(deficitLogs).toHaveLength(2)
+        const shortfalls = new Map([
+            [first.toString(), shortfall1],
+            [second.toString(), shortfall2],
+        ])
+        expect(deficitLogs[0].shortfall).toEqual(shortfalls.get(deficitLogs[0].borrower))
+        expect(deficitLogs[0].total).toEqual(deficitLogs[0].shortfall)
+        expect(deficitLogs[1].shortfall).toEqual(shortfalls.get(deficitLogs[1].borrower))
+        expect(deficitLogs[1].total).toEqual(deficit2)
 
         // the rate still has not moved, and the surplus carries the whole loss
         const state = await treasury.getTreasuryState()

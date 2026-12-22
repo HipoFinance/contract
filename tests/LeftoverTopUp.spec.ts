@@ -8,6 +8,8 @@ import {
     createVset,
     getElector,
     logTotalFees,
+    measuredFloorFor,
+    measuredRatesForFloor,
     setConfig,
     updateFeeConfig,
 } from './helper'
@@ -159,6 +161,7 @@ describe('Leftover top-up', () => {
     interface Options {
         // the minimum loan in whole GRAM; T = 4.5 times it
         minLoan?: bigint
+        // the pool floor follows the measured rates now: this seeds both with the rate that gives this floor rate
         poolFloorRate?: bigint
         borrowerFee?: bigint
         governanceFee?: bigint
@@ -222,7 +225,7 @@ describe('Leftover top-up', () => {
                     oldParents: Dictionary.empty(Dictionary.Keys.BigUint(256), emptyDictionaryValue),
                     midRate: 1_000_000_000n,
                     midRound: 0n,
-                    poolFloorRate: opts.poolFloorRate ?? 0n,
+                    ...(opts.poolFloorRate === undefined ? {} : measuredRatesForFloor(opts.poolFloorRate)),
                     minSeatRate: 0n,
                     seatFeeRecipient: recipient.address,
                 },
@@ -369,12 +372,11 @@ describe('Leftover top-up', () => {
     it('should be kept by the other setters', async () => {
         setterOk(await setFine(governor, 4242n), governor.address)
         await treasury.sendSetRewardShare(governor.getSender(), { value: '1', newRewardShare: 1000n })
-        await treasury.sendSetAuctionFloorsV2(governor.getSender(), {
-            value: '1',
-            poolFloorRate: 0n,
-            minRequestStake: 660000n, // a lowering: a raise lands only outside the fee-change window
-            stakeCapFloor: 0n,
-        })
+        // a round that started just now: a change of the minimum loan lands only outside the fee-change window
+        const times = await treasury.getTimes()
+        const electedFor = times.nextRoundSince - times.currentRoundSince
+        setConfig(blockchain, config.currentValidators, createVset(nowSec() - 100n, nowSec() - 100n + electedFor))
+        await treasury.sendSetLoanLimits(governor.getSender(), { value: '1', minLoan: 660000n, maxStakeLimit: 0n })
         await treasury.sendSetBorrowerFee(governor.getSender(), { value: '1', newBorrowerFee: 5n })
         const state = await treasury.getTreasuryState()
         expect([state.assumedFine, state.rewardShare, state.minRequestStake, state.borrowerFee]).toEqual([
@@ -392,7 +394,7 @@ describe('Leftover top-up', () => {
     const rPool = 585938n
     const F = G(10)
     const burn = G(1) // fee::min_burn, with a non-zero borrower fee
-    const mOf = (loan: bigint) => ceilDiv(rPool * loan, billion)
+    const mOf = (loan: bigint) => measuredFloorFor(rPool, loan)
     const idOf = (a: Address) => BigInt('0x' + a.hash.toString('hex'))
     const nowSec = () => BigInt(blockchain.now ?? Math.floor(Date.now() / 1000))
     const deployRated = () => deploy({ minLoan: 100000n, poolFloorRate: rPool, borrowerFee: 1000n, governanceFee: 0n })
@@ -739,11 +741,10 @@ describe('Leftover top-up', () => {
         const over = await bid(round, 'over', { loan: G(300000), collateral: G(1000) })
         const small = await bid(round, 'small', { loan: G(100000), collateral: G(1000) })
         // the governor lowers the minimum loan after the bids: T = 60,000 * 4.5 = 270,000, under the first stake
-        const cut = await treasury.sendSetAuctionFloorsV2(governor.getSender(), {
+        const cut = await treasury.sendSetLoanLimits(governor.getSender(), {
             value: '1',
-            poolFloorRate: rPool,
-            minRequestStake: 60000n,
-            stakeCapFloor: 0n,
+            minLoan: 60000n,
+            maxStakeLimit: 0n,
         })
         expect(cut.transactions).toHaveTransaction({ to: treasury.address, success: true })
         const { available, staked } = await decide(round, { available: () => G(500000) })

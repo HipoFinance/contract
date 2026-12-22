@@ -8,6 +8,7 @@ import {
     getElector,
     logTotalFees,
     accumulateFees,
+    measuredRatesForFloor,
     setConfig,
     updateFeeConfig,
 } from './helper'
@@ -583,10 +584,10 @@ describe('Stake Cap', () => {
         const now = Math.floor(Date.now() / 1000)
         blockchain.now = now
         const round = await openRound()
-        // a pool floor of 400 GRAM on this loan (ceil(1333334 * 300000 / 10^9) = 400.0002), written into
-        // storage because the rate changes only in the fee-change window
+        // a pool floor of about 400 GRAM on this loan, from measured rates seeded into storage (the floor
+        // follows the measured rates, which a settlement moves)
         const floored = await treasury.getTreasuryState()
-        floored.poolFloorRate = 1333334n
+        Object.assign(floored, measuredRatesForFloor(1333334n))
         await blockchain.setShardAccount(
             treasury.address,
             createShardAccount({
@@ -635,12 +636,15 @@ describe('Stake Cap', () => {
         const loans = new Map([['borrower', loan]])
         const { result, before, after } = await recover(round.until1, loans, staked, '300')
         expect(result.transactions).toHaveTransaction({ body: bodyOp(op.recoverStakeResult), success: true })
-        // the pool floor (~400, unscaled since the top-up is share-only) is above the pool's contractual
-        // share of ~300, so it is what is booked
+        // the loan's pool floor is ~400, unscaled since the top-up is share-only. The loan is elected and the only
+        // one of its round, so its answer is fully charged and the floor is waived: the pool books its share of
+        // the ~300 reward, under the floor
         const owed = old.minPayment
         expect(owed).toBeBetween('400', '400.001')
-        const governance = (owed * 4096n) / 65535n
-        expect(after.totalCoins - before.totalCoins).toEqual(owed - governance)
+        const booked = after.totalCoins - before.totalCoins
+        // nine tenths of the floor, net of the governance fee: a waived answer is bounded below by it
+        const take = (owed * 9n + 9n) / 10n
+        expect(booked).toEqual(take - (take * 4096n) / 65535n)
         expect(paidTo(result, borrower.address)).toBeGreaterThanOrEqual(old.stakeAmount + toNano('300') - owed)
         expect(after.totalBorrowersStake).toEqual(0n)
         expect(after.participations.get(round.until1)?.state).not.toEqual(ParticipationState.Recovering)

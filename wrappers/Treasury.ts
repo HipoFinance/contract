@@ -59,8 +59,9 @@ export enum ParticipationState {
 
 export interface Request {
     /**
-     * What the loan owes the pool at least. Since the seat fee auction it is the pool floor rate applied to
-     * the loan (rounded up); before it, the borrower's bid. A top-up leaves it as it is (the top-up is
+     * What the loan owes the pool at least. Since the measured floor it is the pool's take of the higher of
+     * the last two measured rates applied to the loan (rounded up), 0 with no history; before it the governor's
+     * pool floor rate, and before the seat fee auction the borrower's bid. A top-up leaves it as it is (the top-up is
      * share-only), and a tail fill stores ceil(m * L' / L). A loan decided before the share-only top-up
      * stored it scaled to loan + accrue.
      */
@@ -162,6 +163,14 @@ export interface Participation {
     rateP?: bigint
     weightW?: bigint
     gainG?: bigint
+    /**
+     * The reference yield's tail (docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 8),
+     * after the pricing tail: the best elector reward per GRAM of stake, in nanoGRAM, among the round's
+     * elected loans whose answers have parked. Absent (undefined) on a record stored before the tail
+     * existed, and left out of the cell unless set, so an older record stays byte-exact; the contract
+     * reads an absent tail as 0. It is written only together with the pricing tail.
+     */
+    referenceYield?: bigint
 }
 
 /** What `getPendingTake` returns: what a deposit is priced with, and whether deposits are refused now. */
@@ -235,13 +244,17 @@ export interface TreasuryConfig {
      * The auction floors, governor-set and 0 for off. `minRequestStake` is, since the loan size limits
      * (docs/specs/2026-12-12-loan-size-limits.md), the minimum LOAN L_min in WHOLE GRAM: `request_loan_v2`
      * refuses a bid whose `loan_amount` is below it, and the stake ceiling T (loan + collateral) is derived
-     * from it and config 17. `stakeCapFloor` is retired: the setter requires 0 and nothing reads it (the
-     * getter shows the stored bits, 2,500,000 on a live treasury until the first setter call). Appended to
+     * from it and config 17. `maxStakeLimit` (index 30) is the stored maximum stake, loan + top-up +
+     * collateral, in WHOLE GRAM, 0 for none: the stake ceiling is also never above it. It is the stored
+     * limit, not the computed ceiling. Its slot held the retired `stake_cap_floor`, which every
+     * `set_auction_floors_v2` since the seat fee auction stored as 0 (an older state, like the live-state
+     * fixture, still holds 2,500,000 there and reads as that maximum). See
+     * docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 12. Appended to
      * `get_treasury_state`; see `docs/specs/2026-09-28-auction-floors-and-forced-accrual.md`.
      */
     minEfficiency?: bigint
     minRequestStake?: bigint
-    stakeCapFloor?: bigint
+    maxStakeLimit?: bigint
     /**
      * The flat fee per staked loan and the address it is sent to, both set by `set_seat_fee`. Appended to
      * `get_treasury_state` (indices 31-32); see docs/specs/2026-12-01-seat-fee.md. In a config, leave both
@@ -255,7 +268,10 @@ export interface TreasuryConfig {
      * per GRAM lent (50,000 is 50 GRAM per million). In storage they sit in the slots of the flat seat fee
      * and `minEfficiency`, which `get_treasury_state` now returns as 0 (indices 31 and 28); the rates are
      * appended at 33 and 34. In a config, each takes precedence over the old field of its slot when set and
-     * not negative. Read from a treasury that predates them (33 values), both are -1.
+     * not negative. Read from a treasury that predates them (33 values), both are -1. Since the measured
+     * floor the stored `poolFloorRate` bits are no longer read (a config sets them only to test a rollback to
+     * the bd1bec3c code), and index 34 returns the floor from the measured rates:
+     * ceil(max(last, previous) x (65535 - reward share) / 65535).
      */
     minSeatRate?: bigint
     poolFloorRate?: bigint
@@ -309,7 +325,7 @@ export function treasuryConfigToCell(config: TreasuryConfig): Cell {
             24,
         )
         .storeUint(config.minRequestStake ?? 0n, 32)
-        .storeUint(config.stakeCapFloor ?? 0n, 32)
+        .storeUint(config.maxStakeLimit ?? 0n, 32)
     // the minimum seat rate since the seat fee auction, the flat seat fee before it: the same slot. -1 is
     // what getTreasuryState reads from a treasury that predates the seat fee: write that back in the old
     // layout, as it was, rather than throw on a negative coins value
@@ -409,6 +425,32 @@ export const requestDictionaryValue: DictionaryValue<Request> = {
     },
 }
 
+/**
+ * A parked recover_stake_result: what the loan sent and what the elector paid out of its credit (0 for a loan
+ * of the older code). While a round is recovering, its `accrued` dictionary holds these, by borrower address,
+ * until the batch settlement books them.
+ */
+export interface ParkedAnswer {
+    incoming: bigint
+    electorValue: bigint
+}
+
+export const parkedAnswerDictionaryValue: DictionaryValue<ParkedAnswer> = {
+    serialize: function (src: ParkedAnswer, builder: Builder) {
+        builder.storeCoins(src.incoming).storeCoins(src.electorValue)
+    },
+    parse: function (src: Slice): ParkedAnswer {
+        const parked = { incoming: src.loadCoins(), electorValue: src.loadCoins() }
+        src.endParse()
+        return parked
+    },
+}
+
+/** The parked answers of a recovering round, from its raw `accrued` cell. */
+export function parkedAnswers(accrued: Cell | null | undefined): Dictionary<bigint, ParkedAnswer> {
+    return Dictionary.loadDirect(Dictionary.Keys.BigUint(256), parkedAnswerDictionaryValue, accrued ?? null)
+}
+
 export const participationDictionaryValue: DictionaryValue<Participation> = {
     serialize: function (src: Participation, builder: Builder) {
         builder
@@ -432,6 +474,9 @@ export const participationDictionaryValue: DictionaryValue<Participation> = {
                 .storeUint(src.rateP ?? 0, 24)
                 .storeCoins(src.weightW ?? 0)
                 .storeCoins(src.gainG ?? 0)
+            if (src.referenceYield !== undefined) {
+                builder.storeUint(src.referenceYield, 64)
+            }
         }
     },
     parse: function (src: Slice): Participation {
@@ -457,6 +502,9 @@ export const participationDictionaryValue: DictionaryValue<Participation> = {
             participation.rateP = src.loadUintBig(24)
             participation.weightW = src.loadCoins()
             participation.gainG = src.loadCoins()
+            if (src.remainingBits > 0) {
+                participation.referenceYield = src.loadUintBig(64)
+            }
         }
         return participation
     },
@@ -631,7 +679,7 @@ export class Treasury implements Contract {
      * offered to Hipo for `loanAmount`, and bids rank by `seatFee / loanAmount`. It must be at least the
      * minimum seat rate (`getTreasuryState().minSeatRate`, nanoGRAM per GRAM) times the loan, or the bid is
      * refused with exit 114, and below 1/256 per GRAM. Collateral (`value` less the request fee) must cover
-     * the pool floor (`poolFloorRate` times the loan, rounded up), the burn floor, the seat fee and the max
+     * the pool floor (index 34 times the loan, rounded up), the burn floor, the seat fee and the max
      * punishment of loan + collateral. The loan must be at least the minimum loan and loan + collateral at most
      * the stake ceiling T, and the signed max_factor at least config 17's (docs/specs/2026-12-12-loan-size-limits.md).
      * The top-up is share-only: it adds no floor or seat fee and needs no extra collateral.
@@ -854,11 +902,14 @@ export class Treasury implements Contract {
     }
 
     /**
-     * The minimum loan alone, in whole GRAM (docs/specs/2026-12-14-close-ends-revisions-and-halter-min-loan.md).
-     * The governor may set any value; the halter only a value above the stored one. A raise is refused with
-     * exit 113 from the close until the next round starts.
+     * The minimum loan and the maximum stake (loan + top-up + collateral), both in WHOLE GRAM, the maximum 0
+     * for none; governor only, the stored bits of the old pool floor rate kept. Refused with exit 109 for a
+     * minimum of 0, a non-zero maximum below 1.1 times the minimum, or a stake ceiling under config 17's
+     * `min_stake` plus 1 GRAM; with exit 113 for a change of either limit from the close until the next round
+     * starts; with exit 103 for anyone else, the halter included. Replaces set_min_loan and
+     * set_auction_floors_v2. See docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 12.
      */
-    async sendSetMinLoan(
+    async sendSetLoanLimits(
         provider: ContractProvider,
         via: Sender,
         opts: {
@@ -867,6 +918,7 @@ export class Treasury implements Contract {
             sendMode?: SendMode
             queryId?: bigint
             minLoan: bigint
+            maxStakeLimit: bigint
         },
     ) {
         await this.sendMessage(provider, via, {
@@ -874,9 +926,10 @@ export class Treasury implements Contract {
             bounce: opts.bounce,
             sendMode: opts.sendMode,
             body: beginCell()
-                .storeUint(op.setMinLoan, 32)
+                .storeUint(op.setLoanLimits, 32)
                 .storeUint(opts.queryId ?? 0, 64)
                 .storeUint(opts.minLoan, 32)
+                .storeUint(opts.maxStakeLimit, 32)
                 .endCell(),
         })
     }
@@ -944,7 +997,8 @@ export class Treasury implements Contract {
 
     /**
      * The retired `set_auction_floors`, for a treasury before the seat fee auction (refused with invalid_op
-     * since; use `sendSetAuctionFloorsV2`). Sets the three auction floors at once. `minRequestStake` and `stakeCapFloor` are in WHOLE GRAM;
+     * since, as `set_auction_floors_v2` is; use `sendSetLoanLimits`). Sets the three auction floors at once.
+     * `minRequestStake` and `stakeCapFloor` are in WHOLE GRAM;
      * a non-zero `stakeCapFloor` below `minRequestStake` was refused. 0 turns a floor off.
      */
     async sendSetAuctionFloors(
@@ -1005,11 +1059,9 @@ export class Treasury implements Contract {
     }
 
     /**
-     * Sets the pool floor rate (nanoGRAM per GRAM lent), the minimum loan (`minRequestStake`, WHOLE GRAM)
-     * and the retired `stakeCapFloor` at once. The pool floor rate changes only in the fee-change window
-     * (exit 113 outside); the minimum loan at any time. `stakeCapFloor` must be 0 (the contract refuses
-     * anything else), `minRequestStake` must be above 0, and the stake ceiling it gives must be at least
-     * config 17's `min_stake` plus 1 GRAM. See docs/specs/2026-12-12-loan-size-limits.md.
+     * The retired `set_auction_floors_v2`: the pool floor rate with the two loan limits. Refused with
+     * invalid_op since the measured floor (use `sendSetLoanLimits`); kept to prove the refusal and to drive
+     * a treasury of the bd1bec3c code.
      */
     async sendSetAuctionFloorsV2(
         provider: ContractProvider,
@@ -1021,7 +1073,7 @@ export class Treasury implements Contract {
             queryId?: bigint
             poolFloorRate: bigint
             minRequestStake: bigint
-            stakeCapFloor: bigint
+            maxStakeLimit: bigint
         },
     ) {
         await this.sendMessage(provider, via, {
@@ -1033,7 +1085,7 @@ export class Treasury implements Contract {
                 .storeUint(opts.queryId ?? 0, 64)
                 .storeUint(opts.poolFloorRate, 24)
                 .storeUint(opts.minRequestStake, 32)
-                .storeUint(opts.stakeCapFloor, 32)
+                .storeUint(opts.maxStakeLimit, 32)
                 .endCell(),
         })
     }
@@ -1181,6 +1233,57 @@ export class Treasury implements Contract {
             sendMode: opts.sendMode,
             body: beginCell()
                 .storeUint(op.retryRecoverStakes, 32)
+                .storeUint(opts.queryId ?? 0, 64)
+                .storeUint(opts.roundSince, 32)
+                .endCell(),
+        })
+    }
+
+    // Governor only: gives up waiting for a round's lost stakes and asks every loan still in `staked` once more.
+    /**
+     * Halter or governor: starts a round's batch settlement of parked answers again, from the lowest address. The round
+     * must be recovering with no answer outstanding (staked empty, size 0) and some answer parked.
+     */
+    async sendRetrySettleParked(
+        provider: ContractProvider,
+        via: Sender,
+        opts: {
+            value: bigint | string
+            bounce?: boolean
+            sendMode?: SendMode
+            queryId?: bigint
+            roundSince: bigint
+        },
+    ) {
+        await this.sendMessage(provider, via, {
+            value: opts.value,
+            bounce: opts.bounce,
+            sendMode: opts.sendMode,
+            body: beginCell()
+                .storeUint(op.retrySettleParked, 32)
+                .storeUint(opts.queryId ?? 0, 64)
+                .storeUint(opts.roundSince, 32)
+                .endCell(),
+        })
+    }
+
+    async sendSettleLostLoans(
+        provider: ContractProvider,
+        via: Sender,
+        opts: {
+            value: bigint | string
+            bounce?: boolean
+            sendMode?: SendMode
+            queryId?: bigint
+            roundSince: bigint
+        },
+    ) {
+        await this.sendMessage(provider, via, {
+            value: opts.value,
+            bounce: opts.bounce,
+            sendMode: opts.sendMode,
+            body: beginCell()
+                .storeUint(op.settleLostLoans, 32)
                 .storeUint(opts.queryId ?? 0, 64)
                 .storeUint(opts.roundSince, 32)
                 .endCell(),
@@ -1602,7 +1705,7 @@ export class Treasury implements Contract {
             // Appended by 2026-09-28-auction-floors-and-forced-accrual.
             minEfficiency: stack.readBigNumber(),
             minRequestStake: stack.readBigNumber(),
-            stakeCapFloor: stack.readBigNumber(),
+            maxStakeLimit: stack.readBigNumber(),
             // Appended by 2026-12-01-seat-fee.
             seatFee: stack.readBigNumber(),
             seatFeeRecipient: stack.readAddressOpt(),
@@ -1711,6 +1814,18 @@ export class Treasury implements Contract {
         tb.writeNumber(roundSince)
         const { stack } = await provider.get('get_loan_address', tb.build())
         return stack.readAddress()
+    }
+
+    /**
+     * What a `retry_recover_stakes` of this round must carry at today's network prices: the round's `size`
+     * times the recover_stake_fee and the treasury's gas for each loan, plus one `max_gas_fee`. A message
+     * carrying less is refused with exit 101 (`err.insufficientFee`).
+     */
+    async getRetryRecoverStakesFee(provider: ContractProvider, roundSince: bigint): Promise<bigint> {
+        const tb = new TupleBuilder()
+        tb.writeNumber(roundSince)
+        const { stack } = await provider.get('get_retry_recover_stakes_fee', tb.build())
+        return stack.readBigNumber()
     }
 
     async getTreasuryFees(provider: ContractProvider, ownershipAssignedAmount: bigint): Promise<TreasuryFees> {

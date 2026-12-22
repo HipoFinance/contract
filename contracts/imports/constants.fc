@@ -40,6 +40,13 @@ const int participation::recovering = 5;
 const int participation::ready_to_burn = 6;
 const int participation::burning = 7;
 
+;; The stake_held_until of a recovering round that the governor gave up with settle_lost_loans. In such
+;; a round a no-credit recover_stake_result settles as a loss instead of being put back. 1, not 0:
+;; off-chain readers take a stake_held_until of 0 to mean a round with nothing lent out, so a 0 here
+;; would hide the round's lost loans from them. See
+;; docs/specs/2026-12-16-recovery-retry-and-governance-guards.md.
+const int stake_held_until::given_up = 1;
+
 
 const int unstake::auto = 0;
 const int unstake::instant = 1;
@@ -104,16 +111,23 @@ const int op::set_borrower_fee = 0x3b9a4c17;
 const int op::set_reward_share = 0x5e2c7a08;
 ;; 0x499d2e25 was op::set_auction_floors (with min_efficiency) and 0x13d0fae9 op::set_seat_fee (a flat
 ;; fee). Both are refused with err::invalid_op since the seat fee auction, so a multisig transaction
-;; built in the old units fails instead of setting a rate. Retired: never reuse them.
-const int op::set_auction_floors_v2 = 0x233420ab;
+;; built in the old units fails instead of setting a rate. 0x233420ab was op::set_auction_floors_v2 (the pool
+;; floor rate with the two loan limits); the pool floor follows the measured rates now, so the router refuses it
+;; the same way and set_loan_limits sets the limits. Retired: never reuse them.
 const int op::set_seat_rate = 0x2e17c4b1;
 const int op::set_assumed_fine = 0xe1438da8;
-const int op::set_min_loan = 0x62215c27;
+;; 0x62215c27 was op::set_min_loan (the minimum loan alone), replaced by op::set_loan_limits, which sets the
+;; minimum loan and the maximum stake together. The router refuses it with err::invalid_op. Retired: never
+;; reuse it.
+const int op::set_loan_limits = 0xacf67f28;
 const int op::set_deposit_pricing = 0x6046542a;
 const int op::set_rounds_imbalance = 0x1b4463b6;
 const int op::set_deficit = 0x75be0d1a;
 const int op::send_message_to_loan = 0x0e93f65b;
 const int op::retry_recover_stakes = 0x2b7ad9e8;
+const int op::settle_lost_loans = 0x104784e7;
+const int op::settle_parked_loans = 0xf19f5d93;
+const int op::retry_settle_parked = 0x4b95cf73;
 const int op::retry_mint_bill = 0x654de488;
 const int op::retry_burn_all = 0x106b8001;
 const int op::retry_burn_ready = 0x2a7b64f1;
@@ -172,15 +186,18 @@ const int op::remove_library = 0x6bd0ce52;
 
 
 ;; Every gas::* below is what its op costs, and fee functions add them up to decide what a caller must
-;; attach. Four of them cannot be changed, because the Wallet compiles them in; one of those is short
-;; of what its op burns today and carries a `_cost` twin that is:
+;; attach. Four of them cannot be changed, because the Wallet compiles them in; two of those are short
+;; of what their ops burn today and carry a `_cost` twin that is:
 ;;
 ;;   gas::migrate_wallet  -- summed by upgrade_wallet_fee()
+;;   gas::send_unstake_all -- summed by unstake_all_fee(); short again by 150 gas since the recovery release
+;;                           (docs/specs/2026-12-16-recovery-retry-and-governance-guards.md) made the
+;;                           treasury's code larger
 ;;
-;; The other three are frozen too but cover their ops again: gas::burn_tokens (unstake_tokens_fee()) and
-;; gas::send_unstake_all (unstake_all_fee()) since the loan config release took four fields out of the
-;; extension every such op parses, and gas::reserve_tokens (unstake_tokens_fee()) since the release in
-;; which deposits stopped minting bills made the treasury's code smaller, so their twins were dropped.
+;; The other two are frozen too but cover their ops again: gas::burn_tokens (unstake_tokens_fee()) since the
+;; loan config release took four fields out of the extension every such op parses, and gas::reserve_tokens
+;; (unstake_tokens_fee()) since the release in which deposits stopped minting bills made the treasury's code
+;; smaller, so their twins were dropped.
 ;;
 ;; All three of those fee functions are compiled into wallet.fc. Raising a constant they read changes the
 ;; Wallet code cell, and then this repo no longer compiles to the wallet deployed on mainnet, which is
@@ -214,6 +231,7 @@ const int gas::burn_tokens = 17738; ;; frozen, see above
 const int gas::proxy_tokens_burned = 7307;
 const int gas::tokens_burned = 7179;
 const int gas::send_unstake_all = 14031; ;; frozen, see above
+const int gas::send_unstake_all_cost = 14181;
 const int gas::proxy_unstake_all = 6553;
 const int gas::unstake_all = 7423;
 const int gas::upgrade_wallet = 7618;
@@ -232,7 +250,11 @@ const int gas::vset_changed = 12000;
 const int gas::finish_participation = 13000;
 const int gas::recover_stakes = 24000;
 const int gas::proxy_recover_stake = 5000;
-const int gas::recover_stake_result = 66000;
+;; A parked answer and its share of the batch that settles it (Decision 8 of the recovery spec named above):
+;; 87982 measured by MaxGas.spec.ts for a round of one loan, whose answer bears the whole batch message:
+;; the park 27857 plus the batch 60125.
+;; Raised by 10% and rounded up to a thousand, as the loan ops are.
+const int gas::recover_stake_result = 100000;
 const int gas::burn_all = 8000;
 const int gas::last_bill_burned = 19000;
 const int gas::new_stake = 18000;

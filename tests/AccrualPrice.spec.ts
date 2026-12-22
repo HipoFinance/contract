@@ -9,6 +9,7 @@ import {
     getElector,
     logTotalFees,
     accumulateFees,
+    measuredRatesForFloor,
     setConfig,
     updateFeeConfig,
 } from './helper'
@@ -174,11 +175,11 @@ describe('Accrual Price', () => {
     const burner = burnerAddress()
     const idOf = (a: Address) => BigInt('0x' + a.hash.toString('hex'))
 
-    // Writes the pool floor rate into storage: set_auction_floors_v2 changes it only in the fee-change
-    // window, which is not what these tests are about.
+    // Seeds both measured rates, written into storage, with the rate whose pool floor is `rate` per GRAM lent:
+    // the floor follows the measured rates.
     async function setPoolFloorRate(rate: bigint) {
         const state = await treasury.getTreasuryState()
-        state.poolFloorRate = rate
+        Object.assign(state, measuredRatesForFloor(rate))
         await blockchain.setShardAccount(
             treasury.address,
             createShardAccount({
@@ -342,8 +343,8 @@ describe('Accrual Price', () => {
 
         // the pool floor and the seat fee stay what they are on the loan
         expect(priced.seatFee).toEqual(toNano('60'))
-        expect(priced.minPayment).toEqual(toNano('60'))
-        expect(free.minPayment).toEqual(toNano('70'))
+        expect(priced.minPayment).toBeBetween('60', '60.001')
+        expect(free.minPayment).toBeBetween('70', '70.001')
         // a zero seat fee stays zero
         expect(free.seatFee).toEqual(0n)
 
@@ -387,32 +388,35 @@ describe('Accrual Price', () => {
         expect(request.loanAmount).toEqual(whole)
         expect(request.accrueAmount).toEqual(0n)
         expect(request.seatFee).toEqual(toNano('400'))
-        expect(request.minPayment).toEqual((200000n * whole + 999_999_999n) / 1_000_000_000n)
+        const floor = (200000n * whole + 999_999_999n) / 1_000_000_000n
+        expect(request.minPayment).toBeBetween(floor, floor + toNano('0.001'))
     })
 
-    it('should collect the pool floor out of collateral when the reward falls short of it', async () => {
-        // A lone 300000 loan with a pool floor of 400, which its top-up leaves as it is. The pool's share of
-        // a reward of ~300 does not cover it; the collateral makes up the difference.
+    it('should waive the pool floor of a fully charged elected loan whose reward falls short of it', async () => {
+        // A lone 300000 loan with a pool floor of 400, which its top-up leaves as it is. Its reward of ~300 is
+        // under the floor, but the loan is elected and its answer is fully charged (no other loan to compare
+        // with), so the pool takes its share of the reward and the collateral is not touched for the floor.
         await setPoolFloorRate(1333334n)
         const round = await openRound()
         const { borrowers, loans, staked } = await stake(round, [
             { name: 'borrower', loan: '300000', minPayment: '0', collateral: '1100' },
         ])
         const request = must(staked.get('borrower'))
-        const owed = request.minPayment
-        expect(owed).toBeBetween('400', '400.001')
+        const floor = request.minPayment
+        expect(floor).toBeBetween('400', '400.001')
 
         const { result, before, after } = await recover(round.until1, loans, staked, '300')
 
-        // the pool books exactly min_payment, less the governance fee
-        const governance = (owed * 4096n) / 65535n
-        expect(after.totalCoins - before.totalCoins).toEqual(owed - governance)
-        // the borrower gets back collateral + reward - owed. The reward reaches the treasury ~0.85 above
-        // the 300 credited (the harness's elector returns the unspent confirmation with the stake), the
-        // same on the old code and the new.
+        // the pool books nine tenths of the floor, less the governance fee: its share of the reward is lower
+        const booked = after.totalCoins - before.totalCoins
+        // nine tenths of the floor, net of the governance fee: a waived answer is bounded below by it
+        const take = (floor * 9n + 9n) / 10n
+        expect(booked).toEqual(take - (take * 4096n) / 65535n)
+        // the borrower gets back collateral + reward - the pool's take of nine tenths of the floor (360), which is
+        // above the floor less nothing: 40 GRAM more than a full floor would have left it
         const back = paidTo(result, must(borrowers.get('borrower')).address)
-        expect(back).toBeGreaterThanOrEqual(request.stakeAmount + toNano('300') - owed)
-        expect(back).toBeLessThan(request.stakeAmount + toNano('301') - owed)
+        expect(back).toBeGreaterThan(request.stakeAmount + toNano('300') - floor + toNano('39'))
+        expect(back).toBeLessThan(request.stakeAmount + toNano('301'))
         expect(after.totalBorrowersStake).toEqual(0n)
     })
 

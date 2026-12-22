@@ -506,6 +506,23 @@ describe('Access', () => {
         })
         expect(result19.transactions).toHaveLength(3)
 
+        // send_message_to_loan is the governor's alone: the halter is refused too
+        const result20 = await treasury.sendSendMessageToLoan(halter.getSender(), {
+            value: '0.1',
+            borrower: borrower1.address,
+            roundSince: until1,
+            message: Cell.EMPTY,
+        })
+        expect(result20.transactions).toHaveTransaction({
+            from: halter.address,
+            to: treasury.address,
+            value: toNano('0.1'),
+            body: bodyOp(op.sendMessageToLoan),
+            success: false,
+            exitCode: err.accessDenied,
+        })
+        expect(result20.transactions).toHaveLength(3)
+
         const result21 = await treasury.sendRetryRecoverStakes(someone.getSender(), {
             value: '0.1',
             roundSince: until1,

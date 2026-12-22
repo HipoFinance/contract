@@ -13,6 +13,10 @@ import { join } from 'path'
 // 'upgrade-code-test/GuardNotDistributing', which rewrites nothing and refuses the upgrade (0xa101) while a
 // participation is distributing. For a rollback to 7cc86109 use 'upgrade-code-test/StripBundle202612'.
 //
+// The recovery release upgrades with 'upgrade-code-test/AddLoanCode202612'. Its rollback to bd1bec3c must use
+// 'upgrade-code-test/RemoveLoanCode202612', built against the contracts/ of the commit that builds bd1bec3c
+// (scripts/upgrade_treasury.md, The Recovery Release, Rollback window).
+//
 // The migrator is NOT deployed. It rides inside the upgrade message and the treasury executes it once,
 // in the same transaction, before checking that the migrated storage still parses and still names the
 // same governor. It is code, not data: it runs with the treasury's full authority. Read it before you

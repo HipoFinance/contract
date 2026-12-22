@@ -111,7 +111,7 @@ async function snapshot(treasury: SandboxContract<Treasury>, code: Cell, data: C
         ['reward_share', String(s.rewardShare)],
         ['min_efficiency', String(s.minEfficiency)],
         ['min_request_stake', String(s.minRequestStake)],
-        ['stake_cap_floor', String(s.stakeCapFloor)],
+        ['max_stake_limit', String(s.maxStakeLimit)],
         ['seat_fee', String(s.seatFee)],
         ['seat_fee_recipient', s.seatFeeRecipient?.toString() ?? 'none'],
         // the seat fee auction's two rates, -1 from a treasury before it (docs/specs/2026-12-09-seat-fee-auction.md)
@@ -198,8 +198,8 @@ async function accountCells(blockchain: Blockchain, address: Address): Promise<{
 const balanceTolerance = 10_000_000n // 0.01 GRAM
 
 // The length of get_treasury_state since the seat fee auction (docs/specs/2026-12-09-seat-fee-auction.md),
-// and the bounds of its two rates: the code's cap on the minimum seat rate, and the 24 bits the pool
-// floor rate is stored in.
+// and the bounds of its two rates: the code's cap on the minimum seat rate, and 24 bits for index 34 (the
+// pool floor rate up to the recovery release, the floor from the measured rates since).
 const seatAuctionWidth = 35
 const maxSeatRate = 1_000_000n
 const poolFloorRateBound = 1n << 24n
@@ -320,8 +320,9 @@ function stateProblems(o: {
         if (poolFloorRate < 0n || poolFloorRate >= poolFloorRateBound) {
             problems.push(`pool_floor_rate is ${String(poolFloorRate)}, outside 24 bits`)
         }
-        // Once on the auction, both rates are the governor's to set (a pool floor of 0 included), so a
-        // later code-only upgrade may carry any value in range.
+        // Once on the auction the minimum seat rate is the governor's to set, so a later code-only upgrade
+        // may carry any value in range. Index 34 is 0 only when no floor holds: from the recovery release on
+        // that means both measured rates are 0, which the run-book's pre-check refuses.
         if (into && widthBefore === liveShapeWidth) {
             if (minSeatRate !== startMinSeatRate) {
                 problems.push(`min_seat_rate is ${String(minSeatRate)}, not the migrator's ${String(startMinSeatRate)}`)

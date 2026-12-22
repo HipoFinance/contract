@@ -33,25 +33,37 @@ global int round_since;
 
     builder current_elector = create_address(get_elector());
 
+    ;; The stake is the value the treasury's message carried, less this transaction's gas and the forward
+    ;; fee, never the loan's balance: coins sent to this address before it was deployed stay here and reach
+    ;; the treasury with the recovery, in the reward, and the stake is exactly what the treasury sent.
+    ;; See docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 11.
     builder stake = begin_cell()
         .store_uint(op::new_stake, 32)
         .store_uint(query_id, 64)
         .store_slice(new_stake_msg.begin_parse());
-    send_msg(true, current_elector, null(), stake, 0, send::unreserved_balance);
+    send_msg(true, current_elector, null(), stake, 0, send::remaining_value);
 
     save_data(current_elector);
 }
 
 () proxy_recover_stake(slice src, slice s) impure inline {
-    int query_id = s~load_uint(64);
+    s~load_uint(64); ;; the treasury's query_id, replaced below
     s.end_parse();
 
     throw_unless(err::access_denied, equal_slice_bits(src, treasury));
 
+    ;; The incoming value goes in the query id, which the elector echoes, and the message carries that value
+    ;; less this transaction's gas and the forward fee, never the loan's balance. The elector answers with
+    ;; the credit plus what is left of the value it got (mode 64), so the answer less the query id is the
+    ;; credit less the loan's and the elector's fees, the same for every loan, whatever a manual pull
+    ;; attached; recover_stake_handler reports it as elector_value. Paying the fees out of the value also
+    ;; keeps the loan's own balance from draining over repeated put-back cycles.
+    ;; See docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 11.
+    int sent_value = get_incoming_value().pair_first();
     builder recover = begin_cell()
         .store_uint(op::recover_stake, 32)
-        .store_uint(query_id, 64);
-    send_msg(true, elector.to_builder(), null(), recover, 0, send::unreserved_balance);
+        .store_uint(sent_value, 64);
+    send_msg(true, elector.to_builder(), null(), recover, 0, send::remaining_value);
 }
 
 () recover_stake_handler(slice src, int op, slice s) impure inline_ref {
@@ -66,12 +78,23 @@ global int round_since;
 
     accept_message();
 
+    ;; What the elector paid out of the loan's credit: the answer's value less the value proxy_recover_stake
+    ;; sent, which the elector echoed as the query id, never below 0. An error answer or a bounce carries
+    ;; less than was sent and reports 0; a new_stake answer reports 0 too (those settle at once, with no
+    ;; fine charge). Coins sent to this address by anyone else are not in it. The treasury compares it
+    ;; across the round's loans to find a fine (Decision 9 of the spec named above).
+    int elector_value = 0;
+    if (op == op::recover_stake_ok) | (op == op::recover_stake_error) {
+        elector_value = max(0, get_incoming_value().pair_first() - query_id);
+    }
+
     builder result = begin_cell()
         .store_uint(op::recover_stake_result, 32)
         .store_uint(query_id, 64)
         .store_int(ok?, 1)
         .store_slice(borrower)
-        .store_uint(round_since, 32);
+        .store_uint(round_since, 32)
+        .store_coins(elector_value);
     send_msg(false, treasury.to_builder(), null(), result, 0, send::unreserved_balance);
 }
 

@@ -4,11 +4,12 @@ import { Blockchain, SendMessageResult, createShardAccount } from '@ton/sandbox'
 import '@ton/test-utils'
 import { Address, Cell, Dictionary, Slice, beginCell, toNano } from '@ton/core'
 import { readFileSync } from 'fs'
-import { bodyOp, createVset, setConfig } from './helper'
-import { config, op } from '../wrappers/common'
+import { bodyOp, createVset, setConfig, storedPoolFloorBits } from './helper'
+import { config, err, op } from '../wrappers/common'
 import { ParticipationState, Treasury, participationDictionaryValue } from '../wrappers/Treasury'
 import { dryRunUpgrade, formatDryRun } from '../wrappers/migrationDryRun'
 import { makePalette } from '../wrappers/colors'
+import { loanCodeFunC } from '../wrappers/upgrade-code-test/loanCodeSource'
 
 // The live treasury account captured from mainnet on 2026-12-13 04:39 UTC (last transaction lt
 // 122804199000003): its code as deployed (the seat fee auction release, 7cc86109...), and its storage
@@ -35,11 +36,21 @@ describe('Treasury Migration', () => {
     let mainnetData: Cell
     let guardCode: Cell
     let stripCode: Cell
+    let addLoanCode: Cell
+    let removeLoanCode: Cell
+    let liveCode: Cell
+    let loanCode: Cell
 
     beforeAll(async () => {
         treasuryCode = await compile('Treasury')
         guardCode = await compile('upgrade-code-test/GuardNotDistributing')
         stripCode = await compile('upgrade-code-test/StripBundle202612')
+        addLoanCode = await compile('upgrade-code-test/AddLoanCode202612')
+        removeLoanCode = await compile('upgrade-code-test/RemoveLoanCode202612')
+        // the code live since 2026-12-16, built from the contracts/ of the commit that builds bd1bec3c
+        liveCode = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-bd1bec3c-code.boc'))[0]
+        expect(liveCode.hash().toString('hex').startsWith('bd1bec3c')).toBe(true)
+        loanCode = await compile('Loan')
         mainnetCode = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-live-code.boc'))[0]
         mainnetData = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-live-state.boc'))[0]
         expect(mainnetCode.hash().toString('hex').startsWith('7cc86109')).toBe(true)
@@ -372,7 +383,8 @@ describe('Treasury Migration', () => {
         expect(result.refunds).toEqual({ count: 0, total: 0n })
         expect(result.after?.codeHash).toEqual(treasuryCode.hash().toString('hex'))
         expect(result.after?.dataHash).toEqual(result.before.dataHash)
-        expect(result.changes).toEqual([])
+        // the fixture holds no measured rates, so the derived pool floor reads 0 where the stored one read 585938
+        expect(result.changes).toEqual([{ field: 'pool_floor_rate', before: '585938', after: '0' }])
 
         const rendered = formatDryRun(result, makePalette(false))
         expect(rendered).toContain(treasuryCode.hash().toString('hex').slice(0, 16))
@@ -385,10 +397,10 @@ describe('Treasury Migration', () => {
         const result = await dryRun(env)
 
         expect(result.ok).toBe(true)
-        expect(result.changes).toEqual([])
+        // the fixture holds no measured rates, so the derived pool floor reads 0 where the stored one read 585938
+        expect(result.changes).toEqual([{ field: 'pool_floor_rate', before: '585938', after: '0' }])
         expect(result.before.fields.map((f) => f[0])).toContain('governance_fee')
         expect(result.before.fields.map((f) => f[0])).toContain('pending_take')
-        expect(formatDryRun(result, makePalette(false))).toContain('no field changed')
     })
 
     it('should fail the dry run when the new code sends the treasury balance to the governor', async () => {
@@ -455,12 +467,12 @@ describe('Treasury Migration', () => {
     })
 
     it('should fail the dry run when the new code cannot read the participation records', async () => {
-        // A test-only treasury whose records carry one more coins field after the optional tail. Its
+        // A test-only treasury whose records carry one more coins field after the optional tails. Its
         // load_data() reads the root, which is unchanged, so the upgrade itself succeeds, and only the
         // getters that unpack a record fail. That is the shape of a migrator that rewrites the root but
         // forgets the records, so the dry run has to refuse it rather than report a partial diff.
-        const original = 'measured_pool_gain = s~load_coins();\n    }\n    s.end_parse();'
-        const longer = 'measured_pool_gain = s~load_coins();\n    }\n    s~load_coins();\n    s.end_parse();'
+        const original = 'reference_yield = s~load_uint(64);\n    }\n    s.end_parse();'
+        const longer = 'reference_yield = s~load_uint(64);\n    }\n    s~load_coins();\n    s.end_parse();'
         const compiled = await compileFunc({
             targets: ['contracts/treasury.fc'],
             sources: (path: string) => {
@@ -502,12 +514,20 @@ describe('Treasury Migration', () => {
         // Same rule as for every migrator: no CALLDICT into the treasury's own dictionary.
         expect(methodIds(guardCode)).toEqual([0, migrateMethodId])
         expect(methodIds(stripCode)).toEqual([0, migrateMethodId])
+        expect(methodIds(addLoanCode)).toEqual([0, migrateMethodId])
+        expect(methodIds(removeLoanCode)).toEqual([0, migrateMethodId])
     })
 
     it('should compile both bundle migrators without COMMIT or SETCODE', () => {
         // COMMIT would lock in the queued set_code before the checks, and SETCODE could redirect the
         // treasury to code the upgrade message never named. A raw asm block could emit either.
-        for (const file of ['guard_not_distributing.fc', 'strip_bundle_2026_12.fc']) {
+        for (const file of [
+            'guard_not_distributing.fc',
+            'strip_bundle_2026_12.fc',
+            'add_loan_code_2026_12.fc',
+            'remove_loan_code_2026_12.fc',
+            'loan_code_2026_12.fc',
+        ]) {
             const source = readFileSync(__dirname + '/../wrappers/upgrade-code-test/' + file, 'utf8')
             const code = source.replace(/;;.*$/gm, '')
             expect(code).not.toMatch(/\bcommit\s*\(/)
@@ -564,7 +584,7 @@ describe('Treasury Migration', () => {
         const dry = await dryRun(env, { migrateCode: guardCode })
         expect(dry.failure).toBeUndefined()
         expect(dry.ok).toBe(true)
-        expect(dry.changes).toEqual([])
+        expect(dry.changes).toEqual([{ field: 'pool_floor_rate', before: '585938', after: '0' }]) // derived now
         expect(dry.after?.dataHash).toEqual(dry.before.dataHash)
 
         expect(await getterLength(env, 'get_treasury_state')).toEqual(35)
@@ -602,12 +622,25 @@ describe('Treasury Migration', () => {
         expect((await readStorage(env.blockchain, treasuryAddress)).equals(data)).toBe(true)
     })
 
+    // The latest round_since in the live fixture.
+    function latestRound(data: Cell): bigint {
+        let latest = 0n
+        rewriteParticipations(data, (round) => {
+            if (round > latest) latest = round
+        })
+        expect(latest).toBeGreaterThan(0n)
+        return latest
+    }
+
     it('should refuse the strip upgrade while a participation is distributing', async () => {
         const env = await stand()
         const data = rewriteParticipations(mainnetData, (_, p) => {
             p.state = ParticipationState.Distributing
         })
         await putStorage(env, treasuryCode, data)
+        // Past every round's round_since, so the code's own guard lets the upgrade through (a wedged round
+        // does not block it) and the strip migrator's check is the one that refuses.
+        env.blockchain.now = Number(latestRound(data)) + 1
         const result = await env.treasury.sendUpgradeCode(env.blockchain.sender(env.governor), {
             value: toNano('1'),
             newCode: mainnetCode,
@@ -616,6 +649,56 @@ describe('Treasury Migration', () => {
         expect(result.transactions).toHaveTransaction({ to: treasuryAddress, success: false, exitCode: 0xa101 })
         expect(await readCodeHash(env.blockchain, treasuryAddress)).toEqual(treasuryCode.hash().toString('hex'))
         expect((await readStorage(env.blockchain, treasuryAddress)).equals(data)).toBe(true)
+    })
+
+    it('should refuse an upgrade while a round distributes before its round_since, and accept it after', async () => {
+        // upgrade_code itself refuses to land inside a decide chain, so an upgrade no longer has to carry a
+        // migrator for it. A round still distributing after its round_since is wedged, and does not block the
+        // upgrade that repairs it. See docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 5.
+        const env = await stand()
+        const latest = latestRound(mainnetData)
+        const data = rewriteParticipations(mainnetData, (round, p) => {
+            if (round === latest) p.state = ParticipationState.Distributing
+        })
+        await putStorage(env, treasuryCode, data)
+        const governorSender = env.blockchain.sender(env.governor)
+
+        env.blockchain.now = Number(latest) - 1
+        const refused = await env.treasury.sendUpgradeCode(governorSender, { value: toNano('1'), newCode: mainnetCode })
+        expect(refused.transactions).toHaveTransaction({
+            to: treasuryAddress,
+            body: bodyOp(op.upgradeCode),
+            success: false,
+            exitCode: err.decidingLoans,
+        })
+        expect(await readCodeHash(env.blockchain, treasuryAddress)).toEqual(treasuryCode.hash().toString('hex'))
+        expect((await readStorage(env.blockchain, treasuryAddress)).equals(data)).toBe(true)
+
+        env.blockchain.now = Number(latest) + 1
+        const wedged = await env.treasury.sendUpgradeCode(governorSender, { value: toNano('1'), newCode: treasuryCode })
+        expect(wedged.transactions).toHaveTransaction({
+            to: treasuryAddress,
+            body: bodyOp(op.upgradeCode),
+            success: true,
+        })
+        expectTreasurySucceeded(wedged.transactions)
+    })
+
+    it('should accept an upgrade with no round distributing, before any round_since', async () => {
+        const env = await stand()
+        await putStorage(env, treasuryCode, mainnetData)
+        env.blockchain.now = Number(latestRound(mainnetData)) - 1
+        const result = await env.treasury.sendUpgradeCode(env.blockchain.sender(env.governor), {
+            value: toNano('1'),
+            newCode: treasuryCode,
+        })
+        expect(result.transactions).toHaveTransaction({
+            to: treasuryAddress,
+            body: bodyOp(op.upgradeCode),
+            success: true,
+        })
+        expectTreasurySucceeded(result.transactions)
+        expect((await readStorage(env.blockchain, treasuryAddress)).equals(mainnetData)).toBe(true)
     })
 
     it('should roll back to the live code with the strip migrator, and fail without it', async () => {
@@ -630,14 +713,6 @@ describe('Treasury Migration', () => {
             margin: 1311n,
             rates: { lastMeasuredRate: 585938n, previousMeasuredRate: 585938n },
         })
-        const floors = await env.treasury.sendSetAuctionFloorsV2(governorSender, {
-            value: toNano('1'),
-            poolFloorRate: 585938n,
-            minRequestStake: 680000n,
-            stakeCapFloor: 0n,
-        })
-        expectTreasurySucceeded(floors.transactions)
-
         // Stands in for the round: every record carries the tail that distribute and recovery write.
         const withTail = rewriteParticipations(await readStorage(env.blockchain, treasuryAddress), (_, p) => {
             p.rateP = 585938n
@@ -722,4 +797,430 @@ describe('Treasury Migration', () => {
             balance: contract.balance,
         })
     }
+    // ---------------------------------------------------------------------------------------------
+    // The recovery release: the migrator that adds the loan code reporting the elector value.
+    // ---------------------------------------------------------------------------------------------
+
+    // The loan codes of a storage cell, from loan_config's one reference.
+    function loanCodesOf(data: Cell): Dictionary<bigint, Cell> {
+        const loanConfig = data.refs[data.refs.length - 2]
+        return Dictionary.loadDirect(
+            Dictionary.Keys.BigUint(32),
+            Dictionary.Values.Cell(),
+            loanConfig.refs[loanConfig.refs.length - 1],
+        )
+    }
+
+    it('should embed exactly the compiled loan code in the loan code migrator', () => {
+        // the committed source is the generator's output for the loan code of this tree: regenerate it with
+        // loanCodeFunC when contracts/loan.fc changes
+        const source = readFileSync(__dirname + '/../wrappers/upgrade-code-test/loan_code_2026_12.fc', 'utf8')
+        expect(source).toEqual(loanCodeFunC(loanCode, 'loan_code_2026_12'))
+    })
+
+    it('should add the new loan code for the rounds after every existing round, and change nothing else', async () => {
+        const env = await stand()
+        const borrower = new Address(0, Buffer.alloc(32, 7))
+        const latest = latestRound(mainnetData)
+        const firstNew = latest + 1n > BigInt(captureTime) ? latest + 1n : BigInt(captureTime)
+        const before = {
+            latest: await env.treasury.getLoanAddress(borrower, latest),
+            later: await env.treasury.getLoanAddress(borrower, firstNew),
+        }
+
+        const dry = await dryRun(env, { migrateCode: addLoanCode })
+        expect(dry.failure).toBeUndefined()
+        expect(dry.ok).toBe(true)
+
+        const result = await upgradeToReleased(env.blockchain, env.treasury, env.governor, addLoanCode)
+        expect(result.transactions).toHaveTransaction({
+            to: treasuryAddress,
+            body: bodyOp(op.upgradeCode),
+            success: true,
+        })
+        expectTreasurySucceeded(result.transactions)
+        console.info('loan code upgrade gas: %s', gasUsed(result).toString())
+        expect(await readCodeHash(env.blockchain, treasuryAddress)).toEqual(treasuryCode.hash().toString('hex'))
+
+        const after = await readStorage(env.blockchain, treasuryAddress)
+        const oldCodes = loanCodesOf(mainnetData)
+        const newCodes = loanCodesOf(after)
+        expect(newCodes.keys()).toEqual([...oldCodes.keys(), firstNew])
+        for (const key of oldCodes.keys()) {
+            expect(newCodes.get(key)?.equals(oldCodes.get(key) ?? Cell.EMPTY)).toBe(true)
+        }
+        expect(newCodes.get(firstNew)?.hash().toString('hex')).toEqual(loanCode.hash().toString('hex'))
+
+        // everything but the loan codes is as it was: the root's other fields, the extension, loan_config's bits
+        expect(after.bits.equals(mainnetData.bits)).toBe(true)
+        expect(after.refs.length).toEqual(mainnetData.refs.length)
+        for (let i = 0; i < after.refs.length; i++) {
+            if (i === after.refs.length - 2) continue
+            expect(after.refs[i].equals(mainnetData.refs[i])).toBe(true)
+        }
+        const loanConfigBefore = mainnetData.refs[mainnetData.refs.length - 2]
+        const loanConfigAfter = after.refs[after.refs.length - 2]
+        expect(loanConfigAfter.bits.equals(loanConfigBefore.bits)).toBe(true)
+
+        // an existing round keeps its loan addresses, a later one moves to the new code
+        expect((await env.treasury.getLoanAddress(borrower, latest)).equals(before.latest)).toBe(true)
+        expect((await env.treasury.getLoanAddress(borrower, firstNew)).equals(before.later)).toBe(false)
+    })
+
+    it('should refuse the loan code upgrade while a participation is distributing', async () => {
+        const env = await stand()
+        let forced = false
+        const data = rewriteParticipations(mainnetData, (_, p) => {
+            if (!forced) p.state = ParticipationState.Distributing
+            forced = true
+        })
+        await putStorage(env, mainnetCode, data)
+        const result = await upgradeToReleased(env.blockchain, env.treasury, env.governor, addLoanCode)
+        expect(result.transactions).toHaveTransaction({ to: treasuryAddress, success: false, exitCode: 0xa101 })
+        expect(await readCodeHash(env.blockchain, treasuryAddress)).toEqual(mainnetCode.hash().toString('hex'))
+        expect((await readStorage(env.blockchain, treasuryAddress)).equals(data)).toBe(true)
+    })
+
+    it('should refuse the loan code upgrade when the latest round starts this very second', async () => {
+        // config 34 may rotate in the same second and open bidding for the round after it, which the new code's
+        // key (latest + 1) would cover
+        const env = await stand(mainnetData, toNano('100'), Number(nextRoundSince))
+        const result = await upgradeToReleased(env.blockchain, env.treasury, env.governor, addLoanCode)
+        expect(result.transactions).toHaveTransaction({ to: treasuryAddress, success: false, exitCode: 0xa106 })
+        expect(await readCodeHash(env.blockchain, treasuryAddress)).toEqual(mainnetCode.hash().toString('hex'))
+        expect((await readStorage(env.blockchain, treasuryAddress)).equals(mainnetData)).toBe(true)
+    })
+
+    it('should refuse the loan code upgrade while no participation has a round_since after now', async () => {
+        // the latest round of the capture is the next one, 1797148424; one second later it has started, and
+        // no round after it has a participation yet
+        const env = await stand(mainnetData, toNano('100'), Number(nextRoundSince) + 1)
+        const result = await upgradeToReleased(env.blockchain, env.treasury, env.governor, addLoanCode)
+        expect(result.transactions).toHaveTransaction({ to: treasuryAddress, success: false, exitCode: 0xa106 })
+        expect(await readCodeHash(env.blockchain, treasuryAddress)).toEqual(mainnetCode.hash().toString('hex'))
+        expect((await readStorage(env.blockchain, treasuryAddress)).equals(mainnetData)).toBe(true)
+    })
+
+    // The recovery release's rollback: the treasury runs the new code with the new loan code added, then
+    // upgrades back to bd1bec3c with RemoveLoanCode202612. `mutate` changes the participations after the
+    // upgrade; `firstNew` is the new loan code's key.
+    async function upgradedWithLoanCode(
+        mutate?: (
+            participations: Dictionary<bigint, ReturnType<typeof participationDictionaryValue.parse>>,
+            firstNew: bigint,
+        ) => void,
+    ) {
+        const env = await stand()
+        await putStorage(env, liveCode, mainnetData)
+        const before = {
+            later: await env.treasury.getLoanAddress(new Address(0, Buffer.alloc(32, 7)), nextRoundSince + 65536n),
+        }
+        const upgrade = await upgradeToReleased(env.blockchain, env.treasury, env.governor, addLoanCode)
+        expect(upgrade.transactions).toHaveTransaction({ to: treasuryAddress, success: true })
+        const upgraded = await readStorage(env.blockchain, treasuryAddress)
+        const firstNew = loanCodesOf(upgraded)
+            .keys()
+            .reduce((a, b) => (a > b ? a : b))
+        if (mutate != null) {
+            const s = upgraded.beginParse()
+            const coins = [0, 1, 2, 3, 4, 5, 6].map(() => s.loadCoins())
+            const parent = s.loadAddressAny()
+            const dict = Dictionary.loadDirect(
+                Dictionary.Keys.BigUint(32),
+                participationDictionaryValue,
+                s.loadMaybeRef(),
+            )
+            mutate(dict, firstNew)
+            const stopped = s.loadBit()
+            const b = beginCell()
+            for (const c of coins) b.storeCoins(c)
+            b.storeAddress(parent).storeDict(dict).storeBit(stopped).storeRef(s.loadRef()).storeRef(s.loadRef())
+            await putStorage(env, treasuryCode, b.endCell())
+        }
+        // before the next round starts, so config 34 still opens bidding for that round, which keeps the old code;
+        // the current round has started, so the new code's own guard never refuses a distributing record first
+        env.blockchain.now = Number(nextRoundSince) - 600
+        return { ...env, firstNew, before }
+    }
+
+    async function rollBack(env: Awaited<ReturnType<typeof upgradedWithLoanCode>>) {
+        return await env.treasury.sendUpgradeCode(env.blockchain.sender(env.governor), {
+            value: toNano('1'),
+            newCode: liveCode,
+            migrateCode: removeLoanCode,
+        })
+    }
+
+    it('should roll back to bd1bec3c, restoring the storage and the loan addresses exactly', async () => {
+        const env = await upgradedWithLoanCode()
+        expect(
+            loanCodesOf(await readStorage(env.blockchain, treasuryAddress))
+                .get(env.firstNew)
+                ?.hash()
+                .toString('hex'),
+        ).toEqual(loanCode.hash().toString('hex'))
+        const result = await rollBack(env)
+        expect(result.transactions).toHaveTransaction({
+            to: treasuryAddress,
+            body: bodyOp(op.upgradeCode),
+            success: true,
+        })
+        expectTreasurySucceeded(result.transactions)
+        expect(await readCodeHash(env.blockchain, treasuryAddress)).toEqual(liveCode.hash().toString('hex'))
+        expect((await readStorage(env.blockchain, treasuryAddress)).equals(mainnetData)).toBe(true)
+        const later = await env.treasury.getLoanAddress(new Address(0, Buffer.alloc(32, 7)), nextRoundSince + 65536n)
+        expect(later.equals(env.before.later)).toBe(true)
+
+        // a second run finds the old code newest and refuses, so it cannot remove a code that rounds still use
+        const again = await rollBack(env)
+        expect(again.transactions).toHaveTransaction({ to: treasuryAddress, success: false, exitCode: 0xa105 })
+        expect((await readStorage(env.blockchain, treasuryAddress)).equals(mainnetData)).toBe(true)
+    })
+
+    // The measured rates stay through both migrators, and the pool floor follows them (index 34). set_loan_limits
+    // keeps the stored top 24 bits, the old governor pool floor rate, so a rollback to bd1bec3c reads the floor last
+    // set there (docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 13).
+    it('should keep the measured rates through both migrators, and the old floor bits on set_loan_limits', async () => {
+        const env = await stand()
+        await putStorage(env, liveCode, mainnetData)
+        const governorSender = env.blockchain.sender(env.governor)
+        const bitsBefore = await storedPoolFloorBits(env.blockchain, treasuryAddress)
+        expect(bitsBefore).toBeGreaterThan(0n) // the live fixture holds the multisig's floor
+        // the bd1bec3c code takes the rates from the multisig, as the run-book seeds them
+        const seeded = await env.treasury.sendSetDepositPricing(governorSender, {
+            value: toNano('1'),
+            rates: { lastMeasuredRate: 628060n, previousMeasuredRate: 632675n },
+        })
+        expect(seeded.transactions).toHaveTransaction({ to: treasuryAddress, success: true })
+        const rates = async () => {
+            const state = await env.treasury.getTreasuryState()
+            return [state.lastMeasuredRate, state.previousMeasuredRate]
+        }
+        expect(await rates()).toEqual([628060n, 632675n])
+        expect((await env.treasury.getTreasuryState()).poolFloorRate).toEqual(bitsBefore) // the stored floor, there
+
+        const up = await upgradeToReleased(env.blockchain, env.treasury, env.governor, addLoanCode)
+        expect(up.transactions).toHaveTransaction({ to: treasuryAddress, success: true })
+        expect(await rates()).toEqual([628060n, 632675n])
+        // the new code's floor comes from the rates: ceil(632675 * (65535 - reward share) / 65535)
+        const state = await env.treasury.getTreasuryState()
+        const share = 65535n - state.rewardShare
+        expect(state.poolFloorRate).toEqual((632675n * share + 65534n) / 65535n)
+        expect(await storedPoolFloorBits(env.blockchain, treasuryAddress)).toEqual(bitsBefore)
+
+        // the fixture's round is past its close, so a change of a limit is refused (the window); an unchanged pair
+        // passes and writes the word again, keeping the top 24 bits (MinLoanHalter covers a change outside it)
+        const min = state.minRequestStake ?? 0n
+        const refused = await env.treasury.sendSetLoanLimits(governorSender, {
+            value: toNano('1'),
+            minLoan: min + 1000n,
+            maxStakeLimit: 0n,
+        })
+        expect(refused.transactions).toHaveTransaction({ to: treasuryAddress, success: false, exitCode: 113 })
+        const same = await env.treasury.sendSetLoanLimits(governorSender, {
+            value: toNano('1'),
+            minLoan: min,
+            maxStakeLimit: state.maxStakeLimit ?? 0n,
+        })
+        expect(same.transactions).toHaveTransaction({ to: treasuryAddress, success: true })
+        expect(await storedPoolFloorBits(env.blockchain, treasuryAddress)).toEqual(bitsBefore)
+        expect(await rates()).toEqual([628060n, 632675n])
+
+        // the rollback migrator leaves the rates alone, and the bd1bec3c code reads the old floor again
+        env.blockchain.now = Number(nextRoundSince) - 600
+        const back = await env.treasury.sendUpgradeCode(governorSender, {
+            value: toNano('1'),
+            newCode: liveCode,
+            migrateCode: removeLoanCode,
+        })
+        expect(back.transactions).toHaveTransaction({ to: treasuryAddress, success: true })
+        expect(await readCodeHash(env.blockchain, treasuryAddress)).toEqual(liveCode.hash().toString('hex'))
+        expect(await rates()).toEqual([628060n, 632675n])
+        expect((await env.treasury.getTreasuryState()).poolFloorRate).toEqual(bitsBefore)
+    })
+
+    // The participations dictionary of a storage cell, as the wrapper parses it.
+    function participationsOf(storage: Cell) {
+        const s = storage.beginParse()
+        for (let i = 0; i < 7; i++) s.loadCoins()
+        s.loadAddressAny()
+        return Dictionary.loadDirect(Dictionary.Keys.BigUint(32), participationDictionaryValue, s.loadMaybeRef())
+    }
+
+    it('should strip the reference yield tail in the rollback, and the live code then reads the rounds', async () => {
+        // the records the new code writes carry the pricing tail and the reference yield's tail
+        const env = await upgradedWithLoanCode((participations) => {
+            for (const key of participations.keys()) {
+                const round = participations.get(key)
+                if (round == null) throw new Error('no round')
+                participations.set(key, { ...round, rateP: 7n, weightW: 1n, gainG: 1n, referenceYield: 123456789n })
+            }
+        })
+        const before = participationsOf(await readStorage(env.blockchain, treasuryAddress))
+        expect(before.size).toBeGreaterThan(0)
+        for (const round of before.values()) expect(round.referenceYield).toBe(123456789n)
+
+        const result = await rollBack(env)
+        expect(result.transactions).toHaveTransaction({
+            to: treasuryAddress,
+            body: bodyOp(op.upgradeCode),
+            success: true,
+        })
+        expectTreasurySucceeded(result.transactions)
+        expect(await readCodeHash(env.blockchain, treasuryAddress)).toEqual(liveCode.hash().toString('hex'))
+
+        // every record lost the 64 bits and nothing else
+        const after = participationsOf(await readStorage(env.blockchain, treasuryAddress))
+        expect([...after.keys()]).toEqual([...before.keys()])
+        for (const [key, round] of before) {
+            const stripped = after.get(key)
+            if (stripped == null) throw new Error('the record is gone')
+            expect(stripped.referenceYield).toBeUndefined()
+            const stored = (record: typeof round) => {
+                const builder = beginCell()
+                participationDictionaryValue.serialize(record, builder)
+                return builder.endCell().hash().toString('hex')
+            }
+            expect(stored(stripped)).toBe(stored({ ...round, referenceYield: undefined }))
+        }
+        // the live code's own unpack ends with end_parse after the pricing tail, so these getters would throw
+        // on a record that still carried the tail
+        for (const key of after.keys()) {
+            const participation = await env.treasury.getParticipation(key)
+            expect(participation.state).toBe(after.get(key)?.state)
+        }
+        expect((await env.treasury.getTreasuryState()).participations.size).toBe(after.size)
+    })
+
+    it('should accept the rollback with a round of the new code that is open and has no bid', async () => {
+        const env = await upgradedWithLoanCode((participations, firstNew) => {
+            const template = participations.get(nextRoundSince)
+            if (template == null) throw new Error('the capture has no next round')
+            participations.set(firstNew + 65536n, {
+                ...template,
+                state: ParticipationState.Open,
+                size: 0n,
+                requests: undefined,
+            })
+        })
+        const result = await rollBack(env)
+        expect(result.transactions).toHaveTransaction({ to: treasuryAddress, success: true })
+    })
+
+    for (const [name, exitCode, mutate] of [
+        [
+            'a round of the new code open with a standing bid',
+            0xa102,
+            (participations, firstNew) => {
+                const template = participations.get(nextRoundSince)
+                if (template == null) throw new Error('the capture has no next round')
+                participations.set(firstNew + 65536n, { ...template, state: ParticipationState.Open, size: 1n })
+            },
+        ],
+        [
+            'a round of the new code past bidding',
+            0xa102,
+            (participations, firstNew) => {
+                const template = participations.get(currentRoundSince)
+                if (template == null) throw new Error('the capture has no current round')
+                participations.set(firstNew + 65536n, { ...template, state: ParticipationState.Staked, size: 0n })
+            },
+        ],
+        [
+            'a recovering round with a parked answer',
+            0xa103,
+            (participations) => {
+                const round = participations.get(currentRoundSince)
+                if (round == null) throw new Error('the capture has no current round')
+                const parked = Dictionary.empty(Dictionary.Keys.BigUint(256), Dictionary.Values.Cell())
+                parked.set(1n, beginCell().storeCoins(toNano('1')).storeCoins(0).endCell())
+                participations.set(currentRoundSince, {
+                    ...round,
+                    state: ParticipationState.Recovering,
+                    staked: undefined,
+                    recovering: round.staked,
+                    accrued: beginCell().storeDictDirect(parked).endCell(),
+                })
+            },
+        ],
+        [
+            'a recovering round with a put-back loan in staked',
+            0xa104,
+            (participations) => {
+                const round = participations.get(currentRoundSince)
+                if (round == null || (round.staked?.size ?? 0) === 0) throw new Error('the capture has no staked loan')
+                participations.set(currentRoundSince, { ...round, state: ParticipationState.Recovering })
+            },
+        ],
+        [
+            'a distributing round',
+            0xa101,
+            (participations) => {
+                const round = participations.get(currentRoundSince)
+                if (round == null) throw new Error('the capture has no current round')
+                participations.set(currentRoundSince, { ...round, state: ParticipationState.Distributing })
+            },
+        ],
+    ] as [
+        string,
+        number,
+        (
+            participations: Dictionary<bigint, ReturnType<typeof participationDictionaryValue.parse>>,
+            firstNew: bigint,
+        ) => void,
+    ][]) {
+        it('should refuse the rollback with ' + name, async () => {
+            const env = await upgradedWithLoanCode(mutate)
+            const before = await readStorage(env.blockchain, treasuryAddress)
+            const result = await rollBack(env)
+            expect(result.transactions).toHaveTransaction({ to: treasuryAddress, success: false, exitCode })
+            expect(await readCodeHash(env.blockchain, treasuryAddress)).toEqual(treasuryCode.hash().toString('hex'))
+            expect((await readStorage(env.blockchain, treasuryAddress)).equals(before)).toBe(true)
+        })
+    }
+
+    it('should refuse the rollback with 0xa107 once bidding opens for a new-code round, even with no bid', async () => {
+        const env = await upgradedWithLoanCode()
+        // the next round starts and config 34 rotates: bidding is open for the round after it, which is keyed
+        // past the new code's first round and has no participation yet
+        env.blockchain.now = Number(nextRoundSince) + 600
+        setConfig(env.blockchain, config.currentValidators, createVset(nextRoundSince, nextRoundSince + 65536n))
+        expect(nextRoundSince + 65536n).toBeGreaterThanOrEqual(env.firstNew)
+        const before = await readStorage(env.blockchain, treasuryAddress)
+        const result = await rollBack(env)
+        expect(result.transactions).toHaveTransaction({ to: treasuryAddress, success: false, exitCode: 0xa107 })
+        expect(await readCodeHash(env.blockchain, treasuryAddress)).toEqual(treasuryCode.hash().toString('hex'))
+        expect((await readStorage(env.blockchain, treasuryAddress)).equals(before)).toBe(true)
+    })
+
+    it('should accept the rollback in the last second before config 34 rotates to a new-code round', async () => {
+        const env = await upgradedWithLoanCode()
+        env.blockchain.now = Number(nextRoundSince) - 1
+        const result = await rollBack(env)
+        expect(result.transactions).toHaveTransaction({ to: treasuryAddress, success: true })
+        expect((await readStorage(env.blockchain, treasuryAddress)).equals(mainnetData)).toBe(true)
+    })
+
+    it('should refuse a second run of the loan code migrator with 0xa108, a round later', async () => {
+        // a round later: the next round has started, config 34 has rotated, and the round after it has a
+        // participation, so the second run passes 0xa106 and meets only its own refusal
+        const env = await upgradedWithLoanCode((participations) => {
+            const template = participations.get(nextRoundSince)
+            if (template == null) throw new Error('the capture has no next round')
+            participations.set(nextRoundSince + 65536n, {
+                ...template,
+                state: ParticipationState.Open,
+                size: 0n,
+                requests: undefined,
+            })
+        })
+        env.blockchain.now = Number(nextRoundSince) + 600
+        setConfig(env.blockchain, config.currentValidators, createVset(nextRoundSince, nextRoundSince + 65536n))
+        const before = await readStorage(env.blockchain, treasuryAddress)
+        const again = await upgradeToReleased(env.blockchain, env.treasury, env.governor, addLoanCode)
+        expect(again.transactions).toHaveTransaction({ to: treasuryAddress, success: false, exitCode: 0xa108 })
+        expect(await readCodeHash(env.blockchain, treasuryAddress)).toEqual(treasuryCode.hash().toString('hex'))
+        expect((await readStorage(env.blockchain, treasuryAddress)).equals(before)).toBe(true)
+        expect(loanCodesOf(before).keys()).toEqual(loanCodesOf(mainnetData).keys().concat([env.firstNew]))
+    })
 })

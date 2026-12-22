@@ -11,6 +11,7 @@ import {
     logTotalFees,
     setConfig,
     updateFeeConfig,
+    measuredRatesForFloor,
 } from './helper'
 import { config, op } from '../wrappers/common'
 import { Loan } from '../wrappers/Loan'
@@ -112,7 +113,8 @@ describe('BorrowerRefund', () => {
                     minRequestStake: 300000n,
                     borrowerFee: 0n,
                     // 60 GRAM of pool floor on each 300000 loan (docs/specs/2026-12-09-seat-fee-auction.md)
-                    poolFloorRate: 200000n,
+                    ...measuredRatesForFloor(200000n),
+                    minSeatRate: 0n,
                     rewardShare: 1799n,
                     collectionCodes: Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell()).set(
                         0n,
@@ -418,13 +420,10 @@ describe('BorrowerRefund', () => {
         expect(result.transactions).not.toHaveTransaction({ to: round.borrower2.address, body: bodyOp(op.loanResult) })
         expect(result.transactions).not.toHaveTransaction({ to: round.borrower3.address, body: bodyOp(op.loanResult) })
 
-        // the whole fee budget is the governor's, since neither the treasury nor the borrower earned
-        // anything on a round that lost money
-        const takeProfits = takeProfitValues(result)
-        expect(takeProfits).toHaveLength(2)
-        for (const value of takeProfits) {
-            expect(value).toBeBetween('0.28', '0.29')
-        }
+        // neither the treasury nor the borrower earned anything on a round that lost money: the batch's
+        // take_profit carries governance fees only, none here, so it is not sent, and what is left of the fee
+        // budget stays in the treasury as surplus
+        expect(takeProfitValues(result)).toHaveLength(0)
 
         // the round still gets through the barrier and its bills still burn
         expect(result.transactions).toHaveTransaction({
@@ -508,11 +507,10 @@ describe('BorrowerRefund', () => {
         })
 
         // the loss ate the whole 161 of collateral, so there is nothing to refund and nothing to
-        // reserve: what little came back pays this transaction and the rest is the governor's
+        // reserve: what little came back pays the gas, and the rest stays in the treasury as surplus (the
+        // batch's take_profit carries governance fees only, none on a loss)
         expect(result.transactions).not.toHaveTransaction({ to: borrower.address, body: bodyOp(op.loanResult) })
-        const takeProfits = takeProfitValues(result)
-        expect(takeProfits).toHaveLength(1)
-        expect(takeProfits[0]).toBeBetween('0.1', '0.2')
+        expect(takeProfitValues(result)).toHaveLength(0)
 
         // no wedge: the round leaves recovering, burns its bills and is gone
         expect(result.transactions).toHaveTransaction({

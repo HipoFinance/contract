@@ -233,18 +233,19 @@ export async function run(provider: NetworkProvider) {
         roundsImbalancePercent,
         c.grey('(the most one round may lend, of what both round chains hold)'),
     )
-    // The pool floor rate (set_auction_floors_v2): what every loan owes the pool at least, per GRAM lent.
-    // A request stores it applied to its loan as its min_payment.
+    // The pool floor rate: what every loan owes the pool at least, per GRAM lent. Since the measured floor it
+    // is worked out from the last two measured rates (index 34), not set. A request stores it applied to its
+    // loan as its min_payment.
     console.info(
         '          %s %s   %s',
         c.grey('pool_floor_rate:'),
         absentOr(treasuryState.poolFloorRate, (v) =>
             v > 0n ? c.yellow(perMillion(v) + ' GRAM per million lent') : c.grey('off'),
         ),
-        c.grey('(what every loan owes the pool at least)'),
+        c.grey('(from the measured rates; what every loan owes the pool at least)'),
     )
-    // The auction floors; the two stakes are stored in whole GRAM. Each row of the requests below shows
-    // its seat fee rate, the number min_seat_rate is compared with.
+    // The auction floors and the loan size limits; the two limits are stored in whole GRAM. Each row of the
+    // requests below shows its seat fee rate, the number min_seat_rate is compared with.
     const floor = (v: bigint | undefined, text: string) => ((v ?? 0n) > 0n ? c.yellow(text) : c.grey('off'))
     console.info(
         '        %s %s   %s',
@@ -254,9 +255,11 @@ export async function run(provider: NetworkProvider) {
     )
     console.info(
         '          %s %s   %s',
-        c.grey('stake_cap_floor:'),
-        floor(treasuryState.stakeCapFloor, (treasuryState.stakeCapFloor ?? 0n).toLocaleString() + ' GRAM'),
-        c.grey('(retired, never read: a floors order sets it to 0)'),
+        c.grey('max_stake_limit:'),
+        (treasuryState.maxStakeLimit ?? 0n) > 0n
+            ? c.yellow((treasuryState.maxStakeLimit ?? 0n).toLocaleString() + ' GRAM')
+            : c.grey('none'),
+        c.grey('(the maximum stake, loan + top-up + collateral, whole GRAM: the stake ceiling is never above it)'),
     )
     // The least seat fee rate a normal bid may offer (set_seat_rate), and where every seat fee goes. A
     // bid's seat fee is stored in its request, so a change shows here at once but a request already

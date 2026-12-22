@@ -1,0 +1,16 @@
+digraph {
+    label="the current halter or governor restarts a stopped batch settlement of a recovering round's parked answers from the lowest address"
+    node [ colorscheme=pastel19 style=filled ]
+
+    /* Entities */
+    halter [ color=2 ]
+    treasury [ color=4 ]
+
+    /* Relationships */
+    halter -> treasury [ label="1\l op::retry_settle_parked\l 0.10 GRAM\l" ]
+    treasury -> treasury [ label="2\l op::settle_parked_loans\l" ]
+
+    /* Ranks */
+    { rank=min halter }
+    { rank=max treasury }
+}

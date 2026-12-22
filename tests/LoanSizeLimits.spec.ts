@@ -8,6 +8,8 @@ import {
     createVset,
     getElector,
     logTotalFees,
+    measuredFloorFor,
+    measuredRatesForFloor,
     setConfig,
     updateFeeConfig,
 } from './helper'
@@ -261,14 +263,14 @@ describe('Loan size limits', () => {
         })
     }
 
-    // set_auction_floors_v2 with the pool floor rate left as it is (it changes only in the fee-change window)
-    async function setFloors(minLoan: bigint, retired = 0n, via: SandboxContract<TreasuryContract> = governor) {
-        return treasury.sendSetAuctionFloorsV2(via.getSender(), {
-            value: '1',
-            poolFloorRate: 0n,
-            minRequestStake: minLoan,
-            stakeCapFloor: retired,
-        })
+    // set_loan_limits from the governor (or `via`), the maximum stake 0 for none
+    async function setFloors(minLoan: bigint, maxStakeLimit = 0n, via: SandboxContract<TreasuryContract> = governor) {
+        return treasury.sendSetLoanLimits(via.getSender(), { value: '1', minLoan, maxStakeLimit })
+    }
+
+    // set_loan_limits, both limits in whole GRAM, the maximum stake 0 for none
+    async function setLimits(via: SandboxContract<TreasuryContract>, minLoan: bigint, maxStakeLimit: bigint) {
+        return treasury.sendSetLoanLimits(via.getSender(), { value: '1', minLoan, maxStakeLimit })
     }
 
     const INSUFFICIENT = 102 // err::insufficient_funds
@@ -286,6 +288,8 @@ describe('Loan size limits', () => {
 
     it('should refuse loan + collateral above T, and accept it at T', async () => {
         const round = await openRound()
+        // no stored maximum stake: T is the live code's, and index 30 reads 0
+        expect((await treasury.getTreasuryState()).maxStakeLimit).toEqual(0n)
         const over = await bid(round, 'over', { loan: '3059000', collateral: '1000.000000001' })
         refused(over.result, over.borrower.address, INVALID)
         const at = await bid(round, 'at', { loan: '3059000', collateral: '1000' })
@@ -400,37 +404,38 @@ describe('Loan size limits', () => {
         refused(r.result, r.borrower.address, INVALID) // L + S <= T = 0 fails
     })
 
-    it('should let the setter store L_min, and refuse a non-zero retired field, 0 and a T below min_stake + 1 GRAM', async () => {
+    it('should store the minimum loan, and refuse 0, a maximum under 1.1 times it, a low ceiling', async () => {
+        await openRound() // bids are open: a change of either limit lands only outside the fee-change window
         const stranger = await blockchain.treasury('stranger')
         const denied = await setFloors(700000n, 0n, stranger)
         expect(denied.transactions).toHaveTransaction({
             to: treasury.address,
-            body: bodyOp(op.setAuctionFloorsV2),
+            body: bodyOp(op.setLoanLimits),
             success: false,
             exitCode: 103, // err::access_denied
         })
-        for (const [minLoan, retired] of [
+        for (const [minLoan, maxStakeLimit] of [
             [700000n, 1n],
             [0n, 0n],
             [750n, 0n],
             [66666n, 0n], // T = 299,997 GRAM, under 300,001
         ] as const) {
-            const r = await setFloors(minLoan, retired)
+            const r = await setFloors(minLoan, maxStakeLimit)
             expect(r.transactions).toHaveTransaction({
                 to: treasury.address,
-                body: bodyOp(op.setAuctionFloorsV2),
+                body: bodyOp(op.setLoanLimits),
                 success: false,
                 exitCode: INVALID,
             })
         }
         const state0 = await treasury.getTreasuryState()
-        expect([state0.minRequestStake, state0.stakeCapFloor]).toEqual([680000n, 0n])
+        expect([state0.minRequestStake, state0.maxStakeLimit]).toEqual([680000n, 0n])
 
         // 66,889 * 4.5 = 301,000.5: just enough
         const ok = await setFloors(66889n)
         expect(ok.transactions).toHaveTransaction({ to: treasury.address, success: true })
         const state1 = await treasury.getTreasuryState()
-        expect([state1.poolFloorRate, state1.minRequestStake, state1.stakeCapFloor]).toEqual([0n, 66889n, 0n])
+        expect([state1.poolFloorRate, state1.minRequestStake, state1.maxStakeLimit]).toEqual([0n, 66889n, 0n])
         // T uses config 17 of that message: with a factor of 3.0, 66,889 gives 200,667 and is refused
         setStakeConfig(300000n, 10000000n, 196608n)
         const low = await setFloors(66889n)
@@ -454,10 +459,11 @@ describe('Loan size limits', () => {
         return value
     }
 
-    // Writes the pool floor rate into storage: set_auction_floors_v2 changes it only in the fee-change window.
+    // Seeds both measured rates, written into storage, with the rate whose pool floor is `rate` per GRAM lent (the
+    // floor follows the measured rates).
     async function setPoolFloorRate(rate: bigint) {
         const state = await treasury.getTreasuryState()
-        state.poolFloorRate = rate
+        Object.assign(state, measuredRatesForFloor(rate))
         await rewrite(state)
     }
 
@@ -603,7 +609,7 @@ describe('Loan size limits', () => {
     }
 
     const rPool = 585938n
-    const mOf = (loan: bigint) => ceilDiv(rPool * loan, 1_000_000_000n)
+    const mOf = (loan: bigint) => measuredFloorFor(rPool, loan)
 
     it('should close Idris’s attack: 100 decoys at T, the first lent whole, the second filled, the rest refunded', async () => {
         await setPoolFloorRate(rPool)
@@ -857,5 +863,91 @@ describe('Loan size limits', () => {
         expect(split.refunded).toEqual(new Set([below1.addr, below2.addr]))
         expect(one.refunded).toEqual(split.refunded)
         expect(split.lent).toEqual(V)
+    })
+    // -----------------------------------------------------------------------------------------------
+    // The stored maximum stake (docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 12).
+    // L_min 680,000; without it T is 3,060,000.
+    // -----------------------------------------------------------------------------------------------
+
+    it('should cap the stake ceiling at a maximum stake of 3,000,000, and let a lower factor term win', async () => {
+        const round = await openRound()
+        const set = await setLimits(governor, 680000n, 3000000n)
+        expect(set.transactions).toHaveTransaction({ to: treasury.address, success: true })
+        expect((await treasury.getTreasuryState()).maxStakeLimit).toEqual(3000000n)
+        const over = await bid(round, 'over', { loan: '2999000', collateral: '1000.000000001' })
+        refused(over.result, over.borrower.address, INVALID)
+        const at = await bid(round, 'at', { loan: '2999000', collateral: '1000' })
+        accepted(at.result, at.borrower.address)
+        // a borrower's cap below T is raised to the new T
+        const capped = await bid(round, 'capped', { loan: '1000000', collateral: '1000', maxStake: '1500000' })
+        accepted(capped.result, capped.borrower.address)
+        expect((await treasury.getLoanRequest(round.until1, capped.borrower.address)).maxStake).toEqual(G(3000000))
+        // config 17's factor at 3.0 gives 2,040,000, below the stored maximum, and wins
+        setStakeConfig(300000n, 10000000n, 196608n)
+        const factorOver = await bid(round, 'factorOver', {
+            loan: '2039000',
+            collateral: '1000.000000001',
+            maxFactor: 196608n,
+        })
+        refused(factorOver.result, factorOver.borrower.address, INVALID)
+        const factorAt = await bid(round, 'factorAt', { loan: '2039000', collateral: '1000', maxFactor: 196608n })
+        accepted(factorAt.result, factorAt.borrower.address)
+        // and config 17's max_stake below both wins too
+        setStakeConfig(300000n, 2500000n, 294912n)
+        const capOver = await bid(round, 'capOver', { loan: '2499000', collateral: '1000.000000001' })
+        refused(capOver.result, capOver.borrower.address, INVALID)
+    })
+
+    it('should never top a loan up past a stored maximum stake at decide', async () => {
+        await setPoolFloorRate(rPool)
+        const round = await openRound('4000000')
+        const loan = await place(round, 'loan', { loan: G(2000000), collateral: G(100000), seatFee: G(50) })
+        const run = async (maxStakeLimit: bigint) => {
+            const set = await setLimits(governor, 680000n, maxStakeLimit)
+            expect(set.transactions).toHaveTransaction({ to: treasury.address, success: true })
+            return must((await decide(round, G(3900000))).staked.get(loan.addr))
+        }
+        const snapshot = blockchain.snapshot()
+        const free = await run(0n)
+        await blockchain.loadFrom(snapshot)
+        const limited = await run(2500000n)
+        expect(free.loanAmount + free.accrueAmount + free.stakeAmount).toBeGreaterThan(G(2500000))
+        expect(limited.accrueAmount).toBeGreaterThan(0n)
+        expect(limited.accrueAmount).toBeLessThan(free.accrueAmount)
+        expect(limited.loanAmount + limited.accrueAmount + limited.stakeAmount).toBeLessThanOrEqual(G(2500000))
+    })
+
+    it('should lend a bid standing above a lowered maximum stake at its own size, with no top-up', async () => {
+        const round = await openRound('4500000')
+        const big = await place(round, 'big', { loan: G(2999000), collateral: G(1000), seatFee: G(300) })
+        const small = await place(round, 'small', { loan: G(700000), collateral: G(1000), seatFee: G(50) })
+        // before the close the governor lowers the maximum under the standing stake of 3,000,000
+        const cut = await setLimits(governor, 680000n, 2500000n)
+        expect(cut.transactions).toHaveTransaction({ to: treasury.address, success: true })
+        const { staked, refunded } = await decide(round, G(4400000))
+        const bigLoan = must(staked.get(big.addr))
+        expect([bigLoan.loanAmount, bigLoan.accrueAmount]).toEqual([G(2999000), 0n])
+        expect(must(staked.get(small.addr)).loanAmount).toEqual(G(700000))
+        expect(refunded.size).toEqual(0)
+    })
+
+    it('should let the governor undo a range of 7M to 8M with bids standing, which the halter cannot set', async () => {
+        const round = await openRound()
+        const standing = await bid(round, 'standing', { loan: '700000', collateral: '1000', at: round.B - 1000 })
+        accepted(standing.result, standing.borrower.address)
+        // the halter has no say over the limits
+        const halterSet = await setLimits(halter, 7000000n, 8000000n)
+        expect(halterSet.transactions).toHaveTransaction({ to: treasury.address, success: false, exitCode: 103 })
+        const wrong = await setLimits(governor, 7000000n, 8000000n)
+        expect(wrong.transactions).toHaveTransaction({ to: treasury.address, success: true })
+        const refusedBid = await bid(round, 'refused', { loan: '700000', collateral: '1000' })
+        refused(refusedBid.result, refusedBid.borrower.address, INSUFFICIENT)
+        // one governor message moves both limits down together: the checks compare its new values only
+        const undo = await setLimits(governor, 700000n, 3000000n)
+        expect(undo.transactions).toHaveTransaction({ to: treasury.address, success: true })
+        const state = await treasury.getTreasuryState()
+        expect([state.minRequestStake, state.maxStakeLimit]).toEqual([700000n, 3000000n])
+        const after = await bid(round, 'after', { loan: '700000', collateral: '1000' })
+        accepted(after.result, after.borrower.address)
     })
 })

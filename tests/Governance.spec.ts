@@ -539,13 +539,19 @@ describe('Governance', () => {
                     borrowerFee: state.borrowerFee,
                     rewardShare: state.rewardShare,
                     roundsImbalance: state.roundsImbalance,
-                    floors: [state.poolFloorRate, state.minRequestStake, state.stakeCapFloor],
+                    floors: [state.poolFloorRate, state.minRequestStake, state.maxStakeLimit],
                     seat: [state.minSeatRate, state.seatFeeRecipient?.toString() ?? null],
                 },
                 loanCodes: beginCell().storeDictDirect(state.loanCodes).endCell().hash().toString('hex'),
                 extension: [state.governor.toString(), state.halter.toString(), state.currentRate, state.midRound],
             }
         }
+        // a round that started just now: the auction floors step changes the minimum loan, which lands only
+        // outside the fee-change window
+        const times = await treasury.getTimes()
+        const electedFor = times.nextRoundSince - times.currentRoundSince
+        const now = BigInt(blockchain.now ?? Math.floor(Date.now() / 1000))
+        setConfig(blockchain, config.currentValidators, createVset(now - 100n, now - 100n + electedFor))
         const start = await read()
         const expected = { ...start.settings }
         const steps: [string, () => Promise<unknown>, () => void][] = [
@@ -571,13 +577,12 @@ describe('Governance', () => {
             ],
             [
                 'auction_floors',
-                // the pool floor rate stays: a change of it is taken only in the fee-change window
+                // the pool floor follows the measured rates, so the step sets only the two limits
                 () =>
-                    treasury.sendSetAuctionFloorsV2(governor.getSender(), {
+                    treasury.sendSetLoanLimits(governor.getSender(), {
                         value: '0.1',
-                        poolFloorRate: 0n,
-                        minRequestStake: 299999n, // a lowering: a raise lands only outside the fee-change window
-                        stakeCapFloor: 0n,
+                        minLoan: 299999n,
+                        maxStakeLimit: 0n,
                     }),
                 () => (expected.floors = [0n, 299999n, 0n]),
             ],
@@ -610,11 +615,28 @@ describe('Governance', () => {
         expect(end.loanCodes).toEqual(start.loanCodes)
     })
 
-    it('should send message to loan', async () => {
+    it('should send message to loan from the governor only', async () => {
         const borrower = await blockchain.treasury('borrower')
         const loanAddress = await treasury.getLoanAddress(borrower.address, 0n)
         const message = beginCell().storeUint(op.proxyRecoverStake, 32).storeUint(1, 64).endCell()
-        const result = await treasury.sendSendMessageToLoan(halter.getSender(), {
+
+        // the halter is refused even for a round with no participation, and nothing is sent
+        const refused = await treasury.sendSendMessageToLoan(halter.getSender(), {
+            value: '1',
+            borrower: borrower.address,
+            roundSince: 0n,
+            message,
+        })
+        expect(refused.transactions).toHaveTransaction({
+            from: halter.address,
+            to: treasury.address,
+            body: bodyOp(op.sendMessageToLoan),
+            success: false,
+            exitCode: err.accessDenied,
+        })
+        expect(refused.transactions).not.toHaveTransaction({ from: treasury.address, to: loanAddress })
+
+        const result = await treasury.sendSendMessageToLoan(governor.getSender(), {
             value: '1',
             borrower: borrower.address,
             roundSince: 0n,
@@ -622,7 +644,7 @@ describe('Governance', () => {
         })
 
         expect(result.transactions).toHaveTransaction({
-            from: halter.address,
+            from: governor.address,
             to: treasury.address,
             value: toNano('1'),
             body: bodyOp(op.sendMessageToLoan),
@@ -742,6 +764,163 @@ describe('Governance', () => {
         accumulateFees(result.transactions)
     })
 
+    // Only the governor sets both loan size limits with set_loan_limits, anyone else (the halter included) is
+    // refused, and set_min_loan and set_auction_floors_v2 are unknown ops. See
+    // docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 12.
+    it('should let only the governor set limits; refuse others, set_min_loan, set_auction_floors_v2', async () => {
+        // a round that started just now: the next round's close is hours away, so a change lands
+        const times = await treasury.getTimes()
+        const electedFor = times.nextRoundSince - times.currentRoundSince
+        const now = BigInt(blockchain.now ?? Math.floor(Date.now() / 1000))
+        setConfig(blockchain, config.currentValidators, createVset(now - 100n, now - 100n + electedFor))
+        const limits = async () => {
+            const state = await treasury.getTreasuryState()
+            return [state.minRequestStake, state.maxStakeLimit]
+        }
+        const before = await limits()
+
+        const stranger = await blockchain.treasury('stranger')
+        for (const via of [stranger, halter]) {
+            const denied = await treasury.sendSetLoanLimits(via.getSender(), {
+                value: '0.1',
+                minLoan: 700000n,
+                maxStakeLimit: 3000000n,
+            })
+            expect(denied.transactions).toHaveTransaction({
+                from: via.address,
+                to: treasury.address,
+                body: bodyOp(op.setLoanLimits),
+                success: false,
+                exitCode: err.accessDenied,
+            })
+            expect(await limits()).toEqual(before)
+        }
+
+        for (const [minLoan, maxStakeLimit] of [
+            [650000n, 2900000n],
+            [600000n, 0n],
+        ] as const) {
+            const result = await treasury.sendSetLoanLimits(governor.getSender(), {
+                value: '0.1',
+                minLoan,
+                maxStakeLimit,
+            })
+            expect(result.transactions).toHaveTransaction({
+                from: governor.address,
+                to: treasury.address,
+                body: bodyOp(op.setLoanLimits),
+                success: true,
+                outMessagesCount: 1,
+            })
+            expect(result.transactions).toHaveTransaction({
+                from: treasury.address,
+                to: governor.address,
+                body: bodyOp(op.gasExcess),
+            })
+            expect(await limits()).toEqual([minLoan, maxStakeLimit])
+            accumulateFees(result.transactions)
+        }
+
+        for (const via of [halter, governor]) {
+            const retired = await via.send({
+                to: treasury.address,
+                value: toNano('0.1'),
+                body: beginCell().storeUint(op.setMinLoan, 32).storeUint(0, 64).storeUint(800000, 32).endCell(),
+            })
+            expect(retired.transactions).toHaveTransaction({
+                from: via.address,
+                to: treasury.address,
+                body: bodyOp(op.setMinLoan),
+                success: false,
+                exitCode: err.invalidOp,
+            })
+            const floors = await treasury.sendSetAuctionFloorsV2(via.getSender(), {
+                value: '0.1',
+                poolFloorRate: 0n,
+                minRequestStake: 700000n,
+                maxStakeLimit: 3000000n,
+            })
+            expect(floors.transactions).toHaveTransaction({
+                from: via.address,
+                to: treasury.address,
+                body: bodyOp(op.setAuctionFloorsV2),
+                success: false,
+                exitCode: err.invalidOp,
+            })
+        }
+        expect(await limits()).toEqual([600000n, 0n])
+
+        // a typo is refused by the same checks
+        const typo = await treasury.sendSetLoanLimits(governor.getSender(), {
+            value: '0.1',
+            minLoan: 700000n,
+            maxStakeLimit: 3000n, // meant 3,000,000
+        })
+        expect(typo.transactions).toHaveTransaction({
+            from: governor.address,
+            to: treasury.address,
+            body: bodyOp(op.setLoanLimits),
+            success: false,
+            exitCode: err.invalidParameters,
+        })
+        expect(await limits()).toEqual([600000n, 0n])
+    })
+
+    it('should refuse retry_burn_all from the halter, and accept it from the governor', async () => {
+        // A start_index at or past the collection's next item index ends the burn chain at once and the
+        // round is deleted, stranding every unburned bill, so only the multisig may restart a burn. See
+        // docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 4.
+        const roundSince = 0n
+        const state = await treasury.getTreasuryState()
+        state.participations.set(roundSince, { state: ParticipationState.ReadyToBurn })
+        await blockchain.setShardAccount(
+            treasury.address,
+            createShardAccount({
+                workchain: 0,
+                address: treasury.address,
+                code: treasuryCode,
+                data: treasuryConfigToCell(state),
+                balance: toNano('20'),
+            }),
+        )
+
+        const refused = await treasury.sendRetryBurnAll(halter.getSender(), { value: '1', roundSince })
+        expect(refused.transactions).toHaveTransaction({
+            from: halter.address,
+            to: treasury.address,
+            body: bodyOp(op.retryBurnAll),
+            success: false,
+            exitCode: err.accessDenied,
+        })
+        expect(refused.transactions).not.toHaveTransaction({ from: treasury.address, body: bodyOp(op.burnAll) })
+        expect((await treasury.getTreasuryState()).participations.get(roundSince)?.state).toBe(
+            ParticipationState.ReadyToBurn,
+        )
+
+        const collectionAddress = await treasury.getCollectionAddress(roundSince)
+        const accepted = await treasury.sendRetryBurnAll(governor.getSender(), { value: '1', roundSince })
+        expect(accepted.transactions).toHaveTransaction({
+            from: governor.address,
+            to: treasury.address,
+            body: bodyOp(op.retryBurnAll),
+            success: true,
+            outMessagesCount: 1,
+        })
+        expect(accepted.transactions).toHaveTransaction({
+            from: treasury.address,
+            to: collectionAddress,
+            body: bodyOp(op.burnAll),
+            success: true,
+        })
+        expect(accepted.transactions).toHaveTransaction({
+            from: collectionAddress,
+            to: treasury.address,
+            body: bodyOp(op.lastBillBurned),
+            success: true,
+        })
+        expect((await treasury.getTreasuryState()).participations.size).toEqual(0)
+    })
+
     it('should re-mint a lost bill while the round is already burning', async () => {
         // A gap in the burn chain only becomes visible once the round is burning, and finishing the
         // chain means stepping over the gap. retry_mint_bill is the only way to put the lost bill
@@ -812,7 +991,7 @@ describe('Governance', () => {
         })
 
         // And the rescued bill settles like any other once the chain is restarted.
-        const resultBurn = await treasury.sendRetryBurnAll(halter.getSender(), { value: '1', roundSince })
+        const resultBurn = await treasury.sendRetryBurnAll(governor.getSender(), { value: '1', roundSince })
         expect(resultBurn.transactions).toHaveTransaction({
             from: collectionAddress,
             to: treasury.address,

@@ -163,12 +163,17 @@ global cell old_parents;
 ;;                            request -- borrowers do not bid it. See
 ;;                            docs/specs/2026-09-19-protocol-set-reward-share.md.
 ;;   rounds_imbalance:uint8   how far one round chain may lend past the other, read by distribute
-;;   auction_floors:uint88    pool_floor_rate:uint24 min_request_stake:uint32 retired:uint32, all
-;;                            governor-set. The pool floor rate may be 0 for off; the retired slot is
-;;                            always 0 (it was stake_cap_floor) and is never read. pool_floor_rate is
-;;                            what every loan owes the pool at least, in nanoGRAM per GRAM lent;
-;;                            request_loan_v2 snapshots it into each request as its min_payment. These 24
-;;                            bits held min_efficiency until the seat fee auction. min_request_stake is
+;;   auction_floors:uint88    old_pool_floor_rate:uint24 min_request_stake:uint32 max_stake_limit:uint32.
+;;                            The top 24 bits held the governor's pool floor rate; the code no longer reads them
+;;                            (the floor follows the measured rates, see request_loan_v2) and set_loan_limits
+;;                            keeps them as they are, only so that a rollback to bd1bec3c finds the floor the
+;;                            multisig last set. The two loan size limits are set by the governor
+;;                            (set_loan_limits).
+;;                            max_stake_limit is the stored maximum stake, loan + top-up + collateral,
+;;                            in whole GRAM, 0 for none (see stake_ceiling); its slot held the retired
+;;                            stake_cap_floor, which set_auction_floors_v2 stored as 0 since the seat
+;;                            fee auction (0 on mainnet before this release). The top 24 bits held
+;;                            min_efficiency until the seat fee auction. min_request_stake is
 ;;                            the minimum loan (min_loan), in whole GRAM (NAMING TRAP: it bounds the loan
 ;;                            alone, not loan + collateral). request_loan_v2 refuses a bid with a loan
 ;;                            below it or a stake above the ceiling (see stake_ceiling), and raises a
@@ -268,22 +273,13 @@ cell loan_codes() inline {
     return loan_config.begin_parse().preload_ref();
 }
 
-int pool_floor_rate(int auction_floors) inline { return auction_floors >> 64; }
 int min_request_stake(int auction_floors) inline { return (auction_floors >> 32) & 0xffffffff; }
-int stake_cap_floor(int auction_floors) inline { return auction_floors & 0xffffffff; }
+int max_stake_limit(int auction_floors) inline { return auction_floors & 0xffffffff; }
 
 ;; The deposit pricing (docs/specs/2026-12-12-deposit-price-from-recent-rewards.md). Every rate here is
 ;; in nanoGRAM per GRAM of weighted lent amount, (loan_amount + accrue_amount) x (65535 -
 ;; borrower_reward_share) / 65535, and is stored in 24 bits, so each is capped at this before a store_uint.
 const int rate::max = 0xffffff;
-
-;; The pool floor rate grossed up by the current reward share, so it compares with a measured rate:
-;; the floor rate is the pool's take per GRAM lent, a measured rate is the whole reward per GRAM of the
-;; pool's part. set_reward_share refuses 65535; the max() only keeps a settlement from dividing by zero should
-;; a stored share ever hold it.
-int grossed_floor_rate(int auction_floors, int reward_share) inline {
-    return muldivc(pool_floor_rate(auction_floors), 65535, max(1, 65535 - reward_share));
-}
 
 ;; A loan's pending take: the round's pricing rate on the loan's weighted lent amount, rounded up, and
 ;; never below its stored min_payment. decide_loan_requests adds it and recover_stake_result takes the
@@ -295,29 +291,39 @@ int loan_pending_take(int pricing_rate, int min_payment, int lent, int borrower_
     return max(min_payment, muldivc(pricing_rate * lent, 65535 - borrower_reward_share, 65535 * one_gram));
 }
 
+;; The pool floor rate, in nanoGRAM per GRAM lent, rounded up: the pool's take of the higher of the last two measured
+;; rates at the share in force. Index 34 of get_treasury_state returns it, and a loan's min_payment is this rate
+;; times the loan, rounded up again, so a reader computing ceil(index 34 x loan / 1e9) gets min_payment exactly.
+int floor_rate(int last_measured_rate, int previous_measured_rate, int reward_share) inline {
+    return muldivc(max(last_measured_rate, previous_measured_rate), 65535 - reward_share, 65535);
+}
+
 ;; A round with measured loans has settled: its rate, measured_pool_gain over measured_weighted_lent grossed up by the
 ;; governance fee and rounded up, becomes last_measured_rate, and last_measured_rate moves to previous_measured_rate.
-;; The rise is capped at a quarter above the higher of the last two and the grossed floor rate, so one round that paid
-;; far above the norm (a gift to its loan contract, say) cannot price the next ones far above the real reward; with no
-;; history and no floor there is nothing to cap from. A settlement while the governance fee takes everything leaves the
-;; rates alone (the pool's net gain is 0 then anyway). The caller checks measured_weighted_lent > 0, so a round with no
-;; measured loan costs nothing here. Both callers are on the settlement path, which must not throw: the only divisors
-;; are measured_weighted_lent > 0, 65535 - governance_fee > 0 and constants. Written to the loan_config global, which
-;; recv_internal's trailing save_data() stores.
+;; The rise is capped at a quarter above the higher of the last two, so one round that paid far above the norm (a
+;; gift to its loan contract, say) cannot price the next ones far above the real reward; with no history there is
+;; nothing to cap from. The fall is capped too, at nine tenths of that base: a rate rises at most 25% and falls at
+;; most 10% per settlement. That bounds a drag from a top-up-weighted round, and is why the nine tenths take bound of
+;; a waived loan cannot trap the rate below the floor it is measured against. A settlement while the governance fee
+;; takes everything leaves the rates alone (the pool's net gain is 0 then anyway). The caller checks
+;; measured_weighted_lent > 0, so a round with no measured loan costs nothing here. Both callers are on the
+;; settlement path, which must not throw: the only divisors are measured_weighted_lent > 0, 65535 - governance_fee > 0
+;; and constants. Written to the loan_config global, which recv_internal's trailing save_data() stores.
 () settle_measured_rates(int measured_weighted_lent, int measured_pool_gain) impure inline {
     ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors
     , int seat_fee, slice seat_fee_recipient, cell loan_codes
     , int last_measured_rate, int previous_measured_rate, int margin, int assumed_fine
     ) = unpack_loan_config();
     if governance_fee < 65535 {
-        int base = max(
-            max(last_measured_rate, previous_measured_rate),
-            grossed_floor_rate(auction_floors, reward_share)
-        );
+        int base = max(last_measured_rate, previous_measured_rate);
         int cap = base ? min(rate::max, muldivc(base, 5, 4)) : rate::max;
-        int new_measured_rate = min(
-            cap,
-            muldivc(measured_pool_gain * one_gram, 65535, measured_weighted_lent * (65535 - governance_fee))
+        int lowest = base ? muldivc(base, 9, 10) : 0;
+        int new_measured_rate = max(
+            lowest,
+            min(
+                cap,
+                muldivc(measured_pool_gain * one_gram, 65535, measured_weighted_lent * (65535 - governance_fee))
+            )
         );
         loan_config = pack_loan_config(
             governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, seat_fee,
@@ -426,17 +432,35 @@ int loan_pending_take(int pricing_rate, int min_payment, int lent, int borrower_
 }
 
 ;; pending_take is the last field of the original record (an optional tail, pricing_rate:uint24 and the coins
-;; measured_weighted_lent and measured_pool_gain, follows it; see unpack_participation). It is the sum of the pending
+;; measured_weighted_lent and measured_pool_gain, follows it, and a second one, reference_yield:uint64, follows that;
+;; see unpack_participation). It is the sum of the pending
 ;; takes of this round's loans that are decided but not yet recovered (loan_pending_take: the round's pricing_rate on
 ;; the loan's weighted lent amount, never below its stored min_payment). It is 0 while the round is open, grows by each
 ;; loan's pending take in decide_loan_requests as the loan enters accrued, and shrinks by the same amount, clamped at 0,
-;; in recover_stake_result. Every other write of the record carries it unchanged. deposit_coins sums it over the rounds
+;; when the loan settles: in recover_stake_result, or in settle_parked_loans for an answer parked while the round is
+;; recovering. Every other write of the record carries it unchanged. deposit_coins sums it over the rounds
 ;; that still owe their reward, and mints at the rate the pool will have once those rounds have booked it.
 ;;
 ;; pricing_rate is the round's pricing rate, set once in distribute's lending branch and only read after.
 ;; measured_weighted_lent and measured_pool_gain are the weighted lent amount and the pool's net gain of the
 ;; round's measured loans, added at each recovery and turned into a measured rate when the round settles. See
 ;; docs/specs/2026-12-12-deposit-price-from-recent-rewards.md.
+;;
+;; reference_yield is the best elector reward per GRAM of stake (in nanoGRAM) among the round's elected loans whose
+;; answers have parked, a running maximum that recover_stake_result updates as each answer parks and
+;; settle_parked_loans reads to charge fines. It is 0 until an elected loan parks. Every other write of the record
+;; carries it unchanged.
+;;
+;; A cell holds at most four references, and each of the seven dictionaries below takes one while it is
+;; non-empty, so at most four of them may be non-empty in any stored state. That holds because each stage
+;; of a round uses only some of them: open uses sorted and requests; decide's first pass moves bids from
+;; sorted and requests (deleted together, so both empty at the same time) into accepted or rejected, at
+;; most four; its second pass starts only once sorted is empty and moves accepted into accrued, three;
+;; process_loan_requests starts only once accepted is empty and moves accrued into staked and refunds
+;; rejected, three; distribute's too-late branch keeps rejected alone; from staked on only staked and
+;; recovering remain, and while the round is recovering accrued holds its parked answers (borrower to
+;; incoming:Coins elector_value:Coins, see settle_parked_loans), three. A new use of a dictionary must keep
+;; this count, or store_dict throws (cell overflow) and the round can no longer be written.
 builder pack_participation
     ( int state
     , int size
@@ -456,6 +480,7 @@ builder pack_participation
     , int pricing_rate
     , int measured_weighted_lent
     , int measured_pool_gain
+    , int reference_yield
     ) inline_ref {
     return begin_cell()
         .store_uint(state, 4)
@@ -475,7 +500,8 @@ builder pack_participation
         .store_coins(pending_take)
         .store_uint(pricing_rate, 24)
         .store_coins(measured_weighted_lent)
-        .store_coins(measured_pool_gain);
+        .store_coins(measured_pool_gain)
+        .store_uint(reference_yield, 64);
 }
 
 var unpack_participation(slice s) inline_ref {
@@ -505,6 +531,12 @@ var unpack_participation(slice s) inline_ref {
         measured_weighted_lent = s~load_coins();
         measured_pool_gain = s~load_coins();
     }
+    ;; The reference yield's tail, read only while bits remain (a record packed before it ends after the pricing
+    ;; tail and reads 0); pack_participation always writes it.
+    int reference_yield = 0;
+    if s.slice_bits() {
+        reference_yield = s~load_uint(64);
+    }
     s.end_parse();
     return
         ( state
@@ -525,6 +557,7 @@ var unpack_participation(slice s) inline_ref {
         , pricing_rate
         , measured_weighted_lent
         , measured_pool_gain
+        , reference_yield
         );
 }
 
@@ -1005,18 +1038,25 @@ cell find_code(cell dict, int round_since) inline {
         );
 }
 
-;; The stake ceiling, in nanoGRAM: the most a borrower may stake, loan + collateral. It is
-;; min(min_loan * config 17's max_stake_factor, max_stake of config 17), the factor being in 1/65536. It
-;; follows the elector's rule, which elects at most config 17's max_stake_factor times the smallest
-;; elected stake. A stored min_loan of 0 gives a ceiling of 0 and refuses every bid. See
-;; docs/specs/2026-12-12-loan-size-limits.md.
-int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_factor) inline {
-    return min(muldiv(min_loan * one_gram, config_max_stake_factor, 65536), config_max_stake);
+;; The stake ceiling, in nanoGRAM: the most a borrower may stake, loan + collateral (and the top-up). It is
+;; min(min_loan * config 17's max_stake_factor, max_stake of config 17, the stored maximum stake), the factor
+;; being in 1/65536 and the stored maximum stake (max_stake_limit) in whole GRAM, 0 for none. The factor term
+;; follows the elector's rule, which elects at most config 17's max_stake_factor times the smallest elected
+;; stake; the stored maximum leaves a margin below it, so that a loan at the top is still fully elected next
+;; to a validator with less than the minimum loan. A stored min_loan of 0 gives a ceiling of 0 and refuses
+;; every bid. See docs/specs/2026-12-12-loan-size-limits.md and
+;; docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 12.
+int stake_ceiling(int min_loan, int max_stake_limit, int config_max_stake, int config_max_stake_factor) inline {
+    int ceiling = min(muldiv(min_loan * one_gram, config_max_stake_factor, 65536), config_max_stake);
+    if max_stake_limit {
+        ceiling = min(ceiling, max_stake_limit * one_gram);
+    }
+    return ceiling;
 }
 
 ;; A bid for the next round's loan auction: a loan, the seat fee the borrower offers Hipo for it, and a
 ;; cap on stake. Bids rank by seat fee per GRAM of loan (request_sort_key). The pool's part is not bid:
-;; every request owes it the governor's pool floor rate, snapshotted here as min_payment. See
+;; every request owes it the pool's floor, worked out from the measured rates and snapshotted here as min_payment. See
 ;; docs/specs/2026-12-09-seat-fee-auction.md.
 () request_loan_v2(slice src, slice s) impure inline {
     ;; borrower_fee and reward_share are snapshotted into the request below and the auction floors and
@@ -1024,7 +1064,7 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     ;; the root. It reads nothing from the extension. That cost is in gas::request_loan and therefore in
     ;; request_loan_fee, which borrowers read before attaching gas rather than hard-coding.
     ( _, int borrower_fee, int reward_share, _, int auction_floors, int min_seat_rate
-    , _, _, _, _, _, _
+    , _, _, int last_measured_rate, int previous_measured_rate, _, _
     ) = unpack_loan_config();
 
     int query_id = s~load_uint(64);
@@ -1047,7 +1087,9 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     ( int borrower_wc, int borrower_addr ) = parse_std_addr(src);
     ( int min_stake, int config_max_stake, _, int config_max_stake_factor ) = get_stake_config();
     int min_loan = min_request_stake(auction_floors);
-    int stake_limit = stake_ceiling(min_loan, config_max_stake, config_max_stake_factor);
+    int stake_limit = stake_ceiling(
+        min_loan, max_stake_limit(auction_floors), config_max_stake, config_max_stake_factor
+    );
     ( _, int participate_since, _, int next_round_since, _, _ ) = get_times();
     int state = participation::open;
     int size = 0;
@@ -1071,7 +1113,7 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     int close = participate_since - auction::base_close_before;
     if f? {
         ( state, size, sorted, requests, _, _, _, _, _, _, _, _, _, auction_close
-        , _, _, _, _
+        , _, _, _, _, _
         ) = unpack_participation(ps);
         close = max(close, auction_close);
         throw_if(err::not_accepting_loan_requests, now() >= close);
@@ -1092,7 +1134,8 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
             }
         }
     } else {
-        ;; do not create a new participation if there are already 7 participation
+        ;; do not create a new participation if there are already 8: the check counts the rounds before this
+        ;; one is added, so up to 8 rounds may exist at once (MaxGas.spec.ts tests 8)
         int participations_count = 0;
         int k = -1;
         do {
@@ -1110,9 +1153,13 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     ;; The minimum seat rate, compared exactly. Before every collateral check, so a bid below the minimum is told
     ;; so even when its collateral is short too.
     throw_unless(err::seat_fee_too_low, seat_fee * one_gram >= min_seat_rate * loan_amount);
-    ;; The pool floor for this loan, rounded up: the governor's rate at the time of the bid. A top-up leaves it as
-    ;; it is, a tail fill scales it to the loan it gets, and the pool takes at least that at recovery.
-    int min_payment = muldivc(pool_floor_rate(auction_floors), loan_amount, one_gram);
+    ;; The pool floor for this loan, rounded up: the pool's take of the higher of the last two measured rates on
+    ;; the loan, at the time of the bid (0 with no history). A top-up leaves it as it is, a tail fill scales it
+    ;; to the loan it gets, and the pool takes at least that at recovery, except from an answer whose whole
+    ;; shortfall the fine charge made up (see loan_settlement).
+    int min_payment = muldivc(
+        floor_rate(last_measured_rate, previous_measured_rate, reward_share), loan_amount, one_gram
+    );
     ( int total_fee, _, _ ) = request_loan_fee();
     int incoming_ton = get_incoming_value().pair_first();
     int stake_amount = incoming_ton - total_fee + old_stake_amount;
@@ -1209,7 +1256,7 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
 
     builder pb = pack_participation(
         state, size, sorted, requests, new_dict(), new_dict(), new_dict(), new_dict(), new_dict(),
-        0, 0, 0, 0, auction_close, 0, 0, 0, 0
+        0, 0, 0, 0, auction_close, 0, 0, 0, 0, 0
     );
     participations~udict_set_builder(32, next_round_since, pb);
 }
@@ -1229,7 +1276,7 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     }
     ( slice ps, _ ) = participations.udict_get?(32, round_since);
     ( int state, int size, cell sorted, cell requests, _, _, _, _, _, _, _, _, _, _
-    , _, _, _, _
+    , _, _, _, _, _
     ) = unpack_participation(ps);
     ( _, _, int participate_until, _, int next_round_until, int stake_held_for ) = get_times();
 
@@ -1275,7 +1322,7 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     int last_total_staked = 0;
     ( _, ps, int f? ) = participations.udict_get_prev?(32, round_since);
     if f? {
-        ( _, _, _, _, _, _, _, _, _, last_total_staked, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
+        ( _, _, _, _, _, _, _, _, _, last_total_staked, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
     }
     ( _, _, int reward_share, int rounds_imbalance, int auction_floors, _, _, _
     , int last_measured_rate, int previous_measured_rate, int margin, _
@@ -1293,7 +1340,7 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
         ;; decrement it once per refund, and calculate_min_coins keeps reserving each one's fee
         builder pb = pack_participation(
             state, size, new_dict(), new_dict(), requests, new_dict(), new_dict(), new_dict(), new_dict(),
-            0, 0, current_vset_hash, stake_held_for, stake_held_until, 0, 0, 0, 0
+            0, 0, current_vset_hash, stake_held_for, stake_held_until, 0, 0, 0, 0, 0
         );
         participations~udict_set_builder(32, round_since, pb);
 
@@ -1304,23 +1351,19 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
         send_msg(false, myself, null(), process, amount, send::pay_gas_separately + send::ignore_errors);
     } else {
         ;; The round's pricing rate, fixed here for its whole life: the higher of the last two measured
-        ;; rates, never below the grossed floor rate, plus the margin, rounded up. decide_loan_requests
+        ;; rates, plus the margin, rounded up. decide_loan_requests
         ;; only reads it, so a margin change or a settlement between two messages of the decide chain
         ;; cannot price one round's loans at two rates, and a later change never reprices an open round.
         ;; measured_weighted_lent and measured_pool_gain start at 0 and grow at each measured recovery. See
         ;; docs/specs/2026-12-12-deposit-price-from-recent-rewards.md, Decision 2.
         int pricing_rate = min(
             rate::max,
-            muldivc(
-                max(max(last_measured_rate, previous_measured_rate), grossed_floor_rate(auction_floors, reward_share)),
-                65535 + margin,
-                65535
-            )
+            muldivc(max(last_measured_rate, previous_measured_rate), 65535 + margin, 65535)
         );
         ;; use total_staked field as a temp var for storing available amount
         builder pb = pack_participation(
             state, size, sorted, requests, new_dict(), new_dict(), new_dict(), new_dict(), new_dict(),
-            available, 0, current_vset_hash, stake_held_for, stake_held_until, 0, pricing_rate, 0, 0
+            available, 0, current_vset_hash, stake_held_for, stake_held_until, 0, pricing_rate, 0, 0, 0
         );
         participations~udict_set_builder(32, round_since, pb);
 
@@ -1356,6 +1399,7 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     , int pricing_rate
     , int measured_weighted_lent
     , int measured_pool_gain
+    , int reference_yield
     ) = unpack_participation(ps);
     ( _, int participate_since, _, _, _, _ ) = get_times();
 
@@ -1369,7 +1413,7 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     builder pb = pack_participation(
         state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
         total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take,
-        pricing_rate, measured_weighted_lent, measured_pool_gain
+        pricing_rate, measured_weighted_lent, measured_pool_gain, reference_yield
     );
     participations~udict_set_builder(32, round_since, pb);
 
@@ -1412,6 +1456,7 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     , int pricing_rate
     , int measured_weighted_lent
     , int measured_pool_gain
+    , int reference_yield
     ) = unpack_participation(ps);
 
     int available = total_staked; ;; use the total_staked field as a temp var for available amount
@@ -1428,7 +1473,9 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     ( _, _, _, _, int auction_floors, _, _, _, _, _, _, int assumed_fine ) = unpack_loan_config();
     ( int config_min_stake, int config_max_stake, _, int config_max_stake_factor ) = get_stake_config();
     int min_loan = min_request_stake(auction_floors);
-    int stake_limit = stake_ceiling(min_loan, config_max_stake, config_max_stake_factor);
+    int stake_limit = stake_ceiling(
+        min_loan, max_stake_limit(auction_floors), config_max_stake, config_max_stake_factor
+    );
     ( int flat_fine, int proportional_fine ) = punishment_params();
     ;; The assumed fine never lowers config 40's own part, and only sizes the top-up
     int fine_part = max(proportional_fine, assumed_fine);
@@ -1462,8 +1509,8 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
             } elseif (available > 0) & (available >= min_loan * one_gram)
                     & (available + stake_amount >= config_min_stake + fee::new_stake_confirmation) {
                 ;; The tail fill: the first bid that does not fit whole is lent what is left, if that is at
-                ;; least the minimum loan and a stake the elector takes. Its pool floor is scaled up and its
-                ;; seat fee down, so the pool keeps at least its floor rate and the borrower never pays more
+                ;; least the minimum loan and a stake the elector takes. Its pool floor is scaled down, rounded up,
+                ;; and its seat fee down, so the pool keeps at least its floor rate and the borrower never pays more
                 ;; than its bid rate. available is then 0, so a round has at most one fill. A request above
                 ;; the stake ceiling (one standing from before a cut of it) is filled the same way and not
                 ;; refunded, or decoys placed at the old ceiling would be refunded free by the cut. See
@@ -1577,7 +1624,7 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     builder pb = pack_participation(
         state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
         total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take,
-        pricing_rate, measured_weighted_lent, measured_pool_gain
+        pricing_rate, measured_weighted_lent, measured_pool_gain, reference_yield
     );
     participations~udict_set_builder(32, round_since, pb);
 }
@@ -1641,13 +1688,14 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
                 , int pricing_rate
                 , int measured_weighted_lent
                 , int measured_pool_gain
+                , int reference_yield
                 ) = unpack_participation(v);
 
                 builder pb = pack_participation(
                     participation::burning, size, sorted, requests, rejected, accepted, accrued,
                     staked, recovering, total_staked, total_recovered, current_vset_hash,
                     stake_held_for, stake_held_until, pending_take,
-                    pricing_rate, measured_weighted_lent, measured_pool_gain
+                    pricing_rate, measured_weighted_lent, measured_pool_gain, reference_yield
                 );
                 participations~udict_set_builder(32, k, pb);
 
@@ -1725,6 +1773,7 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     , int pricing_rate
     , int measured_weighted_lent
     , int measured_pool_gain
+    , int reference_yield
     ) = unpack_participation(ps);
 
     ( int total_fee, int proxy_new_stake_fee, _ ) = request_loan_fee();
@@ -1819,7 +1868,7 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     builder pb = pack_participation(
         state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
         total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take,
-        pricing_rate, measured_weighted_lent, measured_pool_gain
+        pricing_rate, measured_weighted_lent, measured_pool_gain, reference_yield
     );
     participations~udict_set_builder(32, round_since, pb);
 
@@ -1851,12 +1900,19 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     , int pricing_rate
     , int measured_weighted_lent
     , int measured_pool_gain
+    , int reference_yield
     ) = unpack_participation(ps);
     int new_vset_hash = config_param(config::current_validators).cell_hash();
     ( _, int next_round_since ) = get_vset_times(config::current_validators);
 
     throw_unless(err::vset_not_changed, new_vset_hash != current_vset_hash);
     throw_unless(err::vset_not_changeable, (state == participation::staked) | (state == participation::validating));
+    ;; The network may raise config 15's stake_held_for after distribute stored it. Holding the stake for the
+    ;; larger of the two keeps finish_participation from asking the elector before it frees the stake; a
+    ;; lowered value is ignored, since the elector holds the stake for the time in force at its election.
+    ;; Read before accept_message, so a broken config costs this external nothing.
+    ( _, _, _, int config_stake_held_for ) = get_election_config();
+    stake_held_for = max(stake_held_for, config_stake_held_for);
 
     accept_message();
 
@@ -1871,7 +1927,7 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     builder pb = pack_participation(
         state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
         total_staked, total_recovered, new_vset_hash, stake_held_for, stake_held_until, pending_take,
-        pricing_rate, measured_weighted_lent, measured_pool_gain
+        pricing_rate, measured_weighted_lent, measured_pool_gain, reference_yield
     );
     participations~udict_set_builder(32, round_since, pb);
 
@@ -1905,6 +1961,7 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     , int pricing_rate
     , int measured_weighted_lent
     , int measured_pool_gain
+    , int reference_yield
     ) = unpack_participation(ps);
 
     throw_unless(err::not_ready_to_finish_participation, state == participation::held);
@@ -1917,7 +1974,7 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     builder pb = pack_participation(
         state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
         total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take,
-        pricing_rate, measured_weighted_lent, measured_pool_gain
+        pricing_rate, measured_weighted_lent, measured_pool_gain, reference_yield
     );
     participations~udict_set_builder(32, round_since, pb);
 
@@ -1958,6 +2015,7 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     , int pricing_rate
     , int measured_weighted_lent
     , int measured_pool_gain
+    , int reference_yield
     ) = unpack_participation(ps);
 
     ( _, _, int recover_stake_fee ) = request_loan_fee();
@@ -1997,7 +2055,7 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     builder pb = pack_participation(
         state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
         total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take,
-        pricing_rate, measured_weighted_lent, measured_pool_gain
+        pricing_rate, measured_weighted_lent, measured_pool_gain, reference_yield
     );
     participations~udict_set_builder(32, round_since, pb);
 }
@@ -2028,6 +2086,208 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     emit_log(log::deficit, log);
 }
 
+;; The amounts one loan settles with, worked out from its answer and its stored request exactly as the live
+;; code always has, with the fine charge of docs/specs/2026-12-16-recovery-retry-and-governance-guards.md,
+;; Decision 9, added to the reward that the pool's take, the burn and the measured-loan test read. The caller
+;; books them: total_coins += new_coins, deficit += shortfall, and the measured adds. A fine charge of 0
+;; gives the live code's amounts, and it is 0 whenever the reward is negative, so the loss branch never sees
+;; it. Returns
+;;   ( loan_result, burn_share, seat_share, fee, new_coins, reserve_amount, shortfall
+;;   , measured_weighted_lent added, measured_pool_gain added )
+(int, int, int, int, int, int, int, int, int) loan_settlement
+    ( int incoming_ton
+    , int min_payment
+    , int borrower_reward_share
+    , int loan_amount
+    , int accrue_amount
+    , int stake_amount
+    , int request_fee
+    , int seat_fee
+    , int recover_stake_fee
+    , int governance_fee
+    , int fine_charge
+    , int floor_waived?
+    ) inline {
+    int reserve_amount = 0;
+    int burn_share = 0;
+    int seat_share = 0;
+    int fee = 0;
+    int new_coins = 0;
+    int shortfall = 0;
+    int measured_lent = 0;
+    int measured_gain = 0;
+    int reward = incoming_ton - loan_amount - accrue_amount - stake_amount - recover_stake_fee;
+    if reward >= 0 {
+        int treasury_reward_share = 65535 - borrower_reward_share;
+        ;; The fine charge is added to the reward that the pool's take, the burn base and the measured-loan test
+        ;; are worked out from, so each is what it would have been without the fine, and the borrower, whose
+        ;; return is what is left of the actual reward and the collateral, bears it. The cap stays reward +
+        ;; stake_amount, the actual coins.
+        int charged_reward = reward + fine_charge;
+        ;; Bounded by reward + stake_amount: a loan decided by the code before the share-only
+        ;; top-up has its min_payment scaled to its whole stake and can exceed the collateral
+        ;; request_loan checked. The borrower owes it all, but the pool can collect at most the
+        ;; reward and the collateral; past that stake_amount would go negative, store_coins would
+        ;; throw, and the round would never settle. The burner is paid from what is left,
+        ;; possibly nothing.
+        ;; floor_waived? is true only for an elected loan whose whole shortfall against the reference yield was
+        ;; charged (settle_parked_loans): the pool then takes its share of the charged reward, at least nine tenths
+        ;; of the floor, so the floor never keeps a loan that earned the network's yield from being measured.
+        int treasury_share = muldiv(charged_reward, treasury_reward_share, 65535);
+        ;; A waived answer still pays nine tenths of the floor, so a fined loan that sets the reference yield (a lone
+        ;; elected loan, or one operator's loans fined together) cannot hand the pool a take far below its floor.
+        int treasury_reward = min(
+            floor_waived? ? max(treasury_share, muldivc(min_payment, 9, 10)) : max(min_payment, treasury_share),
+            reward + stake_amount
+        );
+        int borrower_reward = reward - treasury_reward;
+        stake_amount += borrower_reward;
+        ;; The burner is paid out of what is left to the borrower, never out of
+        ;; treasury_reward -- the pool's take, and therefore the exchange rate, is untouched.
+        ;; The base is the borrower's contractual share of the gross reward, so bidding a
+        ;; min_payment at or above the reward cannot shrink it: that clamp only moves the
+        ;; borrower's realised take, not this. Because the base is the borrower's own reward,
+        ;; the rate is bounded by construction -- at 65535 they keep nothing but still lose
+        ;; no collateral, so there is no rate at which an unexpectedly large or small round
+        ;; can turn their position into a loss. The floor covers the one case the base
+        ;; cannot: a borrower who contracted for no reward at all.
+        if request_fee > 0 {
+            int burn_base = muldiv(charged_reward, borrower_reward_share, 65535);
+            burn_share = min(
+                stake_amount,
+                max(fee::min_burn, muldiv(burn_base, request_fee, 65535))
+            );
+            stake_amount -= burn_share;
+        }
+        ;; The seat fee comes last, after the pool's take and the burn, out of what the
+        ;; borrower would otherwise get back -- so neither of those can move because of it,
+        ;; and it is clamped to what is left, so stake_amount never goes negative. See
+        ;; docs/specs/2026-12-01-seat-fee.md.
+        seat_share = min(stake_amount, seat_fee);
+        stake_amount -= seat_share;
+        fee = muldiv(treasury_reward, governance_fee, 65535);
+        new_coins = treasury_reward - fee;
+        reserve_amount = loan_amount + accrue_amount + new_coins;
+        ;; A measured loan: only a floor-waived answer, an elected loan that earned the network's yield, says what the
+        ;; network paid. It adds its weighted lent amount to measured_weighted_lent and the pool's net gain to
+        ;; measured_pool_gain. Every other answer adds nothing: an unelected loan, an instant rejection, a loan whose
+        ;; gap passes one fine, a loan of the older code, a negative reward (the branch below) and an answer at once.
+        ;; Such a loan says nothing about the reward, and a gift to its contract, or a large share-only top-up,
+        ;; could otherwise pull the rate around cheaply. A waived loan's take must also pass the confirmation fee
+        ;; bound, which keeps a loan that came back with only the unspent gas of its request out.
+        if floor_waived? & (treasury_reward > fee::new_stake_confirmation) {
+            measured_lent = muldiv(loan_amount + accrue_amount, treasury_reward_share, 65535);
+            measured_gain = new_coins;
+        }
+    } else {
+        ;; when reward is negative, punish the borrower first
+        int compensation = min(stake_amount, - reward);
+        ;; Whatever the collateral could not absorb is pool money that is not coming back:
+        ;; loan_amount + accrue_amount left the balance in process_loan_requests but was never
+        ;; taken out of total_coins, so without the deficit counter the gap would be recorded nowhere
+        ;; at all. total_coins is left alone on purpose -- the exchange rate only ever goes up,
+        ;; and the governor tops the treasury back up and clears the counter by hand. The
+        ;; balance itself is already short, which get_surplus reports as a negative number, so
+        ;; nothing that reserves against the balance needs this counter as well.
+        ;; compensation == min(stake_amount, - reward) with stake_amount >= 0 and - reward > 0
+        ;; here, so this is max(0, - reward - stake_amount): never negative, which is what lets
+        ;; deficit stay an unsigned store_coins.
+        shortfall = - reward - compensation;
+        stake_amount -= compensation;
+        ;; then try to take at most min_payment
+        int treasury_reward = min(stake_amount, min_payment);
+        stake_amount -= treasury_reward;
+        ;; reward is negative here, so the contractual base is zero and only the floor
+        ;; applies -- clamped to whatever collateral survived the punishment and the pool's
+        ;; min_payment, which are both paid first.
+        if request_fee > 0 {
+            burn_share = min(stake_amount, fee::min_burn);
+            stake_amount -= burn_share;
+        }
+        ;; last again, after punishment, the pool's take and the burn floor; charged on every
+        ;; staked loan, an elector-rejected stake included (see the spec's Decisions taken)
+        seat_share = min(stake_amount, seat_fee);
+        stake_amount -= seat_share;
+        fee = muldiv(treasury_reward, governance_fee, 65535);
+        new_coins = treasury_reward - fee;
+        ;; leave recover_stake_fee unreserved, exactly as the branch above does by reserving
+        ;; loan_amount + accrue_amount + new_coins. It is what pays the settling transaction's gas and
+        ;; sends. Reserving it left only fee to cover them, so with a governance_fee of 0 -- its value on
+        ;; mainnet -- the live code's loan_result could not afford its own stake_amount, send::ignore_errors
+        ;; dropped it, and take_profit's send::unreserved_balance handed the borrower's collateral to
+        ;; the governor. Clamp at zero: when the loss ate the whole collateral, stake_amount
+        ;; and fee are both 0 and this is incoming_ton - recover_stake_fee, which goes negative
+        ;; if the elector returned less than the recovery cost. raw_reserve would then throw,
+        ;; and recover_stake_result is non-bounceable, so nothing would retry: the round would
+        ;; sit in recovering forever and owes_reward? would block every later round's bills.
+        ;; burn_share is subtracted alongside stake_amount: it has already left stake_amount
+        ;; above, and reserving it would keep it in the treasury instead of sending it on to
+        ;; the burner, with nothing recording that it was owed.
+        reserve_amount = max(
+            0, incoming_ton - stake_amount - burn_share - seat_share - fee - recover_stake_fee
+        );
+    }
+    return (
+        stake_amount, burn_share, seat_share, fee, new_coins, reserve_amount, shortfall, measured_lent,
+        measured_gain
+    );
+}
+
+;; The sends of one settled loan: its loan_result, the burn and the seat fee, each when above 0.
+;;   - loan_result with send::ignore_errors, its forward fee out of the amount, as it always was.
+;;   - The burn must be sent, not reserved, and ignore_errors is not optional: the settling message is
+;;     non-bounceable, and a throw here would strand the round in recovering forever, blocking every later
+;;     round's bills through owes_reward?.
+;;   - The seat fee after loan_result and the burn, so a short balance drops this send first. ignore_errors
+;;     for the reason the burn has it. The recipient is checked against addr_none by comparison only --
+;;     never parse_std_addr, which throws in the compute phase and would strand the round -- and
+;;     set_seat_rate (set_seat_fee before it) has already refused anything but a basechain address that is
+;;     not this treasury. Its forward fee comes out of the treasury's balance: Hipo pays to deliver its own
+;;     fee, and neither reward nor recover_stake_fee moves.
+() send_loan_settlement
+    ( int query_id
+    , builder borrower
+    , int loan_result
+    , int burn_share
+    , int seat_share
+    , slice seat_fee_recipient
+    ) impure inline {
+    if loan_result > 0 {
+        builder result = begin_cell()
+            .store_uint(op::loan_result, 32)
+            .store_uint(query_id, 64);
+        send_msg(false, borrower, null(), result, loan_result, send::ignore_errors);
+    }
+    if burn_share > 0 {
+        builder burn = begin_cell()
+            .store_uint(op::take_borrower_fee, 32)
+            .store_uint(query_id, 64);
+        send_msg(
+            false, create_address(burner::wc, burner::addr), null(), burn, burn_share,
+            send::pay_gas_separately + send::ignore_errors
+        );
+    }
+    if (seat_share > 0) & (~ addr_none?(seat_fee_recipient)) {
+        builder seat = begin_cell()
+            .store_uint(op::take_seat_fee, 32)
+            .store_uint(query_id, 64);
+        send_msg(
+            false, seat_fee_recipient.to_builder(), null(), seat, seat_share,
+            send::pay_gas_separately + send::ignore_errors
+        );
+    }
+}
+
+;; The first message of a round's batch settlement, or a restart of it: from the lowest address.
+() send_settle_parked_loans(int query_id, int round_since) impure inline {
+    builder settle = begin_cell()
+        .store_uint(op::settle_parked_loans, 32)
+        .store_uint(query_id, 64)
+        .store_uint(round_since, 32)
+        .store_uint(0, 256); ;; cursor
+    send_msg(false, my_address().to_builder(), null(), settle, max_gas_fee(), send::pay_gas_separately);
+}
+
 () recover_stake_result(slice src, slice s) impure inline {
     unpack_extension();
 
@@ -2035,6 +2295,11 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     int ok? = s~load_int(1);
     slice borrower = s~load_msg_addr();
     int round_since = s~load_uint(32);
+    ;; What the elector paid out of the loan's credit, appended by the loan code of
+    ;; docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 11. Read while bits remain: an
+    ;; answer from a loan of the older code ends at round_since and reads as none, which settles with no fine
+    ;; charge.
+    int elector_value = s.slice_bits() ? s~load_coins() : 0;
     s.end_parse();
 
     ;; governance_fee is taken below, out of the pool's part of the reward
@@ -2046,281 +2311,432 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
 
     throw_unless(err::access_denied, (src_wc == chain::main) & (src_addr == loan_addr));
 
-    int reserve_amount = 0;
-    int stake_amount = 0;
-    ;; declared out here with stake_amount because both are read by the sends after this block
-    int burn_share = 0;
-    ;; the seat fee actually charged, min(collateral left, the request's seat_fee); read by its send
-    int seat_share = 0;
-    int settled? = false;
     ( _, int borrower_addr ) = parse_std_addr(borrower);
     ( slice ps, int f? ) = participations.udict_get?(32, round_since);
-    if f? {
-        ( int state
-        , int size
-        , cell sorted
-        , cell requests
-        , cell rejected
-        , cell accepted
-        , cell accrued
-        , cell staked
-        , cell recovering
-        , int total_staked
-        , int total_recovered
-        , int current_vset_hash
-        , int stake_held_for
-        , int stake_held_until
-        , int pending_take
-        , int pricing_rate
-        , int measured_weighted_lent
-        , int measured_pool_gain
-        ) = unpack_participation(ps);
-
-        ( slice request, int e? ) = recovering~udict_delete_get?(256, borrower_addr);
-        ifnot e? {
-            ;; for the case that the elector rejects new stake instantly
-            ( request, e? ) = staked~udict_delete_get?(256, borrower_addr);
-        }
-        if e? {
-            settled? = true;
-            size -= 1;
-            ( int min_payment
-            , int borrower_reward_share
-            , int loan_amount
-            , int accrue_amount
-            , stake_amount
-            , int request_fee
-            , _
-            , int seat_fee
-            , _
-            ) = unpack_request(request);
-            ;; This loan's pending take leaves the round's, whatever the loan pays: what it does pay is
-            ;; booked into total_coins below. The same pending take decide added, from the same stored request and
-            ;; the round's pricing_rate. Clamped, so a record that never counted the loan cannot drive it
-            ;; negative.
-            pending_take -= min(
-                pending_take,
-                loan_pending_take(pricing_rate, min_payment, loan_amount + accrue_amount, borrower_reward_share)
-            );
-
-            int fee = 0;
-            int new_coins = 0;
-            int shortfall = 0;
-            int incoming_ton = get_incoming_value().pair_first();
-            ( int total_fee, _, int recover_stake_fee ) = request_loan_fee();
-            ;; this request's chain ends here: the last draw on its prepaid fee has been made
-            total_request_fees -= min(total_request_fees, total_fee);
-            int reward = incoming_ton - loan_amount - accrue_amount - stake_amount - recover_stake_fee;
-            if reward >= 0 {
-                int treasury_reward_share = 65535 - borrower_reward_share;
-                ;; Bounded by reward + stake_amount: a loan decided by the code before the share-only
-                ;; top-up has its min_payment scaled to its whole stake and can exceed the collateral
-                ;; request_loan checked. The borrower owes it all, but the pool can collect at most the
-                ;; reward and the collateral; past that stake_amount would go negative, store_coins would
-                ;; throw, and the round would never settle. The burner is paid from what is left,
-                ;; possibly nothing.
-                int treasury_reward = min(
-                    max(min_payment, muldiv(reward, treasury_reward_share, 65535)),
-                    reward + stake_amount
-                );
-                int borrower_reward = reward - treasury_reward;
-                stake_amount += borrower_reward;
-                ;; The burner is paid out of what is left to the borrower, never out of
-                ;; treasury_reward -- the pool's take, and therefore the exchange rate, is untouched.
-                ;; The base is the borrower's contractual share of the gross reward, so bidding a
-                ;; min_payment at or above the reward cannot shrink it: that clamp only moves the
-                ;; borrower's realised take, not this. Because the base is the borrower's own reward,
-                ;; the rate is bounded by construction -- at 65535 they keep nothing but still lose
-                ;; no collateral, so there is no rate at which an unexpectedly large or small round
-                ;; can turn their position into a loss. The floor covers the one case the base
-                ;; cannot: a borrower who contracted for no reward at all.
-                if request_fee > 0 {
-                    int burn_base = muldiv(reward, borrower_reward_share, 65535);
-                    burn_share = min(
-                        stake_amount,
-                        max(fee::min_burn, muldiv(burn_base, request_fee, 65535))
-                    );
-                    stake_amount -= burn_share;
-                }
-                ;; The seat fee comes last, after the pool's take and the burn, out of what the
-                ;; borrower would otherwise get back -- so neither of those can move because of it,
-                ;; and it is clamped to what is left, so stake_amount never goes negative. It is not
-                ;; reserved below and leaves in take_seat_fee. See docs/specs/2026-12-01-seat-fee.md.
-                seat_share = min(stake_amount, seat_fee);
-                stake_amount -= seat_share;
-                fee = muldiv(treasury_reward, governance_fee, 65535);
-                new_coins = treasury_reward - fee;
-                total_coins += new_coins;
-                reserve_amount = loan_amount + accrue_amount + new_coins;
-                total_recovered += reserve_amount;
-                ;; A measured loan: the pool's take came from its share of the reward, not from the floor, so it says
-                ;; what the network paid. It adds its weighted lent amount to measured_weighted_lent and the pool's net
-                ;; gain to measured_pool_gain. A loan that paid only the floor, was rejected or unelected, or was
-                ;; punished past its reward (the branch below) adds nothing: it says nothing about the reward, and could
-                ;; otherwise pull the rate down cheaply with a large share-only top-up. An unelected loan comes back
-                ;; with the unspent stake-path gas of its request fee, a small positive reward under the request fee
-                ;; (0.725 GRAM at today's network prices), so the share must also pass 1 GRAM: with a pool floor near 0
-                ;; it would pass min_payment alone. Should network prices rise past 1.4 times today's, raise this bound
-                ;; with them. The share here is muldiv's, the same one treasury_reward compared with min_payment.
-                if muldiv(reward, treasury_reward_share, 65535) > max(min_payment, fee::new_stake_confirmation) {
-                    measured_weighted_lent += muldiv(loan_amount + accrue_amount, treasury_reward_share, 65535);
-                    measured_pool_gain += new_coins;
-                }
-            } else {
-                ;; when reward is negative, punish the borrower first
-                int compensation = min(stake_amount, - reward);
-                ;; Whatever the collateral could not absorb is pool money that is not coming back:
-                ;; loan_amount + accrue_amount left the balance in process_loan_requests but was never
-                ;; taken out of total_coins, so without this counter the gap would be recorded nowhere
-                ;; at all. total_coins is left alone on purpose -- the exchange rate only ever goes up,
-                ;; and the governor tops the treasury back up and clears the counter by hand. The
-                ;; balance itself is already short, which get_surplus reports as a negative number, so
-                ;; nothing that reserves against the balance needs this counter as well.
-                ;; compensation == min(stake_amount, - reward) with stake_amount >= 0 and - reward > 0
-                ;; here, so this is max(0, - reward - stake_amount): never negative, which is what lets
-                ;; deficit stay an unsigned store_coins.
-                shortfall = - reward - compensation;
-                deficit += shortfall;
-                stake_amount -= compensation;
-                ;; then try to take at most min_payment
-                int treasury_reward = min(stake_amount, min_payment);
-                stake_amount -= treasury_reward;
-                ;; reward is negative here, so the contractual base is zero and only the floor
-                ;; applies -- clamped to whatever collateral survived the punishment and the pool's
-                ;; min_payment, which are both paid first.
-                if request_fee > 0 {
-                    burn_share = min(stake_amount, fee::min_burn);
-                    stake_amount -= burn_share;
-                }
-                ;; last again, after punishment, the pool's take and the burn floor; charged on every
-                ;; staked loan, an elector-rejected stake included (see the spec's Decisions taken)
-                seat_share = min(stake_amount, seat_fee);
-                stake_amount -= seat_share;
-                fee = muldiv(treasury_reward, governance_fee, 65535);
-                new_coins = treasury_reward - fee;
-                total_coins += new_coins;
-                ;; leave recover_stake_fee unreserved, exactly as the branch above does by reserving
-                ;; loan_amount + accrue_amount + new_coins. It is what pays this transaction's gas and
-                ;; the two sends below, and whatever survives is the governor's. Reserving it left only
-                ;; fee to cover them, so with a governance_fee of 0 -- its value on mainnet -- the
-                ;; loan_result below could not afford its own stake_amount, send::ignore_errors dropped
-                ;; it, and take_profit's send::unreserved_balance handed the borrower's collateral to
-                ;; the governor. Clamp at zero: when the loss ate the whole collateral, stake_amount
-                ;; and fee are both 0 and this is incoming_ton - recover_stake_fee, which goes negative
-                ;; if the elector returned less than the recovery cost. raw_reserve would then throw,
-                ;; and recover_stake_result is non-bounceable, so nothing would retry: the round would
-                ;; sit in recovering forever and owes_reward? would block every later round's bills.
-                ;; burn_share is subtracted alongside stake_amount: it has already left stake_amount
-                ;; above, and reserving it would keep it in the treasury instead of sending it on to
-                ;; the burner, with nothing recording that it was owed.
-                reserve_amount = max(
-                    0, incoming_ton - stake_amount - burn_share - seat_share - fee - recover_stake_fee
-                );
-                total_recovered += reserve_amount;
-            }
-
-            log_repayment(
-                round_since, incoming_ton, loan_amount, accrue_amount, new_coins, fee, stake_amount,
-                burn_share, borrower
-            );
-
-            if shortfall {
-                log_deficit(
-                    round_since, loan_amount, accrue_amount, incoming_ton, shortfall, deficit, borrower
-                );
-            }
-
-            if rejected.dict_empty?() & accrued.dict_empty?() & staked.dict_empty?() & recovering.dict_empty?() {
-                ;; The rate window is not measured here. Settlement is not ordered, so a snapshot
-                ;; taken at this point pairs a delta with an interval that belongs to a different
-                ;; event; burn_ready_participations takes it at release instead, where the barrier
-                ;; makes the pairing exact. Nothing in this branch touches the extension any more,
-                ;; which is why this function no longer packs it.
-                ;;
-                ;; This round has settled, but an older round may still add its reward to total_coins,
-                ;; for example when the elector rejects this round's stake instantly and it finishes
-                ;; ahead of an older round that is still validating. Burning the bills now would burn
-                ;; this round's bills at a rate that excludes that reward. Hold the bills instead;
-                ;; burn_ready_participations below burns every settled round in round_since order,
-                ;; once no older round owes a reward.
-                state = participation::ready_to_burn;
-                ;; the settled round's measured rate, when it had measured loans
-                if measured_weighted_lent > 0 {
-                    settle_measured_rates(measured_weighted_lent, measured_pool_gain);
-                }
-            }
-
-            builder pb = pack_participation(
-                state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
-                total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take,
-                pricing_rate, measured_weighted_lent, measured_pool_gain
-            );
-            participations~udict_set_builder(32, round_since, pb);
-
-            ;; must run after the participation above is stored, so that this round is considered too
-            burn_ready_participations(query_id);
-        }
-    }
-
-    ifnot settled? {
-        ;; Either the round is gone from participations or this borrower has no entry left in it, so
-        ;; nothing here can attribute the incoming coins to a loan. Keep every one of them: falling
-        ;; through would raw_reserve only the pre-message balance and hand the whole amount --
-        ;; principal, accrued, collateral and reward -- to the governor as take_profit, leaving
-        ;; total_coins counting coins the treasury no longer holds. Nothing above this point mutates
-        ;; global state on that path, so stopping here is a clean no-op; the balance simply rises
-        ;; with no matching log_repayment, which is what makes the anomaly visible.
+    ifnot f? {
+        ;; The round is gone from participations, so nothing here can attribute the incoming coins to a loan.
+        ;; Keep them, as for an unattributed answer below.
         throw(0);
     }
+    ( int state
+    , int size
+    , cell sorted
+    , cell requests
+    , cell rejected
+    , cell accepted
+    , cell accrued
+    , cell staked
+    , cell recovering
+    , int total_staked
+    , int total_recovered
+    , int current_vset_hash
+    , int stake_held_for
+    , int stake_held_until
+    , int pending_take
+    , int pricing_rate
+    , int measured_weighted_lent
+    , int measured_pool_gain
+    , int reference_yield
+    ) = unpack_participation(ps);
+    ;; A second answer for a borrower whose answer is already parked books nothing and keeps its coins, as an
+    ;; unattributed answer does below: the parked one settles in the batch.
+    ( _, int parked? ) = accrued.udict_get?(256, borrower_addr);
+    ( slice request, int recovering? ) = recovering.udict_get?(256, borrower_addr);
+    int staked? = false;
+    ifnot recovering? {
+        ;; for the case that the elector rejects new stake instantly
+        ( request, staked? ) = staked.udict_get?(256, borrower_addr);
+    }
+    if parked? | (~ (recovering? | staked?)) {
+        ;; Either this borrower has no entry left in the round, or its answer is already parked, so nothing
+        ;; here can attribute the incoming coins to a loan. Keep every one of them: falling through would hand
+        ;; the whole amount -- principal, accrued, collateral and reward -- to the governor as take_profit,
+        ;; leaving total_coins counting coins the treasury no longer holds. Nothing above this point mutates
+        ;; global state, so stopping here is a clean no-op; the balance simply rises with no matching
+        ;; log_repayment, which is what makes the anomaly visible.
+        throw(0);
+    }
+    recovering~udict_delete?(256, borrower_addr);
+    staked~udict_delete?(256, borrower_addr);
+
+    int incoming_ton = get_incoming_value().pair_first();
+    ( int min_payment
+    , int borrower_reward_share
+    , int loan_amount
+    , int accrue_amount
+    , int stake_amount
+    , int request_fee
+    , _
+    , int seat_fee
+    , _
+    ) = unpack_request(request);
+    ( int total_fee, _, int recover_stake_fee ) = request_loan_fee();
+
+    ;; A no-credit answer: the elector had nothing to give yet (recover_stake_error, or a bounced
+    ;; recover_stake), so the answer carries less than the loan's principal. The stake is still frozen
+    ;; in the elector, so nothing is booked: the request goes back to staked, where retry_recover_stakes
+    ;; or settle_lost_loans asks for it again, and the round stays recovering. An instant rejection of
+    ;; the stake also has ok? false, but it carries the whole stake back, so it settles below as
+    ;; before. In a round the governor gave up, a no-credit answer settles as a loss below.
+    ;; The incoming value is the loan's whole balance (the elector's 1 GRAM new_stake confirmation and
+    ;; the rest of the stake-path gas), which a first-time recovery counts in the borrower's reward. All of
+    ;; it goes back to the loan as a plain top_up, less its forward fee, and the next answer carries it
+    ;; again; nothing is sent when nothing is left. The treasury keeps none of it. The first attempt's
+    ;; recover_stake_fee came from the request's prepaid fee and is taken back by the one recover_stake_fee
+    ;; that settlement subtracts from the reward, and every retry_recover_stakes pays for its own sends
+    ;; (retry_recover_stakes_fee), so a put-back costs the treasury nothing and a retry cannot drain
+    ;; surplus. Keeping part of the value would also empty the loan's balance after a few put-backs: with
+    ;; nothing to pay storage, the loan's debt grows until the account freezes (about 0.1 GRAM, some days
+    ;; for a loan of the 2026-12 code), the next proxy_recover_stake bounces, and the loan is left in
+    ;; recovering, where nothing resends to it, holding the round's batch. The round is stored and the
+    ;; handler returns, so recv_internal saves it: throw(0) would skip save_data and leave the request in
+    ;; recovering, where no retry reaches it, and falling through to take_profit would hand the value to
+    ;; the governor. See docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 1.
+    if (~ ok?) & (incoming_ton < loan_amount + accrue_amount)
+            & (stake_held_until != stake_held_until::given_up) {
+        staked~udict_set(256, borrower_addr, request);
+        builder pb = pack_participation(
+            state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
+            total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take,
+            pricing_rate, measured_weighted_lent, measured_pool_gain, reference_yield
+        );
+        participations~udict_set_builder(32, round_since, pb);
+
+        if incoming_ton > 0 {
+            builder top_up = begin_cell()
+                .store_uint(op::top_up, 32)
+                .store_uint(query_id, 64);
+            send_msg(false, src.to_builder(), null(), top_up, incoming_ton, send::ignore_errors);
+        }
+        return ();
+    }
+
+    size -= 1;
+    ;; this request's chain ends here: the last draw on its prepaid fee has been made
+    total_request_fees -= min(total_request_fees, total_fee);
+
+    if state == participation::recovering {
+        ;; Park the answer: record it and pay nothing yet. The round's loans settle together, once no answer
+        ;; is outstanding, so that each can be compared with the others to find a fine (Decision 8 of the spec
+        ;; named above). The round's state is tested, not the dictionary the request was in: a loan put back
+        ;; and then pulled by hand answers from staked. The request goes (back) to recovering, where getters
+        ;; and readers still show the loan, and the answer goes in accrued, which decide always leaves empty
+        ;; and no reader parses: the incoming value and the elector value.
+        ;;
+        ;; The principal part of the answer, min(incoming, principal), is reserved in total_recovered and the
+        ;; rest, collateral and reward, in total_borrowers_stake, so none of it is lent out or shown as
+        ;; surplus while it waits. It depends only on stored values, so the batch takes off the same amount
+        ;; even if the network's prices changed meanwhile. pending_take is not touched here: it leaves in the
+        ;; batch, in the transaction that adds the loan's new_coins to total_coins, so that a deposit made
+        ;; while answers are parked mints at the pool value the live code would give it.
+        recovering~udict_set(256, borrower_addr, request);
+        int returned = min(incoming_ton, loan_amount + accrue_amount);
+        total_recovered += returned;
+        total_borrowers_stake += incoming_ton - returned;
+        accrued~udict_set_builder(
+            256, borrower_addr, begin_cell().store_coins(incoming_ton).store_coins(elector_value)
+        );
+        ;; The round's reference yield, kept as a running maximum: the best elector reward per GRAM of stake
+        ;; among its elected loans. An elected loan only: a loan of the older code reports no elector value and
+        ;; never counts, and a loan given up as a loss parks with a negative reward.
+        int stake_base = loan_amount + accrue_amount + stake_amount;
+        int elector_reward = elector_value - stake_base;
+        if elector_reward > fee::new_stake_confirmation {
+            reference_yield = max(reference_yield, muldiv(elector_reward, one_gram, stake_base));
+        }
+        builder pb = pack_participation(
+            state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
+            total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take,
+            pricing_rate, measured_weighted_lent, measured_pool_gain, reference_yield
+        );
+        participations~udict_set_builder(32, round_since, pb);
+
+        ;; The last outstanding answer starts the batch. A loan put back sits in staked and holds it until it is
+        ;; retried or given up. Its gas comes from the treasury's balance, which the leftover of each loan's
+        ;; recover_stake_fee has raised.
+        if staked.dict_empty?() & (size == 0) {
+            send_settle_parked_loans(query_id, round_since);
+        }
+        return ();
+    }
+
+    ;; An answer while the round is staked, validating or distributing (the elector's instant rejection) or
+    ;; held (a governor pull with send_message_to_loan) settles at once, as the live code does, with
+    ;; no fine charge.
+    ;; This loan's pending take leaves the round's, whatever the loan pays: what it does pay is
+    ;; booked into total_coins below. The same pending take decide added, from the same stored request and
+    ;; the round's pricing_rate. Clamped, so a record that never counted the loan cannot drive it
+    ;; negative.
+    pending_take -= min(
+        pending_take,
+        loan_pending_take(pricing_rate, min_payment, loan_amount + accrue_amount, borrower_reward_share)
+    );
+    ( int loan_result
+    , int burn_share
+    , int seat_share
+    , int fee
+    , int new_coins
+    , int reserve_amount
+    , int shortfall
+    , int measured_lent
+    , int measured_gain
+    ) = loan_settlement(
+        incoming_ton, min_payment, borrower_reward_share, loan_amount, accrue_amount, stake_amount, request_fee,
+        seat_fee, recover_stake_fee, governance_fee, 0, false
+    );
+    total_coins += new_coins;
+    deficit += shortfall;
+    total_recovered += reserve_amount;
+    measured_weighted_lent += measured_lent;
+    measured_pool_gain += measured_gain;
+
+    log_repayment(
+        round_since, incoming_ton, loan_amount, accrue_amount, new_coins, fee, loan_result,
+        burn_share, borrower
+    );
+
+    if shortfall {
+        log_deficit(
+            round_since, loan_amount, accrue_amount, incoming_ton, shortfall, deficit, borrower
+        );
+    }
+
+    if rejected.dict_empty?() & accrued.dict_empty?() & staked.dict_empty?() & recovering.dict_empty?() {
+        ;; The rate window is not measured here. Settlement is not ordered, so a snapshot
+        ;; taken at this point pairs a delta with an interval that belongs to a different
+        ;; event; burn_ready_participations takes it at release instead, where the barrier
+        ;; makes the pairing exact.
+        ;;
+        ;; This round has settled, but an older round may still add its reward to total_coins,
+        ;; for example when the elector rejects this round's stake instantly and it finishes
+        ;; ahead of an older round that is still validating. Burning the bills now would burn
+        ;; this round's bills at a rate that excludes that reward. Hold the bills instead;
+        ;; burn_ready_participations below burns every settled round in round_since order,
+        ;; once no older round owes a reward.
+        state = participation::ready_to_burn;
+        ;; the settled round's measured rate, when it had measured loans
+        if measured_weighted_lent > 0 {
+            settle_measured_rates(measured_weighted_lent, measured_pool_gain);
+        }
+    }
+
+    builder pb = pack_participation(
+        state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
+        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take,
+        pricing_rate, measured_weighted_lent, measured_pool_gain, reference_yield
+    );
+    participations~udict_set_builder(32, round_since, pb);
+
+    ;; must run after the participation above is stored, so that this round is considered too
+    burn_ready_participations(query_id);
 
     raw_reserve(reserve_amount, reserve::add_original_balance + reserve::at_most);
 
-    if stake_amount > 0 {
-        builder result = begin_cell()
-            .store_uint(op::loan_result, 32)
-            .store_uint(query_id, 64);
-        send_msg(false, borrower.to_builder(), null(), result, stake_amount, send::ignore_errors);
-    }
+    send_loan_settlement(query_id, borrower.to_builder(), loan_result, burn_share, seat_share, seat_fee_recipient);
 
-    ;; Must be sent, not reserved: take_profit below sweeps the unreserved balance to the governor,
-    ;; so anything left implicit would go there instead. ignore_errors is not optional either --
-    ;; recover_stake_result is non-bounceable, and a throw here would strand the round in recovering
-    ;; forever, blocking every later round's bills through owes_reward?.
-    if burn_share > 0 {
-        builder burn = begin_cell()
-            .store_uint(op::take_borrower_fee, 32)
-            .store_uint(query_id, 64);
-        send_msg(
-            false, create_address(burner::wc, burner::addr), null(), burn, burn_share,
-            send::pay_gas_separately + send::ignore_errors
-        );
-    }
-
-    ;; The seat fee, after loan_result and the burn so a short balance drops this send first, and before
-    ;; take_profit so its value reaches the governor there whenever this send fails or is skipped.
-    ;; ignore_errors for the reason the burn has it. The recipient is checked against addr_none by
-    ;; comparison only -- never parse_std_addr, which throws in the compute phase and would strand the
-    ;; round -- and set_seat_rate (set_seat_fee before it) has already refused anything but a basechain
-    ;; address that is not this treasury. Its forward fee comes out of the unreserved balance, i.e. out
-    ;; of take_profit: Hipo pays to deliver its own fee, and neither reward nor recover_stake_fee moves.
-    if (seat_share > 0) & (~ addr_none?(seat_fee_recipient)) {
-        builder seat = begin_cell()
-            .store_uint(op::take_seat_fee, 32)
-            .store_uint(query_id, 64);
-        send_msg(
-            false, seat_fee_recipient.to_builder(), null(), seat, seat_share,
-            send::pay_gas_separately + send::ignore_errors
-        );
-    }
-
+    ;; Last, so the seat fee's value reaches the governor here whenever its send fails or is skipped.
     builder profit = begin_cell()
         .store_uint(op::take_profit, 32)
         .store_uint(query_id, 64);
     send_msg(false, governor.to_builder(), null(), profit, 0, send::unreserved_balance + send::ignore_errors);
+}
 
-    ;; No pack_extension: this handler's only extension write was the rate pair, which now lives in
-    ;; burn_ready_participations and is packed there. Packing again would be a wasted rebuild of the
-    ;; cell on the settlement path.
+;; Whether a round's parked answers may be settled: the round is recovering, no answer is outstanding (staked
+;; is empty and size is 0) and some answer is parked. settle_parked_loans and retry_settle_parked both refuse
+;; otherwise, so a stray or second chain message does nothing once the round is done.
+int parked_batch_ready?(int state, int size, cell accrued, cell staked) inline {
+    return (state == participation::recovering) & (size == 0) & staked.dict_empty?() & (~ accrued.dict_empty?());
+}
+
+;; The highest address a cursor walks to. A cursor is the next address to look at, inclusive. The step past a key is
+;; guarded by a comparison, because key + 1 would overflow 257 bits at the highest key.
+const int address::max = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff;
+
+;; The batch settlement of a round's parked answers (docs/specs/2026-12-16-recovery-retry-and-governance-
+;; guards.md, Decisions 8 and 9), a self-message chain with no phases. The reference yield, the highest elector
+;; reward per GRAM of stake among the round's elected loans, was gathered as the answers parked and is read from
+;; the participation record, so there is no scan. Each message settles the parked loans in address order with a
+;; forward cursor while gas and the action count allow, and passes the cursor on. A restart (retry_settle_parked)
+;; starts from the lowest address and finds the same stored yield, so it charges the same fines.
+;; Each settled loan leaves accrued and recovering in the message that books it, releases its pending take
+;; in the same transaction as its new_coins enter total_coins, and returns its parked reserve. Each message
+;; ends with one take_profit carrying the governance fees of the loans it settled, plus their seat fees when no
+;; seat fee recipient is set, when above 0, and no sweep of the unreserved balance: the leftover of each
+;; recover_stake_fee stays as surplus. After the last loan the settled check, settle_measured_rates and
+;; burn_ready_participations run, as for the live code's last recovery.
+() settle_parked_loans(slice src, slice s) impure inline {
+    ;; burn_ready_participations reads collection_codes and bill_codes, and take_profit the governor
+    unpack_extension();
+
+    int query_id = s~load_uint(64);
+    int round_since = s~load_uint(32);
+    int cursor = s~load_uint(256);
+    s.end_parse();
+
+    throw_unless(err::access_denied, equal_slice_bits(src, my_address()));
+
+    ( slice ps, int f? ) = participations.udict_get?(32, round_since);
+    throw_unless(err::unable_to_participate, f?);
+    ( int state
+    , int size
+    , cell sorted
+    , cell requests
+    , cell rejected
+    , cell accepted
+    , cell accrued
+    , cell staked
+    , cell recovering
+    , int total_staked
+    , int total_recovered
+    , int current_vset_hash
+    , int stake_held_for
+    , int stake_held_until
+    , int pending_take
+    , int pricing_rate
+    , int measured_weighted_lent
+    , int measured_pool_gain
+    , int reference_yield
+    ) = unpack_participation(ps);
+    throw_unless(err::unable_to_participate, parked_batch_ready?(state, size, accrued, staked));
+
+    int soft_gas_limit = muldiv(gas_limit, 8, 10);
+
+    int remain = 255 - 1 - 8; ;; keep one for take_profit and eight for the continuation or the burn_all sends
+    int fees = 0;
+    ( int governance_fee, _, _, _, _, _, slice seat_fee_recipient, _, _, _, _, _ ) = unpack_loan_config();
+    ( _, _, int recover_stake_fee ) = request_loan_fee();
+    ( int flat_fine, int fine_part ) = punishment_params();
+    ;; five actions per loan: loan_result, the burn, the seat fee, log_repayment and log_deficit
+    while (remain >= 5) & (gas_consumed() < soft_gas_limit) & (~ accrued.dict_empty?()) {
+        ( int key, slice parked, int found? ) = accrued.udict_get_nexteq?(256, cursor);
+        ifnot found? {
+            ;; nothing at or after the cursor: no answer parks while the batch runs, so this is only a safety
+            ;; net that keeps a chain from spinning. Start again from the lowest address.
+            ( key, parked, found? ) = accrued.udict_get_min?(256);
+            throw_unless(err::unable_to_participate, found?);
+        }
+        cursor = key == address::max ? address::max : key + 1;
+        remain -= 5;
+        accrued~udict_delete?(256, key);
+        ( slice request, _ ) = recovering~udict_delete_get?(256, key);
+        int incoming_ton = parked~load_coins();
+        int elector_value = parked~load_coins();
+        ( int min_payment
+        , int borrower_reward_share
+        , int loan_amount
+        , int accrue_amount
+        , int stake_amount
+        , int request_fee
+        , _
+        , int seat_fee
+        , _
+        ) = unpack_request(request);
+        int stake_base = loan_amount + accrue_amount + stake_amount;
+
+        ;; The fine charge (Decision 9): what the loan's elector reward fell short of the reference yield on
+        ;; its stake, when that gap passes the tolerance of 2 GRAM plus 1 per million of stake, capped at one
+        ;; fine (config 40 on this stake, now). Only for an elected loan with a reward that is not negative:
+        ;; an unelected loan, a loan of the older code, a negative reward and a no-credit loss settle as the
+        ;; live code settles them. The reference loan's own gap is 0.
+        ;; The pool's floor is waived for a fully charged answer: the loan was elected, its reward is not negative
+        ;; and its gap is within what the fine charge covers (the tolerance, or one fine), so the fine charge
+        ;; already made up the whole shortfall against the reference yield. Any other answer pays the floor.
+        int fine_charge = 0;
+        int floor_waived? = false;
+        int elector_reward = elector_value - stake_base;
+        int reward = incoming_ton - stake_base - recover_stake_fee;
+        if (reward >= 0) & (elector_reward > fee::new_stake_confirmation) {
+            int gap = muldiv(reference_yield, stake_base, one_gram) - elector_reward;
+            int tolerance = 2 * one_gram + stake_base / 1000000;
+            int one_fine = fine_for_stake(stake_base, flat_fine, fine_part);
+            if gap > tolerance {
+                fine_charge = min(gap, one_fine);
+            }
+            floor_waived? = (gap <= tolerance) | (gap <= one_fine);
+        }
+
+        pending_take -= min(
+            pending_take,
+            loan_pending_take(pricing_rate, min_payment, loan_amount + accrue_amount, borrower_reward_share)
+        );
+        ( int loan_result
+        , int burn_share
+        , int seat_share
+        , int fee
+        , int new_coins
+        , int reserve_amount
+        , int shortfall
+        , int measured_lent
+        , int measured_gain
+        ) = loan_settlement(
+            incoming_ton, min_payment, borrower_reward_share, loan_amount, accrue_amount, stake_amount,
+            request_fee, seat_fee, recover_stake_fee, governance_fee, fine_charge, floor_waived?
+        );
+        total_coins += new_coins;
+        deficit += shortfall;
+        measured_weighted_lent += measured_lent;
+        measured_pool_gain += measured_gain;
+        ;; The parked reserve gives way to the live code's: signed, negative when the loss branch reserves
+        ;; less than the principal parked.
+        int returned = min(incoming_ton, loan_amount + accrue_amount);
+        total_recovered += reserve_amount - returned;
+        total_borrowers_stake -= incoming_ton - returned;
+        fees += fee;
+        ;; With no recipient set the seat fee is not sent on, and the live code's take_profit sweeps it to the
+        ;; governor; here it joins the one take_profit that ends the message (Decision 8).
+        if (seat_share > 0) & addr_none?(seat_fee_recipient) {
+            fees += seat_share;
+        }
+
+        builder borrower_builder = create_address(chain::base, key);
+        slice borrower = borrower_builder.end_cell().begin_parse();
+        log_repayment(
+            round_since, incoming_ton, loan_amount, accrue_amount, new_coins, fee, loan_result,
+            burn_share, borrower
+        );
+        if shortfall {
+            log_deficit(
+                round_since, loan_amount, accrue_amount, incoming_ton, shortfall, deficit, borrower
+            );
+        }
+        send_loan_settlement(query_id, borrower_builder, loan_result, burn_share, seat_share, seat_fee_recipient);
+    }
+
+    if fees > 0 {
+        builder profit = begin_cell()
+            .store_uint(op::take_profit, 32)
+            .store_uint(query_id, 64);
+        send_msg(false, governor.to_builder(), null(), profit, fees, send::pay_gas_separately + send::ignore_errors);
+    }
+
+    int settled? = accrued.dict_empty?();
+    if settled? & rejected.dict_empty?() & staked.dict_empty?() & recovering.dict_empty?() {
+        ;; The round has settled: it waits behind the barrier for its bills, exactly as after the live code's
+        ;; last recovery (see recover_stake_result).
+        state = participation::ready_to_burn;
+        if measured_weighted_lent > 0 {
+            settle_measured_rates(measured_weighted_lent, measured_pool_gain);
+        }
+    }
+
+    builder pb = pack_participation(
+        state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
+        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until, pending_take,
+        pricing_rate, measured_weighted_lent, measured_pool_gain, reference_yield
+    );
+    participations~udict_set_builder(32, round_since, pb);
+
+    if settled? {
+        ;; must run after the participation above is stored, so that this round is considered too
+        burn_ready_participations(query_id);
+    } else {
+        builder next = begin_cell()
+            .store_uint(op::settle_parked_loans, 32)
+            .store_uint(query_id, 64)
+            .store_uint(round_since, 32)
+            .store_uint(cursor, 256);
+        send_msg(false, my_address().to_builder(), null(), next, max_gas_fee(), send::pay_gas_separately);
+    }
 }
 
 () last_bill_burned(slice src, slice s) impure inline {
@@ -2357,6 +2773,7 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
     , int pricing_rate
     , int measured_weighted_lent
     , int measured_pool_gain
+    , int reference_yield
     ) = unpack_participation(ps);
 
     log_finish(round_since, total_staked, total_recovered, total_coins, total_tokens);
@@ -2483,14 +2900,14 @@ int stake_ceiling(int min_loan, int config_max_stake, int config_max_stake_facto
 ;; and participate_since has passed (a first bid lands until then: the soft close applies only to a round
 ;; with a participation). The same cases as get_auction_close, except the last. It opens by
 ;; participate_since at the latest, also when a config 15 change moves participate_since below a stored
-;; close, and stays open until the round starts. The minimum loan may be raised only while it is false.
+;; close, and stays open until the round starts. The loan size limits may change only while it is false.
 int seat_fee_change_window?() inline {
     ( _, int participate_since, _, int next_round_since, _, _ ) = get_times();
     ( slice ps, int f? ) = participations.udict_get?(32, next_round_since);
     ifnot f? {
         return now() >= participate_since;
     }
-    ( int state, _, _, _, _, _, _, _, _, _, _, _, _, int auction_close, _, _, _, _ ) = unpack_participation(ps);
+    ( int state, _, _, _, _, _, _, _, _, _, _, _, _, int auction_close, _, _, _, _, _ ) = unpack_participation(ps);
     if state != participation::open {
         return true;
     }
@@ -2585,12 +3002,38 @@ int seat_fee_change_window?() inline {
     );
 }
 
-;; The pool floor rate (nanoGRAM per GRAM lent, what every loan owes the pool at least, 0 for off), the
-;; minimum loan (min_loan, whole GRAM, above 0) and the retired slot (the old stake_cap_floor, must be 0).
-;; Replaces set_auction_floors, which is refused, so a transaction built with min_efficiency in mind (600
-;; would read as 0.6 GRAM per million) fails instead of setting a wrong floor. See
-;; docs/specs/2026-12-09-seat-fee-auction.md.
-() set_auction_floors_v2(slice src, slice s) impure inline {
+;; The checks of set_loan_limits on the
+;; message's new minimum loan and maximum stake (whole GRAM). Every check compares the new values with each
+;; other, never with the stored ones, so one message can move both limits down together:
+;;   - a minimum of 0 would make the stake ceiling 0 and refuse every bid;
+;;   - a maximum, when not 0 (none), must be at least 1.1 times the minimum, so a typo such as 3000 for
+;;     3,000,000 does not refuse every bid;
+;;   - the ceiling they give, with this message's config 17, must be at least config 17's min_stake plus the
+;;     confirmation fee, or every bid would be refused too (a typo such as 750).
+;; Timing: a change of either limit (a value that differs from the stored one) is refused from the close until
+;; the round starts (seat_fee_change_window?), because it would change who is lent or how the top-ups fall at
+;; decide. An unchanged pair passes. See docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 12.
+() check_loan_limits(int auction_floors, int new_min_loan, int new_max_stake_limit) impure inline {
+    throw_if(err::invalid_parameters, new_min_loan == 0);
+    throw_if(err::invalid_parameters, (new_max_stake_limit != 0) & (new_max_stake_limit * 10 < new_min_loan * 11));
+    ( int config_min_stake, int config_max_stake, _, int config_max_stake_factor ) = get_stake_config();
+    throw_unless(
+        err::invalid_parameters,
+        stake_ceiling(new_min_loan, new_max_stake_limit, config_max_stake, config_max_stake_factor)
+            >= config_min_stake + fee::new_stake_confirmation
+    );
+    if (new_min_loan != min_request_stake(auction_floors))
+            | (new_max_stake_limit != max_stake_limit(auction_floors)) {
+        throw_if(err::seat_fee_change_window, seat_fee_change_window?());
+    }
+}
+
+;; The minimum loan and the maximum stake (both whole GRAM, the maximum 0 for none), governor only. The governor
+;; may set any pair that passes the checks and the timing of check_loan_limits. The old pool floor rate bits of
+;; auction_floors are written back as they were, for a rollback to bd1bec3c (nothing here reads them). Replaces
+;; set_min_loan and set_auction_floors_v2, which the router no longer accepts, so there is one way to move the
+;; limits. See docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 12.
+() set_loan_limits(slice src, slice s) impure inline {
     unpack_extension();
     ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors
     , int min_seat_rate, slice seat_fee_recipient, cell loan_codes
@@ -2598,84 +3041,14 @@ int seat_fee_change_window?() inline {
     ) = unpack_loan_config();
 
     int query_id = s~load_uint(64);
-    int new_pool_floor_rate = s~load_uint(24);
-    int new_min_request_stake = s~load_uint(32);
-    int new_stake_cap_floor = s~load_uint(32);
+    int new_min_loan = s~load_uint(32);
+    int new_max_stake_limit = s~load_uint(32);
     s.end_parse();
 
     throw_unless(err::access_denied, equal_slice_bits(src, governor));
-    ;; The retired slot stays 0. A min_loan of 0 would make the stake ceiling 0 and refuse every bid, and a ceiling
-    ;; under the least stake config 17 allows plus the confirmation fee would refuse every bid too (a typo such as 750).
-    ;; The ceiling is computed with this message's config 17.
-    throw_if(err::invalid_parameters, new_stake_cap_floor != 0);
-    throw_if(err::invalid_parameters, new_min_request_stake == 0);
-    ( int config_min_stake, int config_max_stake, _, int config_max_stake_factor ) = get_stake_config();
-    throw_unless(
-        err::invalid_parameters,
-        stake_ceiling(new_min_request_stake, config_max_stake, config_max_stake_factor)
-            >= config_min_stake + fee::new_stake_confirmation
-    );
-    ;; The pool floor rate changes only in the fee-change window, like the seat rate: a raise while bids
-    ;; are open would make bids in flight fail the collateral check. The minimum loan may be lowered at any
-    ;; time, but raised only outside the window: a raise after the close would change who is lent at decide.
-    ;; The halter raises it with set_min_loan. See docs/specs/2026-12-14-close-ends-revisions-and-halter-min-loan.md.
-    if new_pool_floor_rate != pool_floor_rate(auction_floors) {
-        throw_unless(err::seat_fee_change_window, seat_fee_change_window?());
-    }
-    if new_min_request_stake > min_request_stake(auction_floors) {
-        throw_if(err::seat_fee_change_window, seat_fee_change_window?());
-    }
+    check_loan_limits(auction_floors, new_min_loan, new_max_stake_limit);
 
-    auction_floors = (new_pool_floor_rate << 64) + (new_min_request_stake << 32) + new_stake_cap_floor;
-
-    builder excess = begin_cell()
-        .store_uint(op::gas_excess, 32)
-        .store_uint(query_id, 64);
-    send_msg(false, src.to_builder(), null(), excess, 0, send::remaining_value + send::ignore_errors);
-
-    loan_config = pack_loan_config(
-        governance_fee, borrower_fee, reward_share, rounds_imbalance, auction_floors, min_seat_rate,
-        seat_fee_recipient, loan_codes,
-        last_measured_rate, previous_measured_rate, margin, assumed_fine
-    );
-}
-
-;; The minimum loan (whole GRAM) alone, from the governor or the halter. The governor may store any value that
-;; passes the checks of set_auction_floors_v2; the halter only a value strictly above the stored one, so it can follow
-;; the elector's smallest electable stake up but never lower it. A raise lands only outside the fee-change window, by
-;; anyone: a raise after the close would change who is lent at decide. The pool floor rate and the retired slot are
-;; kept. See docs/specs/2026-12-14-close-ends-revisions-and-halter-min-loan.md.
-() set_min_loan(slice src, slice s) impure inline {
-    unpack_extension();
-    ( int governance_fee, int borrower_fee, int reward_share, int rounds_imbalance, int auction_floors
-    , int min_seat_rate, slice seat_fee_recipient, cell loan_codes
-    , int last_measured_rate, int previous_measured_rate, int margin, int assumed_fine
-    ) = unpack_loan_config();
-
-    int query_id = s~load_uint(64);
-    int new_min_request_stake = s~load_uint(32);
-    s.end_parse();
-
-    int old_min_request_stake = min_request_stake(auction_floors);
-    if ~ equal_slice_bits(src, governor) {
-        throw_unless(err::access_denied, equal_slice_bits(src, halter));
-        throw_unless(err::access_denied, new_min_request_stake > old_min_request_stake);
-    }
-    ;; A minimum of 0 would make the stake ceiling 0, and a ceiling under the least stake config 17 allows plus the
-    ;; confirmation fee would refuse every bid. The ceiling is computed with this message's config 17.
-    throw_if(err::invalid_parameters, new_min_request_stake == 0);
-    ( int config_min_stake, int config_max_stake, _, int config_max_stake_factor ) = get_stake_config();
-    throw_unless(
-        err::invalid_parameters,
-        stake_ceiling(new_min_request_stake, config_max_stake, config_max_stake_factor)
-            >= config_min_stake + fee::new_stake_confirmation
-    );
-    if new_min_request_stake > old_min_request_stake {
-        throw_if(err::seat_fee_change_window, seat_fee_change_window?());
-    }
-
-    auction_floors = (pool_floor_rate(auction_floors) << 64) + (new_min_request_stake << 32)
-        + (auction_floors & 0xFFFFFFFF);
+    auction_floors = ((auction_floors >> 64) << 64) + (new_min_loan << 32) + new_max_stake_limit;
 
     builder excess = begin_cell()
         .store_uint(op::gas_excess, 32)
@@ -2854,12 +3227,19 @@ int seat_fee_change_window?() inline {
     if f? {
         ;; the guard below relies on vset_hash actually being current_vset_hash (the 12th of
         ;; unpack_participation's first 14 fields), not total_recovered (the 11th)
-        ( _, _, _, _, _, _, _, _, _, _, _, vset_hash, _, stake_held_until, _, _, _, _ ) = unpack_participation(ps);
+        ( _, _, _, _, _, _, _, _, _, _, _, vset_hash, _, stake_held_until, _, _, _, _, _ ) = unpack_participation(ps);
     }
     int previous = config_param(config::previous_validators).cell_hash();
     int current = config_param(config::current_validators).cell_hash();
 
-    throw_unless(err::access_denied, equal_slice_bits(src, governor) | equal_slice_bits(src, halter));
+    ;; Governor only, in every state. A pull of a loan whose stake the elector still holds answers with no credit,
+    ;; and in a held or recovering round that answer is put back: the loan pays the forward fee and gas of the
+    ;; put-back's top_up out of its own balance. Many cheap pulls from the halter could empty that balance, and a
+    ;; loan with no balance freezes from unpaid storage, after which its proxy_recover_stake bounces and the
+    ;; round's batch waits on it. The halter has other tools: finish_participation in held, and the paid
+    ;; retry_recover_stakes in recovering. The pull stays the governor's (the multisig's) repair tool. See
+    ;; docs/specs/2026-12-16-recovery-retry-and-governance-guards.md.
+    throw_unless(err::access_denied, equal_slice_bits(src, governor));
     throw_unless(err::vset_not_changed, (vset_hash != current) & (vset_hash != previous));
     throw_unless(err::not_ready_to_finish_participation, now() >= stake_held_until);
 
@@ -2868,6 +3248,22 @@ int seat_fee_change_window?() inline {
     throw(0);
 }
 
+;; What a retry_recover_stakes must carry, for a round whose size (answers still outstanding) is given: for
+;; every loan it may resend to, the recover_stake_fee it sends and the treasury's gas for that loan's share of
+;; recover_stakes and for the recover_stake_result the attempt brings back, plus max_gas_fee for the
+;; recover_stakes message it starts. size counts every loan in staked and every one in flight in recovering,
+;; so it is never below the number of loans resent, and reading it costs no walk over staked. What is not
+;; spent stays as surplus. The first recovery, from finish_participation, is paid by the requests' prepaid
+;; fees and is not charged. See docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 1.
+int retry_recover_stakes_fee(int size) inline {
+    ( _, _, int recover_stake_fee ) = request_loan_fee();
+    int treasury_gas_fee = get_compute_fee(gas::recover_stakes + gas::recover_stake_result, false);
+    return size * (recover_stake_fee + treasury_gas_fee) + max_gas_fee();
+}
+
+;; The halter or the governor asks a recovering round's loans in staked again. The sender pays for the
+;; attempt (retry_recover_stakes_fee), so retrying a round with no credit costs the treasury nothing; a
+;; message carrying less is refused with err::insufficient_fee and bounces.
 () retry_recover_stakes(slice src, slice s) impure inline {
     unpack_extension();
 
@@ -2876,19 +3272,104 @@ int seat_fee_change_window?() inline {
     s.end_parse();
 
     int state = -1;
+    int size = 0;
     ( slice ps, int f? ) = participations.udict_get?(32, round_since);
     if f? {
-        ( state, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
+        ( state, size, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
     }
 
     throw_unless(err::access_denied, equal_slice_bits(src, governor) | equal_slice_bits(src, halter));
     throw_unless(err::unable_to_participate, state == participation::recovering);
+    throw_unless(err::insufficient_fee, get_incoming_value().pair_first() >= retry_recover_stakes_fee(size));
 
     builder continue = begin_cell()
         .store_uint(op::recover_stakes, 32)
         .store_uint(query_id, 64)
         .store_uint(round_since, 32);
     send_msg(false, my_address().to_builder(), null(), continue, max_gas_fee(), send::pay_gas_separately);
+
+    throw(0);
+}
+
+;; The governor gives up waiting for a round's lost stakes: from now on a no-credit recover_stake_result in
+;; this round settles as a loss, as it did before the put-back existed, and every loan still in staked is
+;; asked once more, so a loan with credit settles normally. The mark is stake_held_until set to
+;; stake_held_until::given_up; once a round is recovering only send_message_to_loan reads that field, and 1
+;; passes its check. The treasury cannot see the elector, so the guard against giving up too early is in
+;; scripts/settleLostLoans.ts. Unlike retry_recover_stakes this stores the round, so it returns instead of
+;; throw(0), and recv_internal saves it.
+;; See docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 2.
+() settle_lost_loans(slice src, slice s) impure inline {
+    unpack_extension();
+
+    int query_id = s~load_uint(64);
+    int round_since = s~load_uint(32);
+    s.end_parse();
+
+    throw_unless(err::access_denied, equal_slice_bits(src, governor));
+
+    ( slice ps, int f? ) = participations.udict_get?(32, round_since);
+    throw_unless(err::unable_to_participate, f?);
+    ( int state
+    , int size
+    , cell sorted
+    , cell requests
+    , cell rejected
+    , cell accepted
+    , cell accrued
+    , cell staked
+    , cell recovering
+    , int total_staked
+    , int total_recovered
+    , int current_vset_hash
+    , int stake_held_for
+    , _
+    , int pending_take
+    , int pricing_rate
+    , int measured_weighted_lent
+    , int measured_pool_gain
+    , int reference_yield
+    ) = unpack_participation(ps);
+    throw_unless(err::unable_to_participate, state == participation::recovering);
+
+    builder pb = pack_participation(
+        state, size, sorted, requests, rejected, accepted, accrued, staked, recovering,
+        total_staked, total_recovered, current_vset_hash, stake_held_for, stake_held_until::given_up, pending_take,
+        pricing_rate, measured_weighted_lent, measured_pool_gain, reference_yield
+    );
+    participations~udict_set_builder(32, round_since, pb);
+
+    builder continue = begin_cell()
+        .store_uint(op::recover_stakes, 32)
+        .store_uint(query_id, 64)
+        .store_uint(round_since, 32);
+    send_msg(false, my_address().to_builder(), null(), continue, max_gas_fee(), send::pay_gas_separately);
+}
+
+;; Starts a round's batch settlement again from the lowest address, under the same conditions as
+;; settle_parked_loans: the round is recovering, no answer is outstanding and some answer is parked. No later
+;; answer restarts a batch whose chain stopped, so the halter or the governor does. The stored reference yield
+;; makes the charge the same as an unbroken batch. A restart while a chain is still running is harmless: each
+;; loan is deleted in the message that settles it, and the message that finds accrued empty is refused.
+;; Nothing is stored, so it ends with throw(0), like retry_recover_stakes.
+;; See docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 10.
+() retry_settle_parked(slice src, slice s) impure inline {
+    unpack_extension();
+
+    int query_id = s~load_uint(64);
+    int round_since = s~load_uint(32);
+    s.end_parse();
+
+    throw_unless(err::access_denied, equal_slice_bits(src, governor) | equal_slice_bits(src, halter));
+
+    ( slice ps, int f? ) = participations.udict_get?(32, round_since);
+    throw_unless(err::unable_to_participate, f?);
+    ( int state, int size, _, _, _, _, cell accrued, cell staked
+    , _, _, _, _, _, _, _, _, _, _, _
+    ) = unpack_participation(ps);
+    throw_unless(err::unable_to_participate, parked_batch_ready?(state, size, accrued, staked));
+
+    send_settle_parked_loans(query_id, round_since);
 
     throw(0);
 }
@@ -2908,7 +3389,7 @@ int seat_fee_change_window?() inline {
     int state = -1;
     ( slice ps, int found? ) = participations.udict_get?(32, round_since);
     if found? {
-        ( state, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
+        ( state, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
     }
     ( _, int fixed_parent_addr ) = parse_std_addr(fixed_parent);
     ( _, int f?) = old_parents.udict_get?(256, fixed_parent_addr);
@@ -2964,10 +3445,13 @@ int seat_fee_change_window?() inline {
     int state = -1;
     ( slice ps, int f? ) = participations.udict_get?(32, round_since);
     if f? {
-        ( state, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
+        ( state, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
     }
 
-    throw_unless(err::access_denied, equal_slice_bits(src, governor) | equal_slice_bits(src, halter));
+    ;; Governor only: a start_index at or past the collection's next item index makes it answer
+    ;; last_bill_burned at once, the round is deleted, and every bill not yet burned is stranded until a
+    ;; code upgrade. Only the multisig may choose where the burn starts.
+    throw_unless(err::access_denied, equal_slice_bits(src, governor));
     throw_unless(
         err::not_ready_to_burn_all,
         (state == participation::burning) | (state == participation::ready_to_burn)
@@ -2995,13 +3479,14 @@ int seat_fee_change_window?() inline {
         , int pricing_rate
         , int measured_weighted_lent
         , int measured_pool_gain
+        , int reference_yield
         ) = unpack_participation(ps);
 
         builder pb = pack_participation(
             participation::burning, size, sorted, requests, rejected, accepted, accrued, staked,
             recovering, total_staked, total_recovered, current_vset_hash, stake_held_for,
             stake_held_until, pending_take,
-            pricing_rate, measured_weighted_lent, measured_pool_gain
+            pricing_rate, measured_weighted_lent, measured_pool_gain, reference_yield
         );
         participations~udict_set_builder(32, round_since, pb);
 
@@ -3113,8 +3598,13 @@ int calculate_min_coins() inline_ref {
             , _
             , _
             , _
-            , _
+            , _, _
             ) = unpack_participation(ps);
+            ;; A loan that settled while its round is still staked..recovering is counted twice here: its
+            ;; new_coins are already in total_coins and again in total_recovered. So mid-round the minimum is
+            ;; high, and get_surplus low, by the rewards already booked (the safe direction, but it can hide a
+            ;; real shortfall of the same size). total_recovered stays as it is: poker, the sdk, both
+            ;; borrowers, gauge, the MCP server and log_finish readers all read it.
             if (state >= participation::staked) & (state <= participation::recovering) {
                 min_coins -= total_staked;
                 min_coins += total_recovered;
@@ -3224,6 +3714,21 @@ int calculate_min_coins() inline_ref {
     s.end_parse();
 
     throw_unless(err::access_denied, equal_slice_bits(src, governor));
+
+    ;; No upgrade inside a decide chain: new code that reads the in-flight state differently would throw
+    ;; in the next continuation, and the self-message chain cannot be restarted. A round still
+    ;; distributing after its own round_since is wedged anyway, so it does not block the upgrade that
+    ;; repairs it. At most 8 rounds exist, so the walk is short.
+    int round_since = -1;
+    do {
+        ( round_since, slice ps, int f? ) = participations.udict_get_next?(32, round_since);
+        if f? {
+            throw_if(
+                err::deciding_loans,
+                (ps.preload_uint(4) == participation::distributing) & (now() < round_since)
+            );
+        }
+    } until ~ f?;
 
     set_code(new_code);
     set_c3(new_code.begin_parse().bless());
@@ -3443,6 +3948,10 @@ int calculate_min_coins() inline_ref {
         return recover_stake_result(src, s);
     }
 
+    if op == op::settle_parked_loans {
+        return settle_parked_loans(src, s);
+    }
+
     if op == op::last_bill_burned {
         return last_bill_burned(src, s);
     }
@@ -3474,15 +3983,12 @@ int calculate_min_coins() inline_ref {
     if op == op::set_reward_share {
         return set_reward_share(src, s);
     }
-    if op == op::set_auction_floors_v2 {
-        return set_auction_floors_v2(src, s);
-    }
 
     if op == op::set_assumed_fine {
         return set_assumed_fine(src, s);
     }
-    if op == op::set_min_loan {
-        return set_min_loan(src, s);
+    if op == op::set_loan_limits {
+        return set_loan_limits(src, s);
     }
 
     if op == op::set_deposit_pricing {
@@ -3507,6 +4013,14 @@ int calculate_min_coins() inline_ref {
 
     if op == op::retry_recover_stakes {
         return retry_recover_stakes(src, s);
+    }
+
+    if op == op::settle_lost_loans {
+        return settle_lost_loans(src, s);
+    }
+
+    if op == op::retry_settle_parked {
+        return retry_settle_parked(src, s);
     }
 
     if op == op::retry_mint_bill {
@@ -3689,11 +4203,12 @@ var get_treasury_state() method_id {
         , total_request_fees
         , 0 ;; min_efficiency until the seat fee auction: 0 reads as "no floor" to an old reader
         , min_request_stake(auction_floors)
-        , stake_cap_floor(auction_floors)
+        , max_stake_limit(auction_floors) ;; whole GRAM, 0 for none; the retired stake_cap_floor's slot
         , 0 ;; the flat seat fee until the seat fee auction: 0 reads as "no fee" to an old reader
         , seat_fee_recipient
         , min_seat_rate ;; nanoGRAM per GRAM lent; stored in loan_config's seat_fee slot
-        , pool_floor_rate(auction_floors) ;; nanoGRAM per GRAM lent
+        , floor_rate(last_measured_rate, previous_measured_rate, reward_share)
+        ;; the pool's floor, nanoGRAM per GRAM lent
         , last_measured_rate
         , previous_measured_rate
         , margin
@@ -3713,10 +4228,9 @@ var get_treasury_state() method_id {
 ;; seat_fee is appended last (the seat fee release). Since the seat fee auction it is the borrower's bid,
 ;; the fee, which recovery charges; a top-up leaves it as it is and a tail fill stores the scaled fee
 ;; floor(seat_fee * tail_loan / loan_amount), tail_loan being the tail fill's loan.
-;; min_payment is the pool floor, or the scaled pool floor ceil(min_payment * tail_loan / loan_amount)
-;; for a tail fill. A loan decided by the code before the share-only top-up stored both scaled to its
-;; top-up. 0 for a request stored before the seat
-;; fee release, or when not found.
+;; min_payment is the pool floor (from the measured rates at the bid), or the scaled pool floor
+;; ceil(min_payment * tail_loan / loan_amount) for a tail fill. A loan decided by the code before the share-only
+;; top-up stored both scaled to its top-up. 0 for a request stored before the seat fee release, or when not found.
 (int, int, int, int, int, int, int, int, int, int) get_loan_request(int round_since, slice borrower) method_id {
     load_data();
 
@@ -3726,7 +4240,7 @@ var get_treasury_state() method_id {
         return ( false, 0, 0, 0, 0, 0, 0, 0, 0, 0 );
     }
 
-    ( _
+    ( int state
     , _
     , _
     , cell requests
@@ -3736,17 +4250,21 @@ var get_treasury_state() method_id {
     , cell staked
     , cell recovering
     , _, _, _, _, _, _
-    , _, _, _
+    , _, _, _, _
     ) = unpack_participation(ps);
 
     int stage = 0;
     ( slice request, int e? ) = requests.udict_get?(256, borrower_addr);
     if e? { stage = participation::open; }
-    ifnot e? {
+    ;; rejected, accepted and accrued hold requests only while the round is distributing. Once it is
+    ;; recovering, accrued holds parked answers (an incoming value and an elector value, see
+    ;; recover_stake_result), which would not parse as a request; the parked loan is found in recovering.
+    int distributing? = state == participation::distributing;
+    if (~ e?) & distributing? {
         ( request, e? ) = rejected.udict_get?(256, borrower_addr);
         if e? { stage = participation::distributing; }
     }
-    ifnot e? {
+    if (~ e?) & distributing? {
         ;; accepted is keyed by accrual_key, not by address, so it is searched. It holds anything only
         ;; between the messages of one decide chain, and never more than max_validators entries.
         do {
@@ -3754,7 +4272,7 @@ var get_treasury_state() method_id {
         } until ( ~ e? ) | (e? ? accrual_key_borrower(key) == borrower_addr : false);
         if e? { stage = participation::distributing; }
     }
-    ifnot e? {
+    if (~ e?) & distributing? {
         ( request, e? ) = accrued.udict_get?(256, borrower_addr);
         if e? { stage = participation::distributing; }
     }
@@ -3807,7 +4325,7 @@ var get_participation(int round_since) method_id {
     , int stake_held_for
     , int stake_held_until
     , _
-    , _, _, _
+    , _, _, _, _
     ) = unpack_participation(ps);
     return
         ( state
@@ -3858,7 +4376,7 @@ var get_participation(int round_since) method_id {
     ifnot f? {
         return ( 0, base_close, base_close, participate_since );
     }
-    ( int state, _, _, _, _, _, _, _, _, _, _, _, _, int auction_close, _, _, _, _ ) = unpack_participation(ps);
+    ( int state, _, _, _, _, _, _, _, _, _, _, _, _, int auction_close, _, _, _, _, _ ) = unpack_participation(ps);
     if state != participation::open {
         return ( 2, 0, 0, 0 );
     }
@@ -3914,6 +4432,20 @@ var get_treasury_fees(int ownership_assigned_amount) method_id {
         );
 }
 
+;; The value a retry_recover_stakes of this round must carry at today's network prices (see
+;; retry_recover_stakes_fee). scripts/retryRecoverStakes.ts reads it. A round that does not exist reads as
+;; size 0, which the op refuses anyway.
+int get_retry_recover_stakes_fee(int round_since) method_id {
+    load_data();
+
+    int size = 0;
+    ( slice ps, int f? ) = participations.udict_get?(32, round_since);
+    if f? {
+        ( _, size, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ) = unpack_participation(ps);
+    }
+    return retry_recover_stakes_fee(size);
+}
+
 int get_max_burnable_tokens() method_id {
     load_data();
 
@@ -3932,6 +4464,9 @@ int get_max_burnable_tokens() method_id {
     return muldiv(available_ton, total_tokens, total_coins);
 }
 
+;; The balance above what the treasury must hold. While a round is staked..recovering it is low by the
+;; rewards that round's settled loans already booked, which calculate_min_coins counts twice; it is exact
+;; once no round is in those states.
 int get_surplus() method_id {
     load_data();
     unpack_extension();

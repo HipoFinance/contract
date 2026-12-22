@@ -547,7 +547,7 @@ describe('Min Gas', () => {
             burning.participations.set(roundSince, { state: ParticipationState.Burning })
             await setTreasuryState(burning, illiquid)
 
-            const burn = await treasury.sendRetryBurnAll(halter.getSender(), {
+            const burn = await treasury.sendRetryBurnAll(governor.getSender(), {
                 value: toNano('0.02'),
                 roundSince,
             })
@@ -571,7 +571,10 @@ describe('Min Gas', () => {
         const burning = await treasury.getTreasuryState()
         burning.participations.set(last, { state: ParticipationState.Burning })
         await setTreasuryState(burning, toNano('20'))
-        const payout = await treasury.sendRetryBurnAll(halter.getSender(), { value: toNano('0.02'), roundSince: last })
+        const payout = await treasury.sendRetryBurnAll(governor.getSender(), {
+            value: toNano('0.02'),
+            roundSince: last,
+        })
         expect(failedTransactions(payout)).toHaveLength(0)
         expect(payout.transactions).toHaveTransaction({
             to: staker.address,
@@ -715,7 +718,7 @@ describe('Min Gas', () => {
                 balance: toNano('20'),
             }),
         )
-        const result8 = await treasury.sendRetryBurnAll(halter.getSender(), { value: toNano('0.02'), roundSince })
+        const result8 = await treasury.sendRetryBurnAll(governor.getSender(), { value: toNano('0.02'), roundSince })
         expect(result8.transactions).toHaveLength(10)
 
         const afterSlowUnstake1 = await stakerA.getBalance()
@@ -760,7 +763,7 @@ describe('Min Gas', () => {
                 balance: toNano('20'),
             }),
         )
-        const result10 = await treasury.sendRetryBurnAll(halter.getSender(), { value: toNano('0.02'), roundSince })
+        const result10 = await treasury.sendRetryBurnAll(governor.getSender(), { value: toNano('0.02'), roundSince })
         expect(result10.transactions).toHaveLength(10)
 
         const afterSlowUnstake2 = await stakerA.getBalance()

@@ -81,7 +81,9 @@ Each participation moves through these states (`participation::*` in
 4. **validating (3)** — `vset_changed` observed the round begin.
 5. **held (4)** — the next `vset_changed`; the round is over but stakes are frozen.
 6. **recovering (5)** — after `stake_held_until`, `finish_participation` triggers
-   `recover_stakes`; each `recover_stake_result` books rewards or punishments.
+   `recover_stakes`; each `recover_stake_result` is put back, or parked until the round's last
+   loan is back, and then the batch settles them all and books rewards or punishments (see
+   *Recovering a round* below).
 7. **ready_to_burn (6)** — the last loan of this round is recovered and its rewards are in
    `total_coins`. The round holds its bills here for as long as any *older* round can still book
    rewards, so that its deferred unstakes are not paid at a rate which excludes them.
@@ -91,10 +93,212 @@ Each participation moves through these states (`participation::*` in
    `burn_tokens`), and `last_bill_burned` deletes the participation.
 
 `vset_changed` is driven by config parameter changes (elector validator-set updates), and
-most stages have a governance-triggerable retry (`retry_recover_stakes`, `retry_burn_all`,
-`retry_mint_bill`, `retry_burn_ready`) in case a message is lost. `retry_burn_all` also accepts a
-round in `ready_to_burn`, which is the escape hatch when an older round is stuck and would
-otherwise hold that round's bills forever.
+most stages have a governance-triggerable retry (`retry_recover_stakes`, `retry_settle_parked`,
+`retry_burn_all`, `retry_mint_bill`, `retry_burn_ready`) in case a message is lost. `retry_burn_all`
+also accepts a round in `ready_to_burn`, which is the escape hatch when an older round is stuck and
+would otherwise hold that round's bills forever. It is governor only: the halter may not send it.
+
+At most four of a participation's seven dictionaries may be non-empty in any stored state, because
+a cell holds four references. That holds because each stage uses only some of them. An open round uses
+`sorted` and `requests`. Decide's first pass moves bids out of those two into `accepted` or `rejected`
+(at most four non-empty), and its second pass starts only once `sorted` is empty and moves `accepted`
+into `accrued` (three). `process_loan_requests` moves `accrued` into `staked` and refunds `rejected`
+(three). From `staked` on, only `staked` and `recovering` remain, and while a round is `recovering` its
+`accrued` holds the parked answers (three). A new use of a dictionary must keep this count, or the round
+can no longer be written. Up to 8 rounds may exist at once.
+
+### Recovering a round: put-back, parking and the batch
+
+When the round's stake is free, `recover_stakes` sends each loan in `staked` a `proxy_recover_stake`, and
+each loan answers the treasury with a `recover_stake_result`. The principal of a request is
+`loan_amount + accrue_amount`, the pool's coins in the stake. An answer goes through these steps in order.
+See `docs/specs/2026-12-16-recovery-retry-and-governance-guards.md`.
+
+**A "not yet" answer is put back.** A no-credit answer has `ok?` false and carries less than the
+principal. The elector's `recover_stake` error produces one, and so does a bounced `recover_stake`. The
+elector gives nothing back while a stake is still frozen, so the coins are not lost. The treasury books
+nothing: the request goes back to `staked` of the same round, which stays `recovering`, and `size`,
+`pending_take`, `total_request_fees`, `deficit`, `total_coins` and the measured rate stay as they were.
+No `loan_result`, burn, seat fee, `take_profit` or log is sent. The treasury keeps none of the incoming
+value: it sends all of it back to the loan as a plain `top_up`, less the forward fee, and the next answer
+carries it again. The first attempt's `recover_stake_fee` came from the request's prepaid fee, and the one
+`recover_stake_fee` that settlement subtracts from the reward takes it back. The borrower pays only the
+forward fee and the loan's gas of each `top_up`. If the treasury kept part of each answer instead, the
+loan's balance would reach 0 after a few put-backs; a loan with no balance cannot pay storage, and after
+some days (0.1 GRAM of debt, about 6 days for a loan of the 2026-12 code) the account freezes, the next
+`proxy_recover_stake` bounces, and the loan sits in `recovering`, where nothing resends to it.
+An instant rejection of a new stake also has `ok?` false, but it carries the whole stake back, so it is
+not a no-credit answer and settles as before.
+
+There is no time limit. A failed election can keep stakes frozen for days, and a booked loss is the
+outcome this exists to avoid. The halter or the governor asks again with `retry_recover_stakes`, and the
+sender pays for it: the message must carry `get_retry_recover_stakes_fee(round_since)`, which is the
+round's `size` times the sum of `recover_stake_fee` and the treasury's gas for `recover_stakes` and
+`recover_stake_result`, plus `max_gas_fee`. Less is refused with exit 101. What is not spent stays as
+surplus, and what each loan's attempt leaves unspent comes back in its answer and goes to the loan. So a
+retry costs the treasury nothing, however often it is sent. While a
+loan waits in `staked`, its round holds the batch below, and so holds every later round's bills through
+the reward barrier. Only the governor may pull a loan with `send_message_to_loan`, in every state; the
+halter gets `err::access_denied`. A pull of a loan whose stake is still held answers with no credit, and in
+a `held` or `recovering` round that answer is put back, costing the loan the forward fee and gas of the
+`top_up`. About 40 cheap halter pulls (0.12 GRAM each, 0.046 GRAM of the loan's balance each) could empty
+it, and the loan would freeze from unpaid storage. The halter has `finish_participation` in `held` and the
+paid `retry_recover_stakes` in `recovering` instead. Even the governor should not pull
+while a round is being retried: a pull that reaches the loan before a put-back's `top_up` settles without
+it, and that `top_up` then reaches the treasury unattributed.
+
+**The governor can give up on a round.** `settle_lost_loans` (governor only, round `recovering`) sets
+the round's `stake_held_until` to 1, the given-up value, and starts `recover_stakes` again, so every loan
+still in `staked` is asked once more. A loan with credit then settles normally, and in a given-up round a
+no-credit answer settles as a loss, as it did before the put-back existed. The value is 1, not 0:
+`stake_held_until` is read in a recovering round only by `send_message_to_loan`, which 1 passes, and
+fleet-borrower and the `TreasuryRoundStuck` alert treat 0 as a round that has settled. The treasury cannot
+see the elector, so the guard against giving up too early is in `scripts/settleLostLoans.ts`. It reads each
+loan's pending credit from the elector and the elector's past elections, and refuses while any loan of the
+round has credit or the round's election still holds frozen stakes. It also asks for the round to be typed
+back. A loan whose `proxy_recover_stake` bounced, or whose answer's compute phase failed, is in
+`recovering` with no answer coming, and neither retry reaches it: only the governor's
+`send_message_to_loan` does.
+
+**Config 15 is read again.** `vset_changed` sets `stake_held_for` to the larger of the stored value and
+config 15's current one, and stores it, before it computes `stake_held_until`. A network change to the hold
+time between `distribute` and the end of the election no longer makes the treasury ask too early. A lowered
+value is ignored, since the elector holds a stake for the time in force at its election. The config is read
+before `accept_message`, so a broken config costs the external nothing.
+
+**Answers are parked.** In a `recovering` round every other answer is parked instead of settled. The
+treasury tests the round's state, not the dictionary the request was in, because a retried put-back answers
+from `staked`. It records the answer in the round's `accrued` dictionary, keyed by borrower address, as the
+incoming value and the elector value (two `Coins`). `accrued` is empty after decide and no reader parses
+it. The request stays in `recovering`, so getters and readers still show the loan. `size` goes down by one
+and the request's prepaid fee is released, as before. Nothing is paid yet. To keep the parked coins from
+being lent out or shown as surplus, the part up to the principal goes into `total_recovered` and the rest
+(collateral and reward) into `total_borrowers_stake`. Both are computed from stored values only, so the
+batch takes off the same amounts even if config 20 or 21 changed meanwhile. `pending_take` is not touched at
+park: it leaves in the batch, in the transaction that adds the loan's `new_coins` to `total_coins`, so a
+deposit made while answers are parked still mints at the price the live code would give it. A second
+answer for a borrower that is already parked books nothing and keeps its coins. An answer that arrives while
+the round is `staked`, `validating` or `distributing` (the elector's instant rejection) or `held` (a pull
+with the governor's `send_message_to_loan`) settles at once with no fine charge. That is the governor's own
+repair path.
+
+**The batch settles them together.** When `staked` is empty and `size` is 0, the answer that finished the
+round also sends the first `settle_parked_loans` to the treasury itself. A loan put back sits in `staked`
+and holds the batch until it is retried or given up. `settle_parked_loans` refuses unless the round is
+`recovering`, `staked` is empty, `size` is 0 and `accrued` is not empty, so a stray or duplicate chain
+message does nothing once the round is done. The reference yield, the best elector reward per GRAM of stake
+among the round's elected loans, is kept in the participation record (`reference_yield`) as a running maximum,
+updated as each answer parks, so the batch needs no scan. It is one pass, as a chain of messages:
+
+- Each message settles loans in address order from the cursor while gas and the action count allow (5
+  actions per loan), and sends the next message. Each settled loan leaves `accrued` and `recovering` in the
+  message that books it, releases its pending take, books as the live code does with the fine charge below,
+  logs `log_repayment` (and `log_deficit` for a loss), and sends `loan_result`, the burn and the seat fee with
+  explicit amounts.
+- Each message ends with one `take_profit` to the governor, carrying the governance fees of the loans it
+  settled and, when no seat fee recipient is set, their seat fees too (the live code sent those to the
+  governor as well). There is no sweep of the unreserved balance, so the leftover of each
+  `recover_stake_fee` stays as surplus. After the last loan the settled check,
+  `settle_measured_rates` and `burn_ready_participations` run.
+
+A restart reads the same stored reference yield, so it charges the same fines. `retry_settle_parked` (halter or
+governor, same conditions) starts the chain again from the lowest address, since no later answer restarts a
+batch whose chain stopped. A restart while a chain still runs is harmless: each loan is deleted in the message
+that settles it, and the message that finds `accrued` empty is refused. Borrowers therefore see `loan_result`
+and `log_repayment` at the batch, minutes after the elector's answer and when the round's last loan is back,
+not when their own is.
+
+**The fine charge.** The treasury cannot see an elector fine (config 40) directly, but the elector pays every
+validator of a round the same reward per coin of stake, so a loan that earned clearly less was fined. The
+batch compares each loan with the round's others:
+
+- The elector value is what the elector paid out of the loan's credit, reported by the new loan code (below):
+  the elector's answer less the value the loan sent with `recover_stake`, never below 0. It is not the reward
+  the treasury books, because a loan accepts `top_up` from anyone and relays its whole balance, so anyone
+  could raise a reward-based reference by sending coins to a small loan. The elector value moves only with
+  the elector's credit.
+- A loan is elected when its elector reward (the elector value less its stake) is above the 1 GRAM
+  `fee::new_stake_confirmation`. An unelected loan comes back with about nothing, an elected one with hundreds
+  of GRAM.
+- The reference yield is the highest elector reward per coin of stake among the round's elected loans, and
+  the reference loan is the one that has it (the lowest address on a tie).
+- A loan's gap is what its elector reward fell short of the reference yield applied to its own stake. When
+  the gap is above a tolerance of 2 GRAM plus 1 GRAM per million staked, the loan is charged the whole gap,
+  capped at one fine (config 40 on that stake at settlement). That is the amount `request_loan_v2` already
+  sizes the collateral for. The tolerance covers the differences between unfined loans.
+- The charge is taken from the borrower. The pool take and the burn are computed on the reward plus the
+  charge, so they equal what they would have been without the fine, and the borrower's return is its
+  collateral and reward less the pool take, the burn, the seat fee and the charge, each step clamped so it
+  never goes below 0. If config 40 rose after the loan was decided, the clamps take the excess from the seat
+  fee, then the burn, and the pool never gets less than the live code gives it. A measured loan's yield is
+  taken on the reward plus the charge, so a fined loan measures the round's real yield.
+- No charge for an unelected loan, a loan of the old code (no elector value), a negative reward or a
+  no-credit loss, or a round with one elected loan or where every loan earned alike. Two fines on one loan in
+  one round are charged once and the rest is shared as before.
+
+Before this, a fine only showed up as a smaller reward, so the pool and the burn paid about 97% of it
+down to the pool floor, which at today's yield was up to about 43 GRAM per 1M lent per fined loan.
+
+**Who pays the floor (the measured floor, decided 2026-12-21).** The floor is no longer a governor constant: a
+request's `min_payment` is the pool's take of the higher of the last two measured rates on its loan,
+`ceil(max(ρ_last, ρ_prev) × (65535 − b) × L / (65535 × 10^9))` (0 with no history). The batch waives it only
+for a *fully charged* answer: reward not negative, elected (`elector_reward > fee::new_stake_confirmation`) and
+a gap to the reference yield within the tolerance or within one fine, so the fine charge made up the whole
+shortfall. Such a loan pays its share of the charged reward and not the floor, but at least nine tenths of it
+(so a fined loan that sets the reference yield cannot hand the pool a take far below the floor), and is measured
+if that take passes `fee::new_stake_confirmation`. Only such an answer is measured. Every other answer keeps the
+floor and is never measured, so a gift to an unelected loan's contract or a top-up-heavy loan cannot move the
+rates: an elected loan whose gap passed one fine,
+an unelected loan, an instant rejection, a given-up loss, a governor pull in `held`, and every loan of the older
+code. A settlement can lower the rate by at most 10% and raise it by at most 25%. Index 34 is
+`ceil(max(ρ_last, ρ_prev) × (65535 − b) / 65535)`, and `min_payment` is `ceil(index 34 × L / 10^9)`, so a
+reader reproduces it exactly. Loans within one fine of the reference are always measured, and the measured rate
+can fall with the network's yield. See `docs/specs/2026-12-16-recovery-retry-and-governance-guards.md`, Decision 9.
+
+**The loan code reports the elector value.** From the first round after the upgrade, `loan_codes` has a
+new code (the old code stays for older rounds, which settle with no charge):
+
+- `proxy_new_stake` sends `new_stake` with the value the treasury's message carried, less the loan's gas,
+  not the loan's whole balance. Coins sent to the loan's address before it is deployed then stay in the
+  loan and reach the treasury in the reward, not in the stake.
+- `proxy_recover_stake` sends `recover_stake` with the value it received, less its gas and forward fee,
+  and puts that incoming value in the query id. The elector echoes the query id and answers with the credit
+  plus what is left of the value sent (mode 64). The answer less the query id is the credit less fees that
+  are the same for every loan, and whatever a manual pull attaches cancels out. Paying the fees out of the
+  value also keeps the loan's own balance from draining over many put-back cycles.
+- `recover_stake_handler` appends `elector_value:Coins` to `recover_stake_result`: the answer's value less the
+  query id (clamped at 0) for a `recover_stake_ok` or `recover_stake_error` answer, a bounce included, and 0
+  for a `new_stake` answer. It then relays its whole balance as before. The treasury reads the field while
+  bits remain, so an answer from an old loan reads as having none.
+
+The migrator `AddLoanCode202612` adds the code, keyed by the first `round_since` past every existing round
+and past now, so a round that exists keeps the code its borrowers signed their stake messages for. It refuses
+(`0xa106`) unless the next round already has a participation and has not started, so the next round keeps
+the old code, and refuses a second run (`0xa108`), whose second entry the rollback migrator would miss. A rollback to the code before this release carries `RemoveLoanCode202612`, which removes the
+entry and refuses once bidding opens for a round of the new code (that is, once the round that existed at the
+upgrade starts), while answers are parked, or while a loan is put back. See
+`scripts/upgrade_treasury.md`.
+
+**What must stay true.**
+
+- A request is booked at most once. The put-back books nothing, and every settling path deletes the request
+  from `recovering` or `staked` in the same transaction as it books. A second answer for a parked borrower
+  books nothing.
+- The exchange rate only rises. The put-back does not touch `total_coins` or `total_tokens`.
+- A put-back round stays `recovering`, so it still owes its reward and holds later rounds' bills.
+- Parked coins are reserved: from park to settlement `total_recovered` holds the principal and
+  `total_borrowers_stake` the rest, and both return to the live code's values when the loan settles.
+- The deposit price does not move at park: a loan's pending take leaves `pending_take` in the same
+  transaction as its `new_coins` enter `total_coins`.
+- The fine charge only moves coins from the borrower to the pool and the burn, and only the elector can
+  move the reference: coins sent to a loan, before or after it is deployed, and values attached to manual
+  pulls do not change it.
+- Exits are not slowed by a recorded deficit: there is no exit pricing or pause while `deficit > 0`. That is
+  a documented trade-off, not a guard.
+- `calculate_min_coins` counts a settled loan's `new_coins` twice while its round is between `staked` and
+  `recovering`, which is the safe direction but hides a real shortfall of the same size in `get_surplus`.
+  Mid-round surplus is low by the rewards already booked. `total_recovered` is unchanged for this, because
+  readers depend on it.
 
 ### Loan economics
 
@@ -119,10 +323,13 @@ key are `floor(F × 2^48 / L)`, the low 80 are the smaller-loan-wins tie-break a
 share no longer enters the key, because it is the same for every request. A bid whose rate is not below
 1/256 per GRAM is refused with `err::invalid_parameters` (109), so the key cannot saturate.
 
-What a borrower used to promise the pool is now one governor-set number, the pool floor rate
-`r_pool` (nanoGRAM per GRAM lent, stored in the 24 bits that held `min_efficiency`). A request snapshots
-it applied to its loan, `m = ceil(r_pool × L / 10^9)`, in its `min_payment` slot, and the pool's take is
-still `max(m, contractual share)`. A top-up does not scale `m` (see *The top-up is share-only*); only a
+What a borrower used to promise the pool is now one number worked out from the measured rates, the pool floor
+rate `r_pool = ceil(max(ρ_last, ρ_prev) × (65535 − reward_share) / 65535)` (nanoGRAM per GRAM lent; index 34 of
+`get_treasury_state`). It was a governor constant, in the 24 bits that held `min_efficiency`, until the measured
+floor; the code no longer reads those bits and keeps them as they are for a rollback. A request snapshots the
+floor applied to its loan, `m = ceil(max(ρ_last, ρ_prev) × L × (65535 − b) / (65535 × 10^9))`, in its
+`min_payment` slot, and the pool's take is still `max(m, contractual share)` (except for a fully charged answer,
+see *Who pays the floor*). A top-up does not scale `m` (see *The top-up is share-only*); only a
 tail fill does. A loan the elector
 returns unelected pays the pool `m` out of collateral, so holding capacity that earns nothing costs the
 holder. When borrowers compete, the extra money goes to Hipo through the seat fee and not to the pool.
@@ -151,25 +358,57 @@ collateral sets no limit on a top-up. If config 40 rose after the bid and even `
 the loan gets no top-up. `recover_stake_result` still bounds what it collects at `reward + stake_amount`,
 as a last guard.
 
-**Loan size limits.** The governor sets one number, the minimum loan (`min_request_stake` in
-`auction_floors`, whole GRAM). The stake ceiling follows from it and config 17 of the network:
+**Loan size limits.** Two stored numbers, both in whole GRAM and kept in `auction_floors`: the minimum
+loan (`min_request_stake`) and the maximum stake (`max_stake_limit`, 0 for none), which sits in the slot of
+the retired `stake_cap_floor`. The stake ceiling has three terms:
 
-    stake ceiling = min(floor(minimum loan × 10^9 × max_stake_factor / 65536), max_stake)      (config 17)
+    stake ceiling = min(floor(minimum loan × 10^9 × max_stake_factor / 65536), max_stake,       (config 17)
+                        maximum stake × 10^9)
 
-It is 4.5 times the minimum loan on mainnet, the elector's own rule (it elects at most 4.5 times the
-smallest elected stake), so the minimum loan is kept close to the lowest stake a newcomer could be elected
-with (the electable line). `request_loan_v2` refuses a bid when the loan is below the minimum loan (exit
-102), when the loan plus collateral is above the stake ceiling (exit 109), or when the max_factor signed
-in its stake message is below config 17's (exit 109). A non-zero `max_stake` below the stake ceiling is
-raised to it and the request stores the raised value; 0 still means no cap of the borrower's own. A
-revision is a new bid under the same checks, and nothing lands after the close. The slot that held
-`stake_cap_floor` is retired: always 0, never read, and the setter refuses anything else.
-`set_auction_floors_v2` and `set_min_loan` also refuse a minimum loan of 0 and one whose stake ceiling is
-under config 17's `min_stake` plus 1 GRAM. The governor may set any value. The halter may only raise the
-minimum loan, with `set_min_loan`, and a raise by anyone lands only while bids are open: from the close
-until the next round starts the treasury refuses it with exit 113. So decide never runs under a minimum
-higher than the one bidders saw at the close. A raise refuses later bids below the new minimum; requests
-already standing stay. See `docs/specs/2026-12-12-loan-size-limits.md` and
+The first term is 4.5 times the minimum loan on mainnet, the elector's own rule (it elects at most 4.5 times
+the smallest elected stake). The elector pays nothing on a validator's stake above that multiple of the
+smallest elected stake and hands it back, so a loan at the top of the range is partly elected as soon as one
+validator below the minimum loan is elected. The maximum stake is the margin: with a minimum loan of 700,000
+and a maximum stake of 3,000,000, a loan is fully used while the smallest elected validator has at least
+about 667,000 GRAM. It limits the whole stake (loan, top-up and collateral). With a maximum of 0 nothing
+changes from the first two terms. Keeping the factor term means that if `max_stake_factor` ever falls, a loan
+at the top is still protected without a governance action.
+
+`request_loan_v2` refuses a bid when the loan is below the minimum loan (exit 102), when the loan plus
+collateral is above the stake ceiling (exit 109), or when the max_factor signed in its stake message is below
+config 17's (exit 109). A non-zero `max_stake` below the stake ceiling is raised to it and the request stores
+the raised value; 0 still means no cap of the borrower's own. A revision is a new bid under the same checks,
+and nothing lands after the close. Decide's top-up room and both setters use the same ceiling. The tail fill
+does not check it, so standing bids above a cut ceiling are not refused (that is the decoy problem the loan
+size limits spec closes). Settlement never reads either limit, so a decided loan cannot change.
+
+`set_loan_limits` (minimum loan and maximum stake together) replaces `set_min_loan`, which the router now
+refuses with `err::invalid_op`, and so does `set_auction_floors_v2`, which carried the pool floor rate with the
+same two values: the floor follows the measured rates now, so one op sets the limits. Only the governor may send
+it (the halter is refused with `err::access_denied`), with any values that pass these checks:
+
+- the minimum loan is above 0;
+- a non-zero maximum stake is at least 1.1 times the minimum loan, so a typo such as 3000 for 3,000,000 does
+  not refuse every bid;
+- the resulting ceiling is at least config 17's `min_stake` plus 1 GRAM.
+
+Each check compares the message's new values with each other, never with the stored ones, so one message can
+move both limits down together.
+
+Timing: a change of either limit (a value that differs from the stored one) is refused with exit 113 from the
+close until the round starts, because it would change who is lent or how the top-ups fall at decide. Before the
+close any change is accepted. A bid standing above a lowered ceiling is lent at its own size if it fits, with no
+top-up, and a bid below a raised minimum is treated as after a raise today.
+
+The limits are the governor's alone, so a wrong value cannot come from the halter. A wrong governor value can
+still refuse every bid, leave pool coins unlent by lowering the maximum, or set a range whose top is above 4.5
+times the smallest elected stake; it cannot move pool principal or change a loan already decided. An order
+prepared earlier sets the limits it carries when it lands (a maximum of 0 brings the 3,150,000 ceiling back),
+so read indices 29 and 30 again before the last signature. The write keeps the top 24 bits of
+`auction_floors` (the old pool floor rate) as they are, so a rollback to `bd1bec3c` finds the floor the
+multisig last set. See
+`docs/specs/2026-12-16-recovery-retry-and-governance-guards.md` (Decision 12),
+`docs/specs/2026-12-12-loan-size-limits.md` and
 `docs/specs/2026-12-14-close-ends-revisions-and-halter-min-loan.md`.
 
 **The tail fill.** In `decide_loan_requests`, a bid with `L ≤ available` is lent whole, in rank order. The
@@ -200,23 +439,22 @@ excess stays in `left` for the loans after it, which have more room per GRAM by 
 that fails the fine check (whole room or none) takes nothing and its share flows on the same way. Only when
 every accepted loan is full does anything stay on the balance for the next round.
 
-**The auction has floors.** Three governor-set values, set together with `set_auction_floors_v2`, are
-applied in `request_loan_v2`:
+**The auction has floors.** Two values, set together with the governor's `set_loan_limits`, are applied in
+`request_loan_v2`, besides the pool floor rate `r_pool` described above (it follows the measured rates and has
+no setting; the 24 bits that held it are kept only for a rollback):
 
-- the pool floor rate `r_pool`, described above. It replaces `min_efficiency` and no longer refuses a
-  bid. It sets what every loan owes the pool at least, per GRAM lent. It changes only in the fee-change
-  window, like the minimum seat rate below. 0 is off.
 - `min_request_stake` (whole GRAM): since the loan size limits it is the minimum loan `L_min`, which
   bounds the loan alone and also fixes the stake ceiling `T` (see *Loan size limits* above). It must
   be above 0.
-- the third value, once `stake_cap_floor`, is retired and must be sent as 0. The raise of a small
-  `max_stake` is now to `T`.
+- the maximum stake (`max_stake_limit`, whole GRAM, 0 for none), once `stake_cap_floor`, the third term of
+  the stake ceiling `T`.
 
 The contract cannot see the next election's floor or limit when a request arrives, so `L_min` is the
 governor's to keep current. See `docs/specs/2026-09-28-auction-floors-and-forced-accrual.md` and
 `docs/specs/2026-12-12-loan-size-limits.md`.
 
-The old ops `request_loan`, `set_seat_fee` and `set_auction_floors` are refused with `err::invalid_op`.
+The old ops `request_loan`, `set_seat_fee`, `set_auction_floors` and `set_auction_floors_v2` are refused with
+`err::invalid_op`.
 The units of the new setters differ from the old ones, so a multisig transaction built with the old
 units fails and does not set a wrong value.
 
@@ -233,7 +471,7 @@ From the close until `participate_since`, every `request_loan_v2` is refused wit
 bounced: a new bid and a revision of a standing request alike, whatever it asks for. The refusal
 comes before any state is written, so the standing request is unchanged. Before the close a revision
 may move in any direction and is priced at the current reward share, borrower fee rate and pool floor
-rate, and checked against the minimum seat rate, like a new bid.
+(from the measured rates), and checked against the minimum seat rate, like a new bid.
 
 In the last window, the last 15 minutes before `participate_since`, nobody could answer an extension, so
 a revision may not lower its loan or its exact seat fee rate (`seat_fee × old_loan_amount` below
@@ -337,7 +575,7 @@ owing rounds are already owed in the pool's value makes the depositor pay for it
 the settlement leaves the depositor's value unchanged and the holders whose coins were lent keep all
 of the reward.
 
-**Deposit pricing from recent rewards.** The pool floor `m` is set by hand and sat below the real take in
+**Deposit pricing from recent rewards.** The pool floor `m` was set by hand and sat below the real take in
 every back-tested round, so a timed deposit took the difference from holders. Since
 `docs/specs/2026-12-12-deposit-price-from-recent-rewards.md` the pending take of a loan follows what the
 network really pays:
@@ -345,26 +583,26 @@ network really pays:
 - **Measured rates.** The treasury keeps `ρ_last` and `ρ_prev` in `loan_config`, in nanoGRAM per GRAM of
   weighted lent amount, `(L + A) × (65535 − b) / 65535` with `b` the borrower share stored in the request.
   When a round settles, the loans that were paid from their share of the reward (measured loans: elected,
-  the pool's share of the reward above both their floor and 1 GRAM, since an unelected loan comes back
-  with a little unspent gas) give a new rate, the pool's gain per GRAM of weighted lent amount grossed up
-  by the governance fee. It is capped at a quarter above the higher of the last two rates, so one odd
+  a fully charged answer whose take is above 1 GRAM; no other answer is measured) give a new rate, the pool's gain per GRAM of weighted lent amount grossed up
+  by the governance fee. It is capped at a quarter above and a tenth below the higher of the last two rates, so one odd
   round cannot move the price far. `ρ_prev ← ρ_last ← new`. A round with no measured loan changes nothing.
 - **Pricing rate.** When `distribute` opens a round for lending it fixes
-  `ρ_p = ceil(max(ρ_last, ρ_prev, grossed floor rate) × (65535 + μ) / 65535)` in the participation, where
-  `μ` is the margin (out of 65535, 1311 or 2% by default, at most 6554) and the grossed floor rate is
-  `ceil(r_pool × 65535 / (65535 − reward_share))`. A later change of the margin or the rates does not
+  `ρ_p = ceil(max(ρ_last, ρ_prev) × (65535 + μ) / 65535)` in the participation, where `μ` is the margin
+  (out of 65535, 1311 or 2% by default, at most 6554). With no history `ρ_p` is 0. A later change of the margin or the rates does not
   reprice a round once it is open.
 - **Pending take of a loan.** `k = max(m, ceil(ρ_p × (L + A) × (65535 − b) / (65535 × 10^9)))`.
-- **The floor bounds the price.** A gift to an unelected loan's contract can make it a measured loan and
-  pull the rate down, but it costs about the loan's floor take, and `ρ_p` never falls below the grossed
-  floor rate. So the pool floor rate must never be set near 0 (deposit pricing spec, *Operating rule*).
+- **The floor bounds the price.** A gift to an unelected loan's contract can make it a measured loan only if
+  its share passes its floor, which is the pool's take at the current rate, so the gift cannot pull the rate
+  below it. Only a fully charged answer is measured without passing the floor, and it earned the network's
+  yield.
 - **The governor's setter.** `set_deposit_pricing` sets the margin, the two rates, or both; a part left
   out keeps its value. It is for seeding the rates after the upgrade and for a change in the network's
   reward that two rounds cannot follow. `scripts/setDepositPricing.ts` guards the rates against a typo.
 
 The participation record gains a tail after `pending_take`: `ρ_p` (24 bits), `W` and `G` (coins), the
-weighted lent amount and the pool's gain of the measured loans recovered so far. A record packed before
-the tail reads 0, 0, 0.
+weighted lent amount and the pool's gain of the measured loans recovered so far. A second tail follows it,
+`reference_yield` (64 bits, nanoGRAM of elector reward per GRAM of stake): the best yield among the round's
+elected loans whose answers have parked. A record packed before a tail reads 0 for it.
 
 **The decide window.** While a participation is `distributing`, its loans are still entering accrued,
 so its `pending_take` is not complete. `deposit_coins` then throws `err::deciding_loans` (111). A
@@ -410,16 +648,24 @@ and `withdraw_surplus` cannot reach it either. See
 ## Governance and operations
 
 Two privileged roles live in the treasury extension: the **governor** (parameter changes,
-upgrades, surplus withdrawal, profit recipient) and the **halter** (emergency stop, and raising the assumed fine and the minimum loan, never lowering them). Key
+upgrades, surplus withdrawal, profit recipient) and the **halter** (emergency stop, raising the assumed fine but never lowering it, and retrying stake recovery and the parked batch). Key
 operations, each with a graph and a script in `scripts/`:
 
 - Governor handover is two-step with a 24-hour delay (`propose_governor` →
   `accept_governance`).
-- `set_stopped` halts new deposits; `set_governance_fee`, `set_borrower_fee`, `set_seat_rate`, `set_auction_floors_v2`, `set_reward_share` and `set_rounds_imbalance` tune
+- `set_stopped` halts new deposits; `set_governance_fee`, `set_borrower_fee`, `set_seat_rate`, `set_loan_limits`, `set_reward_share` and `set_rounds_imbalance` tune
   economics. `set_reward_share` sets the borrower's contractual share of every loan's reward, and
   therefore the pool's floor; borrowers do not bid it.
 - Upgrades: `upgrade_code` for the treasury itself (see `scripts/upgrade_treasury.md` for
-  the procedure), `proxy_upgrade_code` for the parent, and per-user wallet upgrades
+  the procedure). The treasury refuses it with `err::deciding_loans` while a round is `distributing` and
+  its `round_since` is still in the future, because new code that reads the in-flight decide state
+  differently would throw in the next continuation and the self-message chain cannot be restarted. A round
+  still `distributing` after its own `round_since` is wedged anyway, so it does not block the upgrade that
+  repairs it. `distribute`'s too-late branch, which refunds every request of a round whose
+  `participate_in_election` came after `round_since`, runs its chain in `distributing` after
+  `round_since`, so the run-book's check that no round is `distributing` stays for that case. An upgrade
+  while a `settle_parked_loans` chain runs is not guarded: `retry_settle_parked` resumes it afterwards,
+  since the chain's state is in the round and its messages. `proxy_upgrade_code` for the parent, and per-user wallet upgrades
   (`send_upgrade_wallet` / `migrate_wallet`) with `old_parents` allowing balances to merge
   from a previous parent.
 - `gift_coins` donates GRAM to the pool (raises the rate for everyone).
@@ -460,8 +706,8 @@ the state already committed — so sending early against it does not throw, it t
 branch. Anything timing itself against that boundary needs a margin, because `now()` there is the
 `gen_utime` of whichever block collated the message and can precede the send. Withholding the message instead
 would strand that collateral for as long as the halt lasted. And the retries (`retry_recover_stakes`, `retry_burn_all`,
-`retry_mint_bill`) are deliberately *not* automated: they are internal, governor-or-halter gated,
-and `retry_burn_all` encodes a judgment that belongs to a person.
+`retry_mint_bill`) are deliberately *not* automated: they are internal, governor-or-halter gated
+(`retry_burn_all` and `settle_lost_loans` governor only), and both encode a judgment that belongs to a person.
 
 ### Repairing a wedged burn chain
 
@@ -532,7 +778,7 @@ The treasury's persistent state is split three ways to keep gas low on hot paths
   `stopped` flag. Every transaction loads and stores it.
 - **The loan config** (`unpack_loan_config` / `pack_loan_config`), a ref in the root: the settings
   only the loan side reads — `governance_fee`, `borrower_fee`, `reward_share`, `rounds_imbalance`, the
-  three auction floors (the pool floor rate among them), the minimum seat rate in the `seat_fee` slot, `seat_fee_recipient` — and `loan_codes`. Only the lending handlers open it (`request_loan_v2`, the
+  the auction floors (the old pool floor rate bits, unread, then the two loan limits), the minimum seat rate in the `seat_fee` slot, `seat_fee_recipient` — and `loan_codes`. Only the lending handlers open it (`request_loan_v2`, the
   decide chain, `process_loan_requests`, stake recovery, `send_message_to_loan`), for one cell load
   each. Being a root field, it is written back by `recv_internal`'s trailing `save_data()`, so a setter
   cannot forget to persist it. A new loan-side field belongs here; the cell has about 880 bits and
@@ -603,7 +849,8 @@ It has 39 values since the loan size limits, share-only top-up and deposit prici
 38 are `ρ_last`, `ρ_prev`, the margin `μ` and the assumed fine part `f_g`, read as −1 by the wrapper from a
 treasury that returns 35. The participation records in the dictionary at index 7 grow by a tail after
 `pending_take`, and `loan_config` by the same four values after the seat fee recipient. Index 29 keeps its
-position and now means the minimum loan, and index 30 (once `stake_cap_floor`) is retired.
+position and now means the minimum loan. Index 30 (once `stake_cap_floor`) is the stored maximum stake in
+whole GRAM, 0 for none: the stored limit, not the computed ceiling. The getter keeps its 39 values.
 
 It deliberately does *not* mirror storage order any more. Putting `deficit`, `round_duration` and
 `last_settled_round` in their storage positions rather than at the end was a breaking change for every

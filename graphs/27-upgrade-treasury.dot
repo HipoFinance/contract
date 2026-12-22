@@ -1,5 +1,5 @@
 digraph {
-    label="the current governor upgrades the code of the treasury"
+    label="the current governor upgrades the code of the treasury (refused with exit 111 while a round is distributing and its round_since is still ahead)"
     node [ colorscheme=pastel19 style=filled ]
 
     /* Entities */

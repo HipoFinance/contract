@@ -10,6 +10,7 @@ import {
     getElector,
     setConfig,
     updateFeeConfig,
+    measuredRatesForFloor,
 } from './helper'
 import { config, err, op } from '../wrappers/common'
 import {
@@ -116,7 +117,8 @@ describe('Deposit Price', () => {
             // Since the seat fee auction the pool's minimum is the pool floor, a rate for every bid: here
             // ceil(1333334 * 300000 / 10^9) = 400.0002 GRAM on each 300000 loan, the minimum the bids below
             // used to state.
-            poolFloorRate: POOL_FLOOR_RATE,
+            ...measuredRatesForFloor(POOL_FLOOR_RATE),
+            minSeatRate: 0n,
         }
         const fresh = Treasury.createFromConfig(treasuryConfig, code)
         const init = fresh.init
@@ -446,13 +448,17 @@ describe('Deposit Price', () => {
         expect(d.tokens).toBeLessThan((d.coins * T) / C)
 
         await hold(round)
-        await credit(round, (r) => r.minPayment) // the round pays only its floor, less than its k
+        // the round pays a reward equal to its floor, less than its k. A lone elected loan is fully charged, so the
+        // pool takes its share of that reward and the floor is waived
+        await credit(round, (r) => r.minPayment)
         const before = await treasury.getTreasuryState()
         await finish(round)
         const after = await treasury.getTreasuryState()
-        // the round booked B, its floor net of the fee, below the P_net the depositor paid for
+        // the round booked B, the pool's share of that reward net of the fee (within gas of it: the reward is
+        // net of gas), below the P_net the depositor paid for
         const B = after.totalCoins - before.totalCoins
-        expect(B).toEqual(net(request.minPayment, TEN_PERCENT))
+        const shareNet = net((request.minPayment * (65535n - 1799n)) / 65535n, TEN_PERCENT)
+        expect(B).toBeBetween(shareNet - toNano('2'), shareNet + toNano('2'))
         expect(await treasury.getPendingTake()).toEqual({ pendingTake: 0n, deciding: false })
 
         // the depositor's value is c (C + c + B) / (C + c + P_net): it paid the gap c (P_net - B) / (C + c + P_net)
@@ -662,7 +668,7 @@ describe('Deposit Price', () => {
     // Pending take through the states
     // ---------------------------------------------------------------------------------------------
 
-    it('should keep the pending take through every state, and drop each loan as it is recovered', async () => {
+    it('should keep the pending take through every state, and drop both loans in the settling batch', async () => {
         await deploy()
         const staker = await account('staker')
         await deposit(staker, toNano('700000'))
@@ -716,14 +722,15 @@ describe('Deposit Price', () => {
             const p = (await treasury.getTreasuryState()).participations.get(round.until)
             if (p == null) break // last_bill_burned removed the settled round
             await look()
-            if (bodyOp(op.recoverStakeResult)(tx.inMessage.body)) recovered.push(must(p.pendingTake))
+            const body = tx.inMessage.body
+            if (bodyOp(op.recoverStakeResult)(body) || bodyOp(op.settleParkedLoans)(body)) {
+                recovered.push(must(p.pendingTake))
+            }
         }
         expect(walk[0].slice(0, 2)).toEqual([ParticipationState.Recovering, m1 + m2]) // finish_participation
         expect(walk[1].slice(0, 2)).toEqual([ParticipationState.Recovering, m1 + m2]) // recover_stakes
-        // minus each loan as it is recovered, 0 after the last; the order is the recovery order
-        expect(recovered).toHaveLength(2)
-        expect([m1 + m2 - recovered[0], recovered[0]].sort()).toEqual([m1, m2].sort())
-        expect(recovered[1]).toEqual(0n)
+        // the parked answers leave it as it is, and the batch, one message for two loans, takes off both
+        expect(recovered).toEqual([m1 + m2, m1 + m2, 0n])
         for (const [state, p] of walk.slice(recovered.length + 2)) {
             expect(state === ParticipationState.ReadyToBurn || state === ParticipationState.Burning).toBe(true)
             expect(p).toEqual(0n)
@@ -796,7 +803,10 @@ describe('Deposit Price', () => {
     it('should charge a round trip across a settlement that pays only its floor the gap to its k', async () => {
         const now = await roundTrip((r) => r.minPayment)
         const pNet = net(now.P, GOVERNANCE_FEE)
-        expect(now.booked).toEqual(net(now.m, GOVERNANCE_FEE)) // the take was the floor
+        // the take was the pool's share of a reward equal to the floor (a lone elected loan is fully charged, so the
+        // floor is waived), within gas of it
+        const shareNet = net((now.m * (65535n - 1799n)) / 65535n, GOVERNANCE_FEE)
+        expect(now.booked).toBeBetween(shareNet - toNano('2'), shareNet + toNano('2'))
         expect(now.booked).toBeLessThan(pNet)
         // the depositor gets back what was deposited less c (P_net - B) / (C + c + P_net), which the holders keep
         const gap = (now.c * (pNet - now.booked)) / (now.C + now.c + pNet)

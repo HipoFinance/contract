@@ -3,7 +3,16 @@ import { compile } from '@ton/blueprint'
 import { Blockchain, SandboxContract, SendMessageResult, TreasuryContract, createShardAccount } from '@ton/sandbox'
 import '@ton/test-utils'
 import { Address, Cell, Dictionary, Message, beginCell, toNano } from '@ton/core'
-import { bodyOp, createNewStakeMsg, createVset, getElector, setConfig, updateFeeConfig } from './helper'
+import {
+    bodyOp,
+    createNewStakeMsg,
+    createVset,
+    getElector,
+    measuredFloorFor,
+    measuredRatesForFloor,
+    setConfig,
+    updateFeeConfig,
+} from './helper'
 import { config, err, op } from '../wrappers/common'
 import {
     Request,
@@ -77,6 +86,9 @@ function maxPunishment(p: Punishment | null, stake: bigint): bigint {
 }
 
 const ceilDiv = (a: bigint, b: bigint) => (a + b - 1n) / b
+// A bid's min_payment when the measured rates are those of `poolFloorRate` (see makeEnv): the pool's take of the rate
+// on the loan, at the reward share of 1799, rounded up.
+const floorFor = measuredFloorFor
 const min = (a: bigint, b: bigint) => (a < b ? a : b)
 const max = (a: bigint, b: bigint) => (a > b ? a : b)
 
@@ -120,6 +132,7 @@ describe('Seat Auction', () => {
     let electorCode: Cell
     let treasuryCode: Cell
     let previousCode: Cell
+    let previousLoanCode: Cell
     let parentCode: Cell
     let walletCode: Cell
     let collectionCode: Cell
@@ -142,6 +155,7 @@ describe('Seat Auction', () => {
         blockchainLibs = buildBlockchainLibraries([mainWalletCode, mainCollectionCode, mainBillCode, mainLoanCode])
         previousCode = Cell.fromBoc(readFileSync(__dirname + '/fixtures/treasury-b8a49e87-code.boc'))[0]
         expect(previousCode.hash().toString('hex').startsWith('b8a49e87')).toBe(true)
+        previousLoanCode = Cell.fromBoc(readFileSync(__dirname + '/fixtures/loan-e0b8d215-code.boc'))[0]
     })
 
     interface Env {
@@ -156,6 +170,7 @@ describe('Seat Auction', () => {
     }
 
     interface EnvOptions {
+        // the pool floor follows the measured rates now: this seeds both with the rate that gives this floor rate
         poolFloorRate?: bigint
         minSeatRate?: bigint
         borrowerFee?: bigint
@@ -223,7 +238,7 @@ describe('Seat Auction', () => {
                     oldParents: Dictionary.empty(Dictionary.Keys.BigUint(256), emptyDictionaryValue),
                     midRate: billion,
                     midRound: 0n,
-                    poolFloorRate: opts.poolFloorRate ?? 0n,
+                    ...(opts.poolFloorRate === undefined ? {} : measuredRatesForFloor(opts.poolFloorRate)),
                     minSeatRate: opts.minSeatRate ?? 0n,
                     seatFeeRecipient: recipient.address,
                 },
@@ -498,7 +513,7 @@ describe('Seat Auction', () => {
     })
 
     // Criterion 4
-    it('should refuse the old request_loan, set_seat_fee and set_auction_floors with invalid_op and change nothing', async () => {
+    it('should refuse old request_loan, set_seat_fee and both set_auction_floors ops, changing nothing', async () => {
         const e = await makeEnv({ poolFloorRate: 585938n, minSeatRate: 50000n })
         const round = await openRound(e, G(300000))
         const before = await treasuryData(e)
@@ -532,6 +547,14 @@ describe('Seat Auction', () => {
             stakeCapFloor: 0n,
         })
         expect(r3.transactions).toHaveTransaction({ to: e.treasury.address, success: false, exitCode: err.invalidOp })
+        // set_auction_floors_v2 is refused the same way since the pool floor follows the measured rates
+        const r4 = await e.treasury.sendSetAuctionFloorsV2(e.governor.getSender(), {
+            value: '0.1',
+            poolFloorRate: 585938n,
+            minRequestStake: 10000n,
+            maxStakeLimit: 0n,
+        })
+        expect(r4.transactions).toHaveTransaction({ to: e.treasury.address, success: false, exitCode: err.invalidOp })
 
         expect(await treasuryData(e)).toEqual(before)
         const stateAfter = await e.treasury.getTreasuryState()
@@ -541,13 +564,15 @@ describe('Seat Auction', () => {
     })
 
     // Criterion 5
-    it('should snapshot m = ceil(r_pool * L / 10^9) and require collateral for m + b + F + P(L + S) exactly', async () => {
+    it('should snapshot min_payment from the measured rates and require exactly the collateral owed', async () => {
         const rPool = 585938n
         const e = await makeEnv({ poolFloorRate: rPool, borrowerFee: 1000n })
         const round = await openRound(e, 0n)
         const loan = G(300001) + 7n
-        const m = ceilDiv(rPool * loan, billion)
-        expect((rPool * loan) % billion).not.toEqual(0n) // the rounding is exercised
+        const m = floorFor(rPool, loan)
+        // the rounding is exercised
+        const index34 = (measuredRatesForFloor(rPool).lastMeasuredRate * 63736n + 65534n) / 65535n
+        expect((index34 * loan) % billion).not.toEqual(0n)
         const b = G(1)
         const F = G(31) + 5n
         let s = m + b + F + G(101)
@@ -670,7 +695,7 @@ describe('Seat Auction', () => {
             for (let i = 0; i < n; i++) {
                 const loan = rng.big(G(50000), G(400000))
                 const seatFee = rng.next() < 0.15 ? 0n : rng.big(0n, loan / 300n)
-                const m = ceilDiv(rPool * loan, billion)
+                const m = floorFor(rPool, loan)
                 // the least collateral that passes the request check, then a random headroom
                 let s = m + burn + seatFee + fines(punishment)[0]
                 while (s < m + burn + seatFee + maxPunishment(punishment, loan + s)) {
@@ -700,7 +725,7 @@ describe('Seat Auction', () => {
                 addr: idOf(b.who.address),
                 loan: b.loan,
                 stake: b.collateral,
-                m: ceilDiv(rPool * b.loan, billion),
+                m: floorFor(rPool, b.loan),
                 seatFee: b.seatFee,
                 burn,
                 maxStake: b.maxStake ?? 0n,
@@ -764,7 +789,7 @@ describe('Seat Auction', () => {
         const round = await openRound(e, G(900000))
         const loan = G(300000)
         const F = G(15)
-        const m = ceilDiv(rPool * loan, billion)
+        const m = floorFor(rPool, loan)
         const thin = await e.blockchain.treasury('thin')
         const thick = await e.blockchain.treasury('thick')
         // 30 GRAM over what the request check needs
@@ -824,6 +849,18 @@ describe('Seat Auction', () => {
         setConfig(e.blockchain, config.currentValidators, createVset(1n, 2n))
         await e.treasury.sendVsetChanged({ roundSince: s.round.until1 })
         const state = await e.treasury.getTreasuryState()
+        // Both runs use the loan code of the previous release, so the answers are the same to the nanoGRAM and only
+        // the treasury code differs. The previous treasury code refuses a recover_stake_result that carries an
+        // elector value, which this release's loan code appends; the current code settles an answer without one
+        // with no fine charge, as it settles every loan of an older round.
+        {
+            const loanContract = await e.blockchain.getContract(s.loan)
+            const shardAccount = loanContract.account
+            const loanState = shardAccount.account?.storage.state
+            if (loanState?.type !== 'active') throw new Error('no loan')
+            loanState.state.code = previousLoanCode
+            loanContract.account = shardAccount
+        }
         if (code === previousCode) {
             // the code before the deposit pricing bundle cannot hold its loan_config blocks or record tails
             Object.assign(state, { lastMeasuredRate: -1n, previousMeasuredRate: -1n, margin: -1n, assumedFine: -1n })
@@ -868,7 +905,7 @@ describe('Seat Auction', () => {
         // the top-up is at most the loan itself, and leaves F and m as bid
         expect(s.staked.accrueAmount).toEqual(G(300000))
         expect(s.staked.seatFee).toEqual(G(30))
-        expect(s.staked.minPayment).toEqual(ceilDiv(585938n * G(300000), billion))
+        expect(s.staked.minPayment).toEqual(floorFor(585938n, G(300000)))
 
         // the clock is pinned, so that both runs pay the same storage fees
         const at = Math.floor(Date.now() / 1000) + 10
@@ -973,21 +1010,20 @@ describe('Seat Auction', () => {
         const round = await openRound(e, G(900000))
         const a = await e.blockchain.treasury('reviser')
         await bid(e, round, a, { loan: G(300000), seatFee: G(30), collateral: G(2000) })
-        const m0 = ceilDiv(rPool * G(300000), billion)
+        const m0 = floorFor(rPool, G(300000))
         expect((await e.treasury.getLoanRequest(round.until1, a.address)).minPayment).toEqual(m0)
         pastClose(e, round)
-        // past the close is the fee-change window: both rates may change now, the minimum above a's rate
+        // past the close is the fee-change window: the minimum above a's rate
         const r1 = await e.treasury.sendSetSeatRate(e.governor.getSender(), {
             value: '0.1',
             minSeatRate: 200000n,
             recipient: e.recipient.address,
         })
         expect(r1.transactions).toHaveTransaction({ to: e.treasury.address, success: true })
-        const r2 = await e.treasury.sendSetAuctionFloorsV2(e.governor.getSender(), {
+        // the measured rates move with a settlement, so the floor of a later bid is not this request's
+        const r2 = await e.treasury.sendSetDepositPricing(e.governor.getSender(), {
             value: '0.1',
-            poolFloorRate: 900000n,
-            minRequestStake: 10000n,
-            stakeCapFloor: 0n,
+            rates: { lastMeasuredRate: 900000n, previousMeasuredRate: 900000n },
         })
         expect(r2.transactions).toHaveTransaction({ to: e.treasury.address, success: true })
         // a revision to 250k at the same exact rate is refused, and the request keeps its pool floor
@@ -1074,37 +1110,18 @@ describe('Seat Auction', () => {
         expect(state.seatFee).toEqual(0n)
     })
 
-    it('should change the pool floor rate only in the window, and raise the minimum loan only outside it', async () => {
+    it('should change the loan size limits only outside the window, and refuse set_auction_floors_v2', async () => {
         const e = await makeEnv({ poolFloorRate: 585938n })
         await openRound(e, 0n)
-        const outside = await e.treasury.sendSetAuctionFloorsV2(e.governor.getSender(), {
-            value: '0.1',
-            poolFloorRate: 600000n,
-            minRequestStake: 10000n,
-            stakeCapFloor: 0n,
-        })
-        expect(outside.transactions).toHaveTransaction({
-            to: e.treasury.address,
-            success: false,
-            exitCode: err.seatFeeChangeWindow,
-        })
-        const floorsOnly = await e.treasury.sendSetAuctionFloorsV2(e.governor.getSender(), {
-            value: '0.1',
-            poolFloorRate: 585938n,
-            minRequestStake: 280000n,
-            stakeCapFloor: 0n,
-        })
-        expect(floorsOnly.transactions).toHaveTransaction({ to: e.treasury.address, success: true })
+        const set = (minLoan: bigint, maxStakeLimit = 0n) =>
+            e.treasury.sendSetLoanLimits(e.governor.getSender(), { value: '0.1', minLoan, maxStakeLimit })
+        const limits = await set(280000n)
+        expect(limits.transactions).toHaveTransaction({ to: e.treasury.address, success: true })
         let state = await e.treasury.getTreasuryState()
-        expect([state.poolFloorRate, state.minRequestStake, state.stakeCapFloor]).toEqual([585938n, 280000n, 0n])
+        expect([state.minRequestStake, state.maxStakeLimit]).toEqual([280000n, 0n])
         expect(state.minEfficiency).toEqual(0n)
 
-        const capBelowStake = await e.treasury.sendSetAuctionFloorsV2(e.governor.getSender(), {
-            value: '0.1',
-            poolFloorRate: 585938n,
-            minRequestStake: 280000n,
-            stakeCapFloor: 1000n,
-        })
+        const capBelowStake = await set(280000n, 1000n)
         expect(capBelowStake.transactions).toHaveTransaction({
             to: e.treasury.address,
             success: false,
@@ -1112,39 +1129,36 @@ describe('Seat Auction', () => {
         })
 
         intoEmptyWindow(e)
-        // inside the window a raise of the minimum is refused, a rate change that lowers it is accepted
-        const raiseInside = await e.treasury.sendSetAuctionFloorsV2(e.governor.getSender(), {
+        // inside the window a change of either loan size limit is refused, a lowering included; the same pair as
+        // stored is no change
+        for (const [minLoan, maxStakeLimit] of [
+            [280001n, 0n],
+            [279999n, 0n],
+            [280000n, 3000000n],
+        ] as const) {
+            const changed = await set(minLoan, maxStakeLimit)
+            expect(changed.transactions).toHaveTransaction({
+                to: e.treasury.address,
+                success: false,
+                exitCode: err.seatFeeChangeWindow,
+            })
+        }
+        const same = await set(280000n)
+        expect(same.transactions).toHaveTransaction({ to: e.treasury.address, success: true })
+        // the retired setter is refused inside the window and outside it
+        const retired = await e.treasury.sendSetAuctionFloorsV2(e.governor.getSender(), {
             value: '0.1',
-            poolFloorRate: 585938n,
-            minRequestStake: 280001n,
-            stakeCapFloor: 0n,
+            poolFloorRate: 600000n,
+            minRequestStake: 280000n,
+            maxStakeLimit: 0n,
         })
-        expect(raiseInside.transactions).toHaveTransaction({
+        expect(retired.transactions).toHaveTransaction({
             to: e.treasury.address,
             success: false,
-            exitCode: err.seatFeeChangeWindow,
+            exitCode: err.invalidOp,
         })
-        const inside = await e.treasury.sendSetAuctionFloorsV2(e.governor.getSender(), {
-            value: '0.1',
-            poolFloorRate: (1n << 24n) - 1n,
-            minRequestStake: 10000n,
-            stakeCapFloor: 0n,
-        })
-        expect(inside.transactions).toHaveTransaction({ to: e.treasury.address, success: true })
         state = await e.treasury.getTreasuryState()
-        expect(state.poolFloorRate).toEqual((1n << 24n) - 1n)
-        // a rate change together with a raise is refused inside the window too
-        const both = await e.treasury.sendSetAuctionFloorsV2(e.governor.getSender(), {
-            value: '0.1',
-            poolFloorRate: 585938n,
-            minRequestStake: 20000n,
-            stakeCapFloor: 0n,
-        })
-        expect(both.transactions).toHaveTransaction({
-            to: e.treasury.address,
-            success: false,
-            exitCode: err.seatFeeChangeWindow,
-        })
+        expect([state.minRequestStake, state.maxStakeLimit]).toEqual([280000n, 0n])
     })
 
     // -----------------------------------------------------------------------------------------------
@@ -1163,7 +1177,7 @@ describe('Seat Auction', () => {
             const round = await openRound(e, G(900000))
             const thin = await e.blockchain.treasury('thin')
             const thick = await e.blockchain.treasury('thick')
-            const m = ceilDiv(rPool * thinLoan, billion)
+            const m = floorFor(rPool, thinLoan)
             // 30 GRAM over what the request check needs; T binds this loan's room, so it is water-filled first
             const thinStake = m + F + G(101) + G(30)
             await bid(e, round, thin, { loan: thinLoan, seatFee: F, collateral: thinStake })
@@ -1192,7 +1206,7 @@ describe('Seat Auction', () => {
                         addr: idOf(thick.address),
                         loan: thickLoan,
                         stake: G(1000),
-                        m: ceilDiv(rPool * thickLoan, billion),
+                        m: floorFor(rPool, thickLoan),
                         seatFee: thickF,
                         burn: 0n,
                         maxStake: 0n,

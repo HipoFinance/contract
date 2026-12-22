@@ -138,6 +138,165 @@ verifier.ton.org does not list yet, paying its testnet fee from a wallet of its 
 `tools/verify.ts` covers setup: the wallet, and the FunC version the verifier compiles with.
 Verification is per code hash, so every upgrade needs it again; code already listed costs nothing.
 
+## The Recovery Release
+
+> **Not deployed.** From `bd1bec3c…` (the December 2026 bundle, live since 2026-12-16). Spec
+> `docs/specs/2026-12-16-recovery-retry-and-governance-guards.md`. It puts back a "not yet" answer from
+> the elector, settles a round's loans in one batch and charges a fine to the borrower that earned it,
+> adds a stored maximum stake (`set_loan_limits` replaces `set_min_loan`), makes `retry_burn_all`
+> governor only, and refuses `upgrade_code` while a round is `distributing`. Gaps 1 and 2 of the spec are
+> not public: commit locally and push the source after the upgrade lands.
+
+The storage layout does not change. The new code reads the live storage as it is, and the only data
+migration is one new entry in `loan_codes`.
+
+### The migrator `AddLoanCode202612`
+
+`wrappers/upgrade-code-test/add_loan_code_2026_12.fc`, set as `migratorName` in `scripts/upgradeCode.ts`
+(`upgrade-code-test/AddLoanCode202612`). It throws `0xa101` while any participation is `distributing`, and
+`0xa106` while no participation has a `round_since` at or after now (see *Before sending*, step 9), and
+`0xa108` when the newest `loan_codes` entry already is the new loan code (the migrator ran before; a second
+entry would survive the rollback migrator, which removes only the newest). Then it
+adds the new loan code (`loan_code_2026_12.fc`, which reports the elector value) to `loan_codes` and changes
+nothing else. The key is the first `round_since` past every existing round and past now. A round that already
+exists keeps the code its borrowers signed their stake messages for, since a new code would give a new loan
+address and the elector would refuse every stake. Those rounds settle with no fine charge, as a loan of an
+older code does. Rounds created after the upgrade start after now and take the new code. This is also the
+guard the live code lacks: it has no check of its own for an upgrade inside a decide chain, so the migrator
+carries it for this upgrade, and the new code's own guard protects the ones after.
+
+### Before sending
+
+1. **Getter index 30 reads 0.** `scripts/showState.ts` shows it. The slot held the retired `stake_cap_floor`,
+   and the new code reads it as the maximum stake, so a non-zero value would become a limit on every bid at
+   the upgrade. Mainnet read 0 on 2026-12-19. Check again before the first signature.
+2. **The measured rates are not 0.** Indices 35 and 36 of `get_treasury_state` (`last_measured_rate` and
+   `previous_measured_rate`) must both be non-zero. The pool floor of this release is worked out from them
+   (index 34 now returns it), and with both at 0 the floor is 0 and the pricing rate is 0. Both migrators leave
+   the two rates as they are. A fresh treasury or a testnet has no history, so this holds on mainnet only.
+3. **Readers first.** Every reader that computes the stake ceiling from index 29 must read index 30 before any
+   limit is set: fleet-borrower (`StakeCeiling`, `seat.go`), the public borrower (`limits.go`, and
+   `floors.go`, which still reads index 30 as the old `stake_cap_floor` and would raise a borrower's own
+   cap to it), gauge, the sdk, poker if it shows the ceiling, and the website (the auctions page and the
+   playbook's fit calculator). The upgrade itself does not need them, because index 30 reads 0 and the
+   ceiling does not change until a limit is set. Outside operators of the public borrower cannot be made to
+   update; until they do, a bid of theirs over the stored maximum is refused.
+   The pool floor readers change too. Index 34 is `ceil(max(index 35, index 36) × (65535 − reward share) /
+   65535)`, and a request's `min_payment` is `ceil(index 34 × loan / 10^9)`, which moves when a round settles
+   (up to 25% higher or 10% lower) while bids are open; a standing bid keeps the value it was placed with.
+   fleet-borrower (`borrower/seat.go` `PoolFloor`, `seatdecide.go` `MinPayment` equality) and the public
+   borrower (`seatauction.go` `PoolFloorFor`, `request.go` `Unchanged`) must treat a `min_payment` change after
+   a settlement as no reason to resend. `scripts/setDepositPricing.ts` refuses, without its force flag, a rate
+   of 0 or one outside 90% to 125% of the current maximum, because it now moves every bid's floor. The sdk and
+   the website label index 34 as the pool floor derived from the measured rates, and know `set_min_loan` and
+   `set_auction_floors_v2` as retired (exit 107).
+4. **No participation is `distributing`.** The migrator refuses otherwise, a round left `distributing` past
+   its `round_since` included (the new code's own guard exempts such a round, this migrator does not). Check
+   it before the first signature, so the last signer does not meet the refusal. After the upgrade the code's
+   own guard does not cover `distribute`'s too-late branch, so keep this check in later run-books.
+5. **Alerts and parsers.** Check that no alert watches `total_borrowers_stake`, which rises while answers are
+   parked. Tell the explorer actions parser (opentonapi) about the trailing `elector_value` of
+   `recover_stake_result`. The poker README and the run-book page `TreasuryRoundBurnWaiting` name the halter
+   for `retry_burn_all`, and `TreasuryRoundStuck` needs the steps `retry_recover_stakes`,
+   `settle_lost_loans` and `retry_settle_parked`: update them with the release. Add an alert (gauge or poker)
+   when the measured rate (index 35) falls two settlements in a row, or more than 15% over a few settlements,
+   with a run-book page whose response is the governor's `setDepositPricing.ts` reset: a fined monopoly of
+   Hipo's elected seats can otherwise lower the floor 10% a settlement (accepted 2026-12-22).
+6. **The request fee rises.** `gas::recover_stake_result` goes from 66,000 to 100,000, so `request_loan_fee`
+   rises by 34,000 gas, at most about 14 mGRAM at 400 nanoGRAM per gas. Both borrowers read it live.
+7. **Dry run.** `scripts/upgradeCode.ts` replays the upgrade against live state and must report ok. The only
+   state change should be one more entry in `loan_codes`.
+8. **Keep the last signature away from a round's close and from `participate_since`**, as for every upgrade.
+9. **Upgrade only while the next round already has a participation** (`showState.ts` lists it, with at least
+   one bid), and not in the second that round starts. The migrator keys the new loan code past every existing round, so the next round then keeps the
+   old code. Without one the key would be now, the next round would take the new code, and a bid for it
+   signed before the upgrade, against the old code's loan address, would be rejected by the elector and
+   charged the pool floor. The migrator refuses with `0xa106` in that case, and also when the latest round
+   starts in the upgrade's own second.
+   This also sets the rollback window: from the upgrade until that round starts.
+10. **The retry is paid by its sender from this release.** `retry_recover_stakes` must carry
+   `get_retry_recover_stakes_fee(round_since)` or is refused with exit 101. Use `scripts/retryRecoverStakes.ts`,
+   which reads it and attaches it plus 0.05 GRAM; the halter's wallet needs about 0.3 GRAM per loan of the
+   round plus 0.4 GRAM.
+
+### Sending
+
+One upgrade order with the migrator, and nothing else in it. The limits come afterwards, in the order under
+*After it lands*.
+
+### After it lands
+
+1. The code hash matches, and the source is verified (`npm run verify`). Set `migratorName` in
+   `scripts/upgradeCode.ts` back to `null`.
+2. `get_treasury_state` returns 39 values, index 30 reads 0, and the ceiling is the live 3,150,000. The
+   `loan_codes` dictionary has the new entry, keyed by the first round after the upgrade.
+3. **Order of the limits: readers updated first, then the limits.** Send `set_loan_limits` with
+   `scripts/setLoanLimits.ts` as a governor order (the multisig; the halter is refused), first range 700,000 to
+   3,000,000, while bids are open: a change of either limit is refused with exit 113 from a round's close
+   until it starts. Index 29 then reads 700,000 and index 30 reads 3,000,000. There is no op for the pool
+   floor: it follows the measured rates, and index 34 shows it (about 615 GRAM per million lent at the rates of
+   2026-12-21). `set_auction_floors_v2` is refused with exit 107 like the older `set_auction_floors`.
+4. Review the range weekly. A loan is fully elected while the smallest elected validator has at least the
+   maximum stake divided by 4.5 (about 667,000 at 3,000,000). Raise the minimum only before the round's first
+   bid. An order prepared earlier carries its own limits, so read indices 29 and 30 again before its last
+   signature.
+5. After the first round settles under the new code, check one batch: every loan settled once,
+   `loan_result` arrived at the batch, and the surplus rose by the leftovers of `recover_stake_fee`.
+
+**The pool floor is no longer the governor's to set.** It follows the measured rates, and the December 2026
+bundle's operating rule (never set the pool floor near 0) no longer applies. An unelected loan is measured only
+when its share of the reward passes its `min_payment`, so a gift to its contract still costs about the floor.
+
+### Rollback window (owner decision 2026-12-20)
+
+The live code `bd1bec3c…` cannot read a new loan's `recover_stake_result` (its `end_parse` fails on the
+trailing `elector_value`, exit 9, and the round's payout is stuck), and it does not see answers parked in
+`accrued`. Its `find_code` would also keep giving every round from the new key on the new loan code, so the
+extra `loan_codes` entry must go. **The rollback migrator `upgrade-code-test/RemoveLoanCode202612` is
+mandatory.**
+
+`wrappers/upgrade-code-test/remove_loan_code_2026_12.fc` removes the newest `loan_codes` entry, only when it is
+the new loan code, and strips the reference yield's 64-bit tail from every participation record that has it (the
+live code's unpack ends right after the pricing tail). It changes nothing else. It refuses with:
+
+- `0xa101` while any participation is `distributing`;
+- `0xa102` while a round keyed at or after the new code's first round is past bidding or has a standing bid.
+  Those borrowers signed their stake messages for a new-code address; after a rollback the elector would
+  reject the stakes, and the live code charges an instant rejection the pool floor, the burn floor and the
+  seat fee;
+- `0xa103` while a recovering round has a parked answer (`accrued` not empty);
+- `0xa104` while a recovering round has a loan in `staked`: a put-back loan, which the live code would book as
+  a loss. It also shows for a moment inside a `recover_stakes` chain; send the order again later;
+- `0xa105` when the newest entry is not the new loan code, which is what a second run meets;
+- `0xa107` while the round open for bids (config 34's `utime_until`) is at or after the new code's first
+  round. A bid for it may be in flight, signed for the new-code address, before any participation shows it;
+- `0xa109` when a participation record has bits past its pricing tail that are not exactly the 64 bits of the
+  reference yield.
+
+**The rollback brings back the stored pool floor.** The new code never reads the top 24 bits of
+`auction_floors` and `set_loan_limits` keeps them, so after a rollback to `bd1bec3c…` the pool floor is the
+570,000 the multisig last set. It is a governor constant there again: compare it with the network's yield
+(index 34 of the new code, or the measured rates) and send `set_auction_floors_v2` with the value you want. Both
+migrators leave the measured rates alone, so a later roll forward finds them.
+
+So a rollback is possible **from the upgrade until the round that existed at the upgrade starts** (about 18
+hours at most), and not while a batch runs or a loan is put back. The first
+decide after the upgrade is of the round that already existed, whose loans use the old code, so it does not
+end the window. After that, fix forward with a new upgrade. A rollback build that reads both was declined:
+more code to audit, for a short window.
+
+- **Build it from the old source.** `scripts/upgradeCode.ts` compiles the `contracts/` that are checked out.
+  Put the `contracts/` of the commit that builds `bd1bec3c…` in the tree (HEAD before this release; the test
+  fixture `tests/fixtures/treasury-bd1bec3c-code.boc` is that build), keep `wrappers/upgrade-code-test/` from
+  this release for the migrator, and set `migratorName` to `upgrade-code-test/RemoveLoanCode202612`. Check
+  that the script prints the code hash `bd1bec3cca450337…` before anyone signs, and that the dry run reports
+  ok: the only change is one fewer entry in `loan_codes`.
+- The live code refuses `set_loan_limits` (an unknown op) and reads the stored maximum at index 30 as the old
+  `stake_cap_floor`, which nothing reads. A set maximum stops applying, so the ceiling is back to 4.5 times the
+  minimum.
+- The live code's `retry_recover_stakes` needs no payment again and pays the sends from the balance.
+- **Restart `fleet-borrower` on both hosts** after a rollback lands, as for the bundle's rollback.
+
 ## The December 2026 Bundle
 
 > **Already performed on mainnet, 2026-12-16 09:19:58 UTC** (code hash `bd1bec3c…`, source verified),
@@ -243,7 +402,7 @@ again. Keep its last signature away from that window.
 6. Set `migratorName` in `scripts/upgradeCode.ts` back to `null`, so the next upgrade does not carry the
    migrator again.
 
-### Operating rule from this release
+### Operating rule from this release (until the recovery release)
 
 **Never set the pool floor rate near 0.** It is what bounds manipulation of the deposit price: a gift to an
 unelected loan's contract can make it a measured loan, but only for about the loan's floor take, and the

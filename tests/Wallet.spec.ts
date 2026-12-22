@@ -771,10 +771,10 @@ describe('Wallet', () => {
         )
 
         const fee2 = toNano('0.1')
-        const result2 = await treasury.sendRetryBurnAll(halter.getSender(), { value: fee2, roundSince })
+        const result2 = await treasury.sendRetryBurnAll(governor.getSender(), { value: fee2, roundSince })
 
         expect(result2.transactions).toHaveTransaction({
-            from: halter.address,
+            from: governor.address,
             to: treasury.address,
             value: fee2,
             body: bodyOp(op.retryBurnAll),
@@ -918,7 +918,7 @@ describe('Wallet', () => {
             }),
         )
 
-        const resultBurn = await treasury.sendRetryBurnAll(halter.getSender(), { value: '0.1', roundSince: round1 })
+        const resultBurn = await treasury.sendRetryBurnAll(governor.getSender(), { value: '0.1', roundSince: round1 })
 
         // Fixed: the postponed bill is minted on round 2's upgraded collection.
         expect(resultBurn.transactions).toHaveTransaction({
@@ -995,7 +995,7 @@ describe('Wallet', () => {
             }),
         )
 
-        const resultBurn = await treasury.sendRetryBurnAll(halter.getSender(), { value: '0.1', roundSince: round1 })
+        const resultBurn = await treasury.sendRetryBurnAll(governor.getSender(), { value: '0.1', roundSince: round1 })
 
         expect(resultBurn.transactions).toHaveTransaction({
             from: treasury.address,
@@ -1837,7 +1837,7 @@ describe('Wallet', () => {
         expect(staking3.keys()).toHaveLength(0)
         expect(unstaking3).toBeGramValue('1')
 
-        await treasury.sendRetryBurnAll(halter.getSender(), { value: toNano('0.1'), roundSince: roundSince1 })
+        await treasury.sendRetryBurnAll(governor.getSender(), { value: toNano('0.1'), roundSince: roundSince1 })
 
         // round 1's unstake bills burn and are paid
         // 2 0 0 | 7 0 0 | 5 0 1
@@ -1881,7 +1881,7 @@ describe('Wallet', () => {
             }),
         )
 
-        await treasury.sendRetryBurnAll(halter.getSender(), { value: toNano('0.1'), roundSince: roundSince2 })
+        await treasury.sendRetryBurnAll(governor.getSender(), { value: toNano('0.1'), roundSince: roundSince2 })
 
         // 2 0 0 | 7 0 0 | 5 0 0
 

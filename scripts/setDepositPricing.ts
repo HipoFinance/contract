@@ -9,19 +9,19 @@ import { makePalette } from '../wrappers/colors'
 // Worth remembering while using it:
 //
 //   - A deposit is priced as if the rounds that still owe their reward will pay the pool a take worked out
-//     from a rate: the higher of the last two measured rates and the pool floor rate (grossed up by the
-//     reward share), plus the margin. Settled rounds keep the two rates up to date by themselves. Set them by
-//     hand only to seed them after the upgrade, or when the network's reward changes faster than two rounds
-//     can follow (for example a large change in inflation).
+//     from a rate: the higher of the last two measured rates, plus the margin. Settled rounds keep the two
+//     rates up to date by themselves. Set them by hand only to seed them after the upgrade, or when the
+//     network's reward changes faster than two rounds can follow (for example a large change in inflation).
+//   - The same two rates give the pool floor of every bid (min_payment, index 34 of get_treasury_state), so a
+//     change here moves the floor of each bid placed after it. Borrowers read it: tell them first.
 //   - A part left out keeps its stored value, so a margin-only change never touches the rates, and the other
 //     way round. The two rates are always set together. The margin is at most 6554 (10%), out of 65535; the
 //     contract refuses more.
 //   - A correction reaches only the rounds that open for lending after it. A round already open keeps its
 //     pricing rate until its last loan recovers, about a day and a half.
-//   - The contract accepts any rates (a ceiling tied to the floor would also block a real rise in
-//     inflation), so THIS script is the guard against a typo: it refuses a rate below the pool floor rate
-//     grossed up by the reward share, or above 1.5 times the higher of the current rates and that floor,
-//     unless forced. To return to floor pricing, set both rates to the grossed floor rate.
+//   - The contract accepts any rates, so THIS script is the guard against a typo: it refuses a rate of 0, below
+//     90% or above 125% of the higher of the current rates, unless forced (with both current rates 0 the upper
+//     bound does not apply, to allow the first seeding). It prints the floor the new rates give per 1M lent.
 //   - Before sending it prints the pricing rate the new values give and what it does to a deposit.
 //   - With a multisig governor the message lands when the LAST signature is collected, hours after it was
 //     proposed. A rates change carried in this message is the values typed here, so check them against the
@@ -33,61 +33,63 @@ const defaultMargin = 1311n
 
 export interface RateCheck {
     ok: boolean
-    // the grossed floor rate, the lowest rate accepted without force
+    // 90% of max(current rates), the lowest accepted without force
     low: bigint
-    // 1.5 x max(current rates, grossed floor rate), the highest accepted without force
+    // 125% of max(current rates), the highest accepted without force (0: no upper bound, nothing is seeded yet)
     high: bigint
     problem?: string
 }
 
-// The pool floor rate (r_f, nanoGRAM per GRAM lent) as a rate per GRAM of weighted lent amount:
-// ceil(r_f x 65535 / (65535 - reward share)).
-export function grossedFloorRate(poolFloorRate: bigint, rewardShare: bigint): bigint {
-    const divisor = 65535n - rewardShare
-    return divisor > 0n ? (poolFloorRate * 65535n + divisor - 1n) / divisor : 0n
+// The pool floor rate, nanoGRAM per GRAM lent, rounded up, as the contract computes index 34.
+export function floorRate(
+    rates: { lastMeasuredRate: bigint; previousMeasuredRate: bigint },
+    rewardShare: bigint,
+): bigint {
+    const base =
+        rates.lastMeasuredRate > rates.previousMeasuredRate ? rates.lastMeasuredRate : rates.previousMeasuredRate
+    return (base * (65535n - rewardShare) + 65534n) / 65535n
 }
 
-// The pricing rate rho_p a round opening now would get: ceil(max(last, prev, grossed floor) x (65535 + margin) / 65535),
-// capped at 2^24 - 1.
-export function pricingRate(
-    lastMeasuredRate: bigint,
-    previousMeasuredRate: bigint,
-    grossedFloor: bigint,
-    margin: bigint,
-): bigint {
-    const base = [lastMeasuredRate, previousMeasuredRate, grossedFloor].reduce((a, b) => (a > b ? a : b))
+// The pricing rate a round opening now would get: ceil(max(last, previous) x (65535 + margin) / 65535), capped
+// at 2^24 - 1.
+export function pricingRate(lastMeasuredRate: bigint, previousMeasuredRate: bigint, margin: bigint): bigint {
+    const base = lastMeasuredRate > previousMeasuredRate ? lastMeasuredRate : previousMeasuredRate
     const value = (base * (65535n + margin) + 65534n) / 65535n
     return value > maxRate ? maxRate : value
 }
 
-// The range guard of the spec: both rates within [grossed floor rate, 1.5 x max(current last, current prev,
-// grossed floor rate)].
+// The range guard: each new rate is not 0 and lies within [90%, 125%] of max(current last, current previous).
 export function checkRates(
     rates: { lastMeasuredRate: bigint; previousMeasuredRate: bigint },
     current: { lastMeasuredRate: bigint; previousMeasuredRate: bigint },
-    grossedFloor: bigint,
 ): RateCheck {
-    const top = [current.lastMeasuredRate, current.previousMeasuredRate, grossedFloor].reduce((a, b) => (a > b ? a : b))
-    const high = (top * 3n) / 2n
-    const low = grossedFloor
+    const top =
+        current.lastMeasuredRate > current.previousMeasuredRate
+            ? current.lastMeasuredRate
+            : current.previousMeasuredRate
+    const low = (top * 9n + 9n) / 10n
+    const high = (top * 5n + 3n) / 4n
     for (const [name, rate] of [
         ['last', rates.lastMeasuredRate],
         ['previous', rates.previousMeasuredRate],
     ] as const) {
+        if (rate === 0n) {
+            return { ok: false, low, high, problem: `the ${name} rate is 0, which gives every bid a floor of 0` }
+        }
         if (rate < low) {
             return {
                 ok: false,
                 low,
                 high,
-                problem: `the ${name} rate ${rate.toString()} is below the grossed floor rate ${low.toString()}`,
+                problem: `the ${name} rate ${rate.toString()} is below 90% of the current rates`,
             }
         }
-        if (rate > high) {
+        if (high > 0n && rate > high) {
             return {
                 ok: false,
                 low,
                 high,
-                problem: `the ${name} rate ${rate.toString()} is above 1.5 x the current rates, ${high.toString()}`,
+                problem: `the ${name} rate ${rate.toString()} is above 125% of the current rates`,
             }
         }
     }
@@ -118,8 +120,6 @@ export async function run(provider: NetworkProvider) {
         previousMeasuredRate: state.previousMeasuredRate ?? 0n,
         margin: state.margin ?? defaultMargin,
     }
-    const poolFloorRate = state.poolFloorRate ?? 0n
-    const grossedFloor = grossedFloorRate(poolFloorRate, state.rewardShare)
 
     console.info()
     console.info('  %s', c.bold('Deposit pricing'))
@@ -127,17 +127,10 @@ export async function run(provider: NetworkProvider) {
     show(c, 'current', current.lastMeasuredRate, current.previousMeasuredRate, current.margin)
     console.info(
         '  %s %s  %s %s',
-        c.grey('grossed floor rate:'),
-        c.yellow(grossedFloor.toString()),
+        c.grey('pool floor rate (index 34):'),
+        c.yellow(floorRate(current, state.rewardShare).toString()),
         c.grey('pricing rate for the next round:'),
-        c.yellow(
-            pricingRate(
-                current.lastMeasuredRate,
-                current.previousMeasuredRate,
-                grossedFloor,
-                current.margin,
-            ).toString(),
-        ),
+        c.yellow(pricingRate(current.lastMeasuredRate, current.previousMeasuredRate, current.margin).toString()),
     )
 
     const readUint = async (question: string, max: bigint): Promise<bigint | undefined | null> => {
@@ -191,7 +184,7 @@ export async function run(provider: NetworkProvider) {
     }
 
     if (lastMeasuredRate !== undefined && previousMeasuredRate !== undefined) {
-        const check = checkRates({ lastMeasuredRate, previousMeasuredRate }, current, grossedFloor)
+        const check = checkRates({ lastMeasuredRate, previousMeasuredRate }, current)
         if (!check.ok) {
             console.info()
             console.info(
@@ -213,10 +206,16 @@ export async function run(provider: NetworkProvider) {
         }
     }
 
-    const oldRho = pricingRate(current.lastMeasuredRate, current.previousMeasuredRate, grossedFloor, current.margin)
-    const newRho = pricingRate(next.lastMeasuredRate, next.previousMeasuredRate, grossedFloor, next.margin)
+    const oldRho = pricingRate(current.lastMeasuredRate, current.previousMeasuredRate, current.margin)
+    const newRho = pricingRate(next.lastMeasuredRate, next.previousMeasuredRate, next.margin)
     console.info()
     show(c, 'new', next.lastMeasuredRate, next.previousMeasuredRate, next.margin)
+    console.info(
+        '  %s %s -> %s GRAM',
+        c.grey('pool floor of 1M GRAM lent (every bid after this lands):'),
+        ((Number(floorRate(current, state.rewardShare)) * 1_000_000) / 1e9).toFixed(3),
+        c.yellowBold(((Number(floorRate(next, state.rewardShare)) * 1_000_000) / 1e9).toFixed(3)),
+    )
     console.info(
         '  %s %s -> %s',
         c.grey('pricing rate of a round opening after this:'),

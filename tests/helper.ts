@@ -13,6 +13,43 @@ const muteLogTotalFees = false
 const muteLogCodeCost = false
 const muteLogFees = false
 
+// The top 24 bits of the stored auction floors: the old governor pool floor rate. The code no longer reads them and
+// set_loan_limits keeps them as they are, so a rollback to the bd1bec3c code finds the floor last set. They are read
+// from the account's data, since index 34 of the getter is the floor from the measured rates now.
+export async function storedPoolFloorBits(blockchain: Blockchain, address: Address): Promise<bigint> {
+    const account = await blockchain.getContract(address)
+    if (account.accountState?.type !== 'active' || account.accountState.state.data == null) {
+        throw new Error('account is not active')
+    }
+    // the loan config is the second reference from the end of the root (a participations dictionary, when there is
+    // one, comes first, the extension last): governance fee, borrower fee and reward share (16 bits each), rounds
+    // imbalance (8 bits), then the auction floors
+    const refs = account.accountState.state.data.refs
+    const loanConfig = refs[refs.length - 2].beginParse()
+    loanConfig.skip(16 + 16 + 16 + 8)
+    return loanConfig.loadUintBig(24)
+}
+
+// The pool floor follows the measured rates (docs/specs/2026-12-16-recovery-retry-and-governance-guards.md,
+// Decision 13), so a test that wants a floor seeds both measured rates. These are the rates whose pool floor, at
+// this reward share, is `poolFloorRate` nanoGRAM per GRAM lent (the rate the old governor floor was grossed up to).
+export function measuredRatesForFloor(
+    poolFloorRate: bigint,
+    rewardShare = 1799n,
+): { lastMeasuredRate: bigint; previousMeasuredRate: bigint } {
+    const share = 65535n - rewardShare
+    const rate = (poolFloorRate * 65535n + share - 1n) / share
+    return { lastMeasuredRate: rate, previousMeasuredRate: rate }
+}
+
+// A loan's min_payment at the rates `measuredRatesForFloor(poolFloorRate)` gives: the floor rate (index 34),
+// rounded up, applied to the loan and rounded up again, as the contract does.
+export function measuredFloorFor(poolFloorRate: bigint, loan: bigint, rewardShare = 1799n): bigint {
+    const rate = measuredRatesForFloor(poolFloorRate, rewardShare).lastMeasuredRate
+    const index34 = (rate * (65535n - rewardShare) + 65534n) / 65535n
+    return (index34 * loan + 999_999_999n) / 1_000_000_000n
+}
+
 export function bodyOp(op: number): (body: Cell | undefined) => boolean {
     return (body: Cell | undefined): boolean => {
         if (body == null) {
@@ -94,11 +131,7 @@ export const emptyNewStakeMsg = beginCell()
     .storeRef(beginCell().storeUint(0, 256).storeUint(0, 256))
     .endCell()
 
-export async function createNewStakeMsg(
-    loanAddress: Address,
-    roundSince: bigint,
-    maxFactor = 294912n,
-): Promise<Cell> {
+export async function createNewStakeMsg(loanAddress: Address, roundSince: bigint, maxFactor = 294912n): Promise<Cell> {
     const keypair = await mnemonicToPrivateKey(await mnemonicNew())
     const adnl = await mnemonicToPrivateKey(await mnemonicNew())
     const confirmation = beginCell()
@@ -334,8 +367,7 @@ export async function compileTreasuryWithDecideBatch(items: number): Promise<Cel
     const source = original.slice(0, at) + 'int remain = ' + String(items) + ';' + original.slice(at + batch.length)
     const result = await compileFunc({
         targets: ['contracts/treasury.fc'],
-        sources: (path: string) =>
-            path === 'contracts/treasury.fc' ? source : readFileSync(join(root, path), 'utf8'),
+        sources: (path: string) => (path === 'contracts/treasury.fc' ? source : readFileSync(join(root, path), 'utf8')),
     })
     if (result.status === 'error') throw new Error(result.message)
     return Cell.fromBoc(Buffer.from(result.codeBoc, 'base64'))[0]

@@ -7,6 +7,8 @@ export async function run(provider: NetworkProvider) {
     const ui = provider.ui()
 
     console.info('Sending send_message_to_loan')
+    console.info('Only the governor (the multisig) may send this; the treasury refuses any other sender,')
+    console.info('the halter included. Connect the governor wallet.')
 
     const addressString = await ui.input('Enter the friendly address of the treasury')
     const treasuryAddress = Address.parse(addressString)

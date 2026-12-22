@@ -71,6 +71,15 @@ export class Elector implements Contract {
         return stack.readBigNumber()
     }
 
+    // The ids of the elections whose stakes the elector still holds frozen.
+    async getPastElectionIds(provider: ContractProvider): Promise<bigint[]> {
+        const { stack } = await provider.get('past_election_ids', [])
+        return stack.readLispList().map((item) => {
+            if (item.type !== 'int') throw new Error('past_election_ids returned a non-integer')
+            return item.value
+        })
+    }
+
     async getBalance(provider: ContractProvider): Promise<bigint> {
         const state = await provider.getState()
         return state.balance

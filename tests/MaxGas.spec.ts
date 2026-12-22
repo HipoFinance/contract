@@ -11,7 +11,7 @@ import {
     createShardAccount,
 } from '@ton/sandbox'
 import '@ton/test-utils'
-import { Address, Cell, Dictionary, beginCell, toNano } from '@ton/core'
+import { Address, Cell, Dictionary, beginCell, external, toNano } from '@ton/core'
 import {
     accumulateFees,
     between,
@@ -565,7 +565,7 @@ describe('Max Gas', () => {
         )
 
         const collectionAddress3 = await treasury.getCollectionAddress(70n)
-        const result8 = await treasury.sendRetryBurnAll(halter.getSender(), { value: '0.1', roundSince: 30n })
+        const result8 = await treasury.sendRetryBurnAll(governor.getSender(), { value: '0.1', roundSince: 30n })
         expect(result8.transactions).toHaveTransaction({
             from: treasury.address,
             to: collectionAddress3,
@@ -600,7 +600,7 @@ describe('Max Gas', () => {
             }),
         )
 
-        const result9 = await treasury.sendRetryBurnAll(halter.getSender(), { value: '0.1', roundSince: 70n })
+        const result9 = await treasury.sendRetryBurnAll(governor.getSender(), { value: '0.1', roundSince: 70n })
         expect(result9.transactions).toHaveTransaction({
             from: parent.address,
             to: wallet1.address,
@@ -875,7 +875,7 @@ describe('Max Gas', () => {
             }),
         )
 
-        const resultBurn = await treasury.sendRetryBurnAll(halter.getSender(), { value: '0.1', roundSince: round1 })
+        const resultBurn = await treasury.sendRetryBurnAll(governor.getSender(), { value: '0.1', roundSince: round1 })
         expect(resultBurn.transactions).toHaveTransaction({
             from: treasury.address,
             to: parent.address,
@@ -1007,7 +1007,20 @@ describe('Max Gas', () => {
         })
         // one more than before the seat fee auction: the take_seat_fee of the bid's seat fee
         expect(result5.transactions).toHaveTransaction({ body: bodyOp(op.takeSeatFee), success: true })
-        expect(result5.transactions).toHaveLength(11)
+        // and one more since the batch settlement: the answer parks, and settle_parked_loans settles it
+        expect(result5.transactions).toHaveTransaction({
+            to: treasury.address,
+            body: bodyOp(op.recoverStakeResult),
+            success: true,
+            outMessagesCount: 1,
+        })
+        expect(result5.transactions).toHaveTransaction({
+            from: treasury.address,
+            to: treasury.address,
+            body: bodyOp(op.settleParkedLoans),
+            success: true,
+        })
+        expect(result5.transactions).toHaveLength(12)
         expect(result5.externals).toHaveLength(2)
 
         const state2 = await treasury.getTreasuryState()
@@ -1043,7 +1056,7 @@ describe('Max Gas', () => {
         storeComputeGas('finish_participation', op.finishParticipation, result5.transactions[0])
         storeComputeGas('recover_stakes', op.recoverStakes, result5.transactions[1])
         storeComputeGas('proxy_recover_stake', op.proxyRecoverStake, result5.transactions[2])
-        storeComputeGas('recover_stake_result', op.recoverStakeResult, result5.transactions[5])
+        recordParkAndBatchGas(result5.transactions)
         // round 60 holds no bill now that deposits mint at once, so its collection answers burn_all at once
         storeComputeGas(
             'burn_all',
@@ -1784,6 +1797,7 @@ describe('Max Gas', () => {
                 }),
             )
 
+            const beforeFinish = blockchain.snapshot()
             const result4 = await treasury.sendFinishParticipation({ roundSince: until1 })
 
             expect(result4.transactions).toHaveTransaction({
@@ -1818,29 +1832,10 @@ describe('Max Gas', () => {
                 success: true,
                 outMessagesCount: 1,
             })
-            // the borrower's result, the burn, the take_profit and the take_seat_fee
+            // every answer parks, and the last one starts the batch
             expect(result4.transactions).toHaveTransaction({
                 to: treasury.address,
                 body: bodyOp(op.recoverStakeResult),
-                success: true,
-                outMessagesCount: 4,
-            })
-            expect(result4.transactions).toHaveTransaction({
-                from: treasury.address,
-                to: governor.address,
-                body: bodyOp(op.takeSeatFee),
-                success: true,
-            })
-            expect(result4.transactions).toHaveTransaction({
-                from: treasury.address,
-                body: bodyOp(op.loanResult),
-                success: true,
-                outMessagesCount: 0,
-            })
-            expect(result4.transactions).toHaveTransaction({
-                from: treasury.address,
-                to: governor.address,
-                body: bodyOp(op.takeProfit),
                 success: true,
                 outMessagesCount: 0,
             })
@@ -1848,20 +1843,9 @@ describe('Max Gas', () => {
                 to: treasury.address,
                 body: bodyOp(op.recoverStakeResult),
                 success: true,
-                outMessagesCount: 5,
-            })
-            expect(result4.transactions).toHaveTransaction({
-                from: treasury.address,
-                body: bodyOp(op.burnAll),
-                success: true,
                 outMessagesCount: 1,
             })
-            expect(result4.transactions).toHaveTransaction({
-                to: treasury.address,
-                body: bodyOp(op.lastBillBurned),
-                success: true,
-                outMessagesCount: 1,
-            })
+            expectBatchSettled([result4.transactions])
 
             gas = accumulateUsedGas(gas, result4.transactions)
 
@@ -1890,14 +1874,117 @@ describe('Max Gas', () => {
             storeComputeGas('proxy_recover_stake', op.proxyRecoverStake, (gas[op.proxyRecoverStake] ?? [])[1])
             storeComputeGas('recover_stake', op.recoverStake, (gas[op.recoverStake] ?? [])[1])
             storeComputeGas('recover_stake_ok', op.recoverStakeOk, (gas[op.recoverStakeOk] ?? [])[1])
-            storeComputeGas('recover_stake_result', op.recoverStakeResult, (gas[op.recoverStakeResult] ?? [])[1])
+            recordParkAndBatchGas(result4.transactions)
             storeComputeGas('burn_all', op.burnAll, (gas[op.burnAll] ?? [])[1])
             storeComputeGas('last_bill_burned', op.lastBillBurned, (gas[op.lastBillBurned] ?? [])[1])
             storeAverageGas(result1.transactions)
             storeAverageGas(result4.transactions)
+
+            // The same finish, with the chain stopped after its first batch message: the message it queued
+            // is never delivered. retry_settle_parked restarts it, for the halter or the governor, and every
+            // loan settles once across the two.
+            await blockchain.loadFrom(beforeFinish)
+            const finish = external({
+                to: treasury.address,
+                body: beginCell()
+                    .storeUint(op.finishParticipation, 32)
+                    .storeUint(0, 64)
+                    .storeUint(until1, 32)
+                    .endCell(),
+            })
+            // a queue of its own (allowParallel): what is left in the default queue would run with the next
+            // message sent, and the chain would not stay stopped
+            const stopped: BlockchainTransaction[] = []
+            const iterator = await blockchain.sendMessageIter(finish, { allowParallel: true })
+            for (;;) {
+                const step = await iterator.next()
+                if (step.done === true) throw new Error('the chain ended before its second batch message')
+                stopped.push(step.value)
+                const body = step.value.inMessage?.body ?? Cell.EMPTY
+                if (bodyOp(op.settleParkedLoans)(body)) {
+                    break
+                }
+            }
+            expect((await treasury.getTreasuryState()).participations.get(until1)?.state).toBe(
+                ParticipationState.Recovering,
+            )
+            const partial = stopped
+                .filter((tx) => bodyOp(op.settleParkedLoans)(tx.inMessage?.body ?? Cell.EMPTY))
+                .flatMap((tx) => [...tx.outMessages.values()])
+                .filter((m) => bodyOp(op.loanResult)(m.body)).length
+            expect(partial).toBeGreaterThan(0)
+            expect(partial).toBeLessThan(count)
+            const someone = await blockchain.treasury('someone')
+            const refused = await treasury.sendRetrySettleParked(someone.getSender(), {
+                value: toNano('1'),
+                roundSince: until1,
+            })
+            expect(refused.transactions).toHaveTransaction({
+                to: treasury.address,
+                body: bodyOp(op.retrySettleParked),
+                success: false,
+            })
+            const restart = await treasury.sendRetrySettleParked(halter.getSender(), {
+                value: toNano('1'),
+                roundSince: until1,
+            })
+            expect(restart.transactions).toHaveTransaction({
+                from: halter.address,
+                to: treasury.address,
+                body: bodyOp(op.retrySettleParked),
+                success: true,
+                outMessagesCount: 1,
+            })
+            expectBatchSettled([stopped, restart.transactions])
+            expect((await treasury.getTreasuryState()).participations.get(until1)?.state).not.toBe(
+                ParticipationState.Recovering,
+            )
         },
         6000 * 1000,
     )
+
+    // Checks a round's batch settlement across the given runs: every settle_parked_loans message succeeds
+    // within its gas and the 255-action limit, and each of the `count` loans gets one
+    // loan_result, one seat fee and one log_repayment, with one burn_all for the round. (These loans pay no
+    // burn: the borrower fee is 0.)
+    function expectBatchSettled(runs: BlockchainTransaction[][]) {
+        const txs = runs.flat()
+        const ofOp = (o: number) => txs.filter((tx) => bodyOp(o)(tx.inMessage?.body ?? Cell.EMPTY))
+        const batch = ofOp(op.settleParkedLoans)
+        expect(batch.length).toBeGreaterThan(2)
+        for (const tx of batch) {
+            const desc = tx.description
+            if (desc.type !== 'generic' || desc.computePhase.type !== 'vm') {
+                throw new Error('settle_parked_loans did not run')
+            }
+            expect(desc.computePhase.success).toBe(true)
+            expect(desc.computePhase.gasUsed).toBeLessThan(desc.computePhase.gasLimit)
+            expect(desc.computePhase.gasUsed).toBeLessThan(1000000n) // the basechain gas_limit
+            expect(desc.actionPhase?.success).toBe(true)
+            expect(desc.actionPhase?.skippedActions).toBe(0)
+            expect(desc.actionPhase?.totalActions).toBeLessThanOrEqual(255)
+        }
+        // counted as the batch sent them: a stopped run never delivers what its last message sent
+        const sentByBatch = (o: number) =>
+            batch.flatMap((tx) => [...tx.outMessages.values()]).filter((m) => bodyOp(o)(m.body)).length
+        expect(sentByBatch(op.loanResult)).toBe(count)
+        expect(sentByBatch(op.takeSeatFee)).toBe(count)
+        expect(sentByBatch(op.burnAll)).toBe(1)
+        expect(ofOp(op.lastBillBurned)).toHaveLength(1)
+        const repayments = txs.flatMap((tx) =>
+            tx.externals.filter((e) => (e.info.dest as { value?: bigint } | undefined)?.value === 2n),
+        )
+        expect(repayments).toHaveLength(count)
+        const borrowers = new Set(
+            repayments.map((e) => {
+                const b = e.body.beginParse()
+                b.skip(32)
+                for (let i = 0; i < 7; i++) b.loadCoins()
+                return b.loadAddress().toRawString()
+            }),
+        )
+        expect(borrowers.size).toBe(count)
+    }
 
     // An external message runs on a 10,000 gas credit until accept_message. The routes reject before it, so
     // a rejection must fit the credit with room to spare on the largest state mainnet can hold. The balance
@@ -2110,6 +2197,26 @@ function storeComputeGas(opLabel: string, opCode: number, tx: BlockchainTransact
         throw new Error('invalid transaction to log compute gas for op ' + opLabel)
     }
     recordGas(opLabel, extractUsedGas(tx))
+}
+
+// gas::recover_stake_result covers a parked answer and its share of the batch that settles it
+// (docs/specs/2026-12-16-recovery-retry-and-governance-guards.md, Decision 8): the costliest park plus the gas of
+// every settle_parked_loans message of the round, shared among its parked answers, rounded up.
+function recordParkAndBatchGas(txs: BlockchainTransaction[]) {
+    const parks = txs.filter((tx) => bodyOp(op.recoverStakeResult)(tx.inMessage?.body ?? Cell.EMPTY))
+    const batch = txs.filter((tx) => bodyOp(op.settleParkedLoans)(tx.inMessage?.body ?? Cell.EMPTY))
+    if (parks.length === 0 || batch.length === 0) {
+        throw new Error('no parked answer or no batch to log compute gas for op recover_stake_result')
+    }
+    const park = parks.map(extractUsedGas).reduce((a, b) => (a > b ? a : b))
+    const batchGas = batch.map(extractUsedGas).reduce((a, b) => a + b)
+    const answers = BigInt(parks.length)
+    const share = (batchGas + answers - 1n) / answers
+    console.log(
+        `recover_stake_result: park ${park.toString()} + batch ${batchGas.toString()} over ` +
+            `${answers.toString()} answers (${batch.length.toString()} messages) = ${(park + share).toString()}`,
+    )
+    recordGas('recover_stake_result', park + share)
 }
 
 function recordGas(opLabel: string, usedGas: bigint) {

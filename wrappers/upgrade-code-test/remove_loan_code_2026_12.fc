@@ -1,0 +1,133 @@
+#include "../../contracts/imports/stdlib.fc";
+#include "../../contracts/imports/constants.fc";
+#include "loan_code_2026_12.fc";
+
+;; The rollback migrator of the recovery release (docs/specs/2026-12-16-recovery-retry-and-governance-guards.md,
+;; Compatibility, Rollback). It rides with the upgrade back to the live code bd1bec3c and removes the loan code
+;; that AddLoanCode202612 added. Without it the live code's find_code would still give every round from that key
+;; on the new loan code, whose recover_stake_result the live code cannot read (end_parse fails on the trailing
+;; elector_value, exit 9), and those rounds would never settle.
+;;
+;; The newest loan_codes entry is the one removed, and only when it is exactly the new loan code; its key is
+;; the first round of the new code. Then the migrator refuses while the live code could not handle the state:
+;;   0xa101  a participation is distributing (a decide chain must not straddle a code change).
+;;   0xa102  a round keyed at or after the new code's first round is past bidding, or has a standing bid. Its
+;;           loans are of the new code, or its borrowers signed their stake messages for a new-code address:
+;;           after the rollback that address changes, the elector rejects the stake, and the live code charges
+;;           an instant rejection the pool floor, the burn floor and the seat fee.
+;;   0xa103  a recovering round has parked answers (accrued not empty), which the live code does not see.
+;;   0xa104  a recovering round has a loan in staked: a put-back loan, which the live code would book as a loss
+;;           on its next no-credit answer. Also met for a moment inside a recover_stakes chain; send it again.
+;;   0xa105  the newest loan_codes entry is not the new loan code: the rollback already ran, or a later code was
+;;           added. Removing the newest entry then would take away a code that rounds still use.
+;;   0xa107  the round open for bids (config 34's utime_until) is at or after the new code's first round. A
+;;           borrower may already have signed a stake message for that round's new-code loan address, with
+;;           the bid still in flight and no participation yet; the live code would stake from the old address,
+;;           and the elector would refuse it. So the rollback is possible only until the round that existed at
+;;           the upgrade starts.
+;;   0xa109  a participation record has bits past its pricing tail that are not exactly the reference yield's
+;;           64 bits, so it is not a layout this migrator knows how to strip.
+;;
+;; Every participation that carries the reference yield's tail (a uint64 after the pricing tail) is rewritten
+;; without it: the live code's unpack_participation ends with end_parse after the pricing tail and would refuse
+;; the record. The stripped record keeps the original's bits and references, less the last 64 bits.
+;;
+;; The same three rules as every migrator, enforced by tests/TreasuryMigration.spec.ts: no COMMIT, no
+;; SETCODE, everything inlined so the compiled cell holds exactly method ids 0 and 0x6d67. It parses the
+;; layout by hand, with the constants the live code also has, so it builds against the live code's
+;; contracts/ as well as this tree's.
+
+() migrate() impure method_id(0x6d67) {
+    slice root = get_data().begin_parse();
+    int total_coins = root~load_coins();
+    int total_tokens = root~load_coins();
+    int total_staking = root~load_coins();
+    int total_unstaking = root~load_coins();
+    int total_borrowers_stake = root~load_coins();
+    int total_request_fees = root~load_coins();
+    int deficit = root~load_coins();
+    slice parent = root~load_msg_addr();
+    cell participations = root~load_dict();
+    int stopped? = root~load_int(1);
+    cell loan_config = root~load_ref();
+    cell extension = root~load_ref();
+    root.end_parse();
+
+    slice config = loan_config.begin_parse();
+    cell loan_codes = config~load_ref();
+    ( int first_round, cell newest_code, int found? ) = loan_codes.udict_get_max_ref?(32);
+    throw_unless(0xa105, found?);
+    throw_unless(0xa105, newest_code.cell_hash() == loan_code_2026_12().cell_hash());
+
+    ;; validators_ext#12 utime_since:uint32 utime_until:uint32 ... = ValidatorSet (config 34, current validators)
+    slice current_validators = config_param(config::current_validators).begin_parse();
+    throw_unless(0xa107, current_validators~load_uint(8) == 0x12);
+    current_validators~skip_bits(32); ;; utime_since
+    int bidding_round_since = current_validators~load_uint(32);
+    throw_if(0xa107, bidding_round_since >= first_round);
+
+    int round_since = -1;
+    do {
+        ( round_since, slice participation, int f? ) = participations.udict_get_next?(32, round_since);
+        if f? {
+            slice original = participation;
+            int state = participation~load_uint(4);
+            int size = participation~load_uint(16);
+            participation~load_dict(); ;; sorted
+            participation~load_dict(); ;; requests
+            participation~load_dict(); ;; rejected
+            participation~load_dict(); ;; accepted
+            cell accrued = participation~load_dict();
+            cell staked = participation~load_dict();
+            participation~load_dict(); ;; recovering
+            throw_if(0xa101, state == participation::distributing);
+            throw_if(0xa102, (round_since >= first_round) & ((state != participation::open) | (size > 0)));
+            throw_if(0xa103, (state == participation::recovering) & (~ accrued.dict_empty?()));
+            throw_if(0xa104, (state == participation::recovering) & (~ staked.dict_empty?()));
+
+            participation~load_coins(); ;; total_staked
+            participation~load_coins(); ;; total_recovered
+            participation~skip_bits(256 + 32 + 32); ;; current_vset_hash, stake_held_for, stake_held_until
+            participation~load_coins(); ;; pending_take
+            if participation.slice_bits() {
+                participation~skip_bits(24); ;; pricing_rate
+                participation~load_coins(); ;; measured_weighted_lent
+                participation~load_coins(); ;; measured_pool_gain
+            }
+            int rest = participation.slice_bits();
+            if rest {
+                throw_unless(0xa109, rest == 64);
+                builder stripped = begin_cell().store_slice(original.skip_last_bits(64));
+                participations~udict_set_builder(32, round_since, stripped);
+            }
+        }
+    } until ~ f?;
+
+    loan_codes~udict_delete?(32, first_round);
+    loan_config = begin_cell()
+        .store_slice(config)
+        .store_ref(loan_codes)
+        .end_cell();
+
+    begin_cell()
+        .store_coins(total_coins)
+        .store_coins(total_tokens)
+        .store_coins(total_staking)
+        .store_coins(total_unstaking)
+        .store_coins(total_borrowers_stake)
+        .store_coins(total_request_fees)
+        .store_coins(deficit)
+        .store_slice(parent)
+        .store_dict(participations)
+        .store_int(stopped?, 1)
+        .store_ref(loan_config)
+        .store_ref(extension)
+        .end_cell()
+        .set_data();
+}
+
+;; A migrator is never deployed and never receives a message. This exists only because a compiled
+;; contract needs an entry point, and it is the other half of the two-method-id rule above.
+() recv_internal(cell in_msg_full, slice in_msg_body) impure {
+    throw(0xffff);
+}

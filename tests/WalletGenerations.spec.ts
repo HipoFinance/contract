@@ -372,7 +372,7 @@ describe('Wallet Generations', () => {
     // postpone it onto a later round still holding bills, so it hands the tokens back. Reaching it needs
     // exactly one round, flipped to burning, with the treasury starved below what it owes.
     it('should fund rollback_unstake back into a deployed-generation wallet', async () => {
-        const { blockchain, treasury, wallet, staker, halter } = await setUp(deployedWalletCode)
+        const { blockchain, treasury, wallet, staker, governor } = await setUp(deployedWalletCode)
         const fees = await wallet.getWalletFees()
 
         const round = 200n // the only round, so nothing later can absorb a postponed bill
@@ -408,7 +408,7 @@ describe('Wallet Generations', () => {
             }),
         )
 
-        const result = await treasury.sendRetryBurnAll(halter.getSender(), { value: '0.1', roundSince: round })
+        const result = await treasury.sendRetryBurnAll(governor.getSender(), { value: '0.1', roundSince: round })
         const outcome = await expectChainCompleted(wallet, result.transactions, 'rollback_unstake')
         console.info(`[deployed] ${outcome.detail}`)
 
