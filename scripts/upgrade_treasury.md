@@ -144,11 +144,13 @@ Verification is per code hash, so every upgrade needs it again; code already lis
 > `docs/specs/2026-12-16-recovery-retry-and-governance-guards.md`. It puts back a "not yet" answer from
 > the elector, settles a round's loans in one batch and charges a fine to the borrower that earned it,
 > adds a stored maximum stake (`set_loan_limits` replaces `set_min_loan`), makes `retry_burn_all`
-> governor only, and refuses `upgrade_code` while a round is `distributing`. Gaps 1 and 2 of the spec are
-> not public: commit locally and push the source after the upgrade lands.
+> governor only, and refuses `upgrade_code` while a round is `distributing`. The source was pushed before the
+> upgrade (d99b494, 2026-12-22), on the owner's word.
 
-The storage layout does not change. The new code reads the live storage as it is, and the only data
-migration is one new entry in `loan_codes`.
+The treasury's own storage layout does not change. The new code reads the live storage as it is, and the only
+data migration is one new entry in `loan_codes`. A participation record grows by an optional 64-bit
+`reference_yield` after the pricing tail the first time the new code writes it, so every parser of the record
+must accept it first (see "`poker` first" below).
 
 ### The migrator `AddLoanCode202612`
 
@@ -166,6 +168,15 @@ guard the live code lacks: it has no check of its own for an upgrade inside a de
 carries it for this upgrade, and the new code's own guard protects the ones after.
 
 ### Before sending
+
+**`poker` first.** Both poker instances must run a build that accepts the `reference_yield` tail (the poker
+change of 2026-12-22, after `38ef06d`), with its pin moved in `operation`. The live `38ef06d` refuses the
+longer record ("64 bits left unread": checked by feeding it a record packed as d99b494 packs it), which puts it
+in blind mode at the first record the new code writes: it fires guessed externals and turns its halt guard
+off for two hours. The new parser reads both layouts, so it can go out any time before the upgrade, and a
+rollback (its migrator strips the tail) needs no poker change. gauge (`schema.Participation`) and the sdk
+(`Treasury.ts`) stop reading after `stake_held_until`, so the tail does not affect them; the explorer's parser
+(opentonapi) was not checked.
 
 1. **Getter index 30 reads 0.** `scripts/showState.ts` shows it. The slot held the retired `stake_cap_floor`,
    and the new code reads it as the maximum stake, so a non-zero value would become a limit on every bid at
@@ -235,7 +246,7 @@ One upgrade order with the migrator, and nothing else in it. The limits come aft
    3,000,000, while bids are open: a change of either limit is refused with exit 113 from a round's close
    until it starts. Index 29 then reads 700,000 and index 30 reads 3,000,000. There is no op for the pool
    floor: it follows the measured rates, and index 34 shows it (about 615 GRAM per million lent at the rates of
-   2026-12-21). `set_auction_floors_v2` is refused with exit 107 like the older `set_auction_floors`.
+   2026-12-21, and 617.169 from the chain on 2026-12-22: last measured rate 634,589, reward share 1,799). `set_auction_floors_v2` is refused with exit 107 like the older `set_auction_floors`.
 4. Review the range weekly. A loan is fully elected while the smallest elected validator has at least the
    maximum stake divided by 4.5 (about 667,000 at 3,000,000). Raise the minimum only before the round's first
    bid. An order prepared earlier carries its own limits, so read indices 29 and 30 again before its last
