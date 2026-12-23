@@ -140,8 +140,20 @@ Verification is per code hash, so every upgrade needs it again; code already lis
 
 ## The Recovery Release
 
-> **Not deployed.** From `bd1bec3c…` (the December 2026 bundle, live since 2026-12-16). Spec
-> `docs/specs/2026-12-16-recovery-retry-and-governance-guards.md`. It puts back a "not yet" answer from
+> **Already performed on mainnet, 2026-12-23 08:50:13 UTC** (code hash `4a3e7b3b…`, source verified with
+> `npm run verify`), from `bd1bec3c…` (the December 2026 bundle, live since 2026-12-16). Spec
+> `docs/specs/2026-12-16-recovery-retry-and-governance-guards.md`.
+>
+> One governor order with the migrator `AddLoanCode202612` and nothing else (tx `3fac673a…`, exit 0). Checked
+> after it landed: the getter returns 39 values; index 30 read 0 and index 29 700,000; index 34, the pool floor
+> from the measured rates, read 617,169 (indices 35 and 36: 634,589 and 626,116); `loan_codes` holds the old
+> library entry at key 0 and the new loan code `ebf8672f…` (full code) at key 1798065929, so round 1798065928,
+> which had one bid, kept the old code and rounds from 1798131464 take the new one; rounds 1797934856 (held),
+> 1798000392 (validating) and 1798065928 (open) were unchanged. The governor set the loan limits to 700,000 and
+> 3,000,000 at 09:32:41 (tx `88b80eae…`), while bids were open. `migratorName` was set back to `null`.
+> The rollback window ended when round 1798065928 started, 22:45:28 the same day.
+>
+> The steps below are the plan as written before the upgrade. It puts back a "not yet" answer from
 > the elector, settles a round's loans in one batch and charges a fine to the borrower that earned it,
 > adds a stored maximum stake (`set_loan_limits` replaces `set_min_loan`), makes `retry_burn_all`
 > governor only, and refuses `upgrade_code` while a round is `distributing`. The source was pushed before the

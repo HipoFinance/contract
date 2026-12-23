@@ -201,14 +201,43 @@ async function payment(
     comment: string,
     limit: number,
 ): Promise<string | undefined> {
-    const query = `account=${recipient.toRawString()}&limit=${limit.toString()}&sort=desc`
     const headers: Record<string, string> = { 'User-Agent': userAgent }
     if (process.env.TONCENTER_TESTNET_API_KEY) {
         headers['X-API-Key'] = process.env.TONCENTER_TESTNET_API_KEY
     }
-    const { transactions } = await response<{ transactions: IndexedTransaction[] }>(
-        await fetch(`${toncenterIndex}/transactions?${query}`, { headers }),
-    )
+    // In pages of 25: on 2026-12-23 the testnet index timed out (HTTP 500, "context deadline exceeded") for the
+    // verifier's busy account on limit=100, and on every page past the newest (by offset and by end_lt), while
+    // limit=25 answered at once. A failing page after the first ends the search with a warning: the worst case
+    // is paying the verifier again, in testnet GRAM. The first page failing, or a 429 on any page, is still an error.
+    const page = 25
+    const transactions: IndexedTransaction[] = []
+    for (let offset = 0; offset < limit; offset += page) {
+        const size = Math.min(page, limit - offset)
+        const query = `account=${recipient.toRawString()}&limit=${size.toString()}&offset=${offset.toString()}&sort=desc`
+        let batch: IndexedTransaction[]
+        try {
+            batch = (
+                await response<{ transactions: IndexedTransaction[] }>(
+                    await fetch(`${toncenterIndex}/transactions?${query}`, { headers }),
+                )
+            ).transactions
+        } catch (error) {
+            // A 429 goes up to `paced`, which waits and runs the whole lookup again
+            if (offset === 0 || /HTTP 429\b/.test(String(error))) {
+                throw error
+            }
+            console.info(
+                `The index did not answer past the newest ${offset.toString()} transactions; searched only those.`,
+            )
+            break
+        }
+        transactions.push(...batch)
+        if (batch.length < size || offset + page >= limit) {
+            break
+        }
+        // toncenter allows about one request a second without an API key
+        await sleep(1100)
+    }
     const found = transactions.find((tx) => {
         const message = tx.in_msg
         if (message?.source == null || message.value == null || message.bounced !== false) {

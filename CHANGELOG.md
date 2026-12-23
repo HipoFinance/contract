@@ -16,6 +16,16 @@ This file starts at **2026-07-16**. Earlier history is in the git log.
 
 ---
 
+## 2026-12-23: verify reads the verifier's payments in pages (script only)
+
+No contract change. `npm run verify` failed after the recovery release with HTTP 500 ("context deadline
+exceeded") from toncenter's testnet index, which no longer answers a request for the verifier's last 100
+transactions, and answers only the newest page of 25. `tools/verify.ts` now reads that list in pages of 25. A
+later page that fails ends the search early, so the worst case is paying the verifier again in testnet GRAM; a
+429 on any page is still retried. With it the treasury (`4a3e7b3b`) was verified, reusing an earlier payment.
+
+---
+
 ## 2026-12-23: showState shows a loan's seat rate as bid (script only)
 
 No contract change. `scripts/showState.ts` undid a scaling of the stored seat fee by (loan + top-up) / loan
@@ -27,13 +37,17 @@ error on hipo.finance/borrowing/ was fixed the same day.
 
 ---
 
-## Unreleased: recovery retry, fine charging, a stored maximum stake and governance guards
+## 2026-12-23 — Recovery retry, fine charging, a stored maximum stake and governance guards
 
-**Not deployed** · Migrator `upgrade-code-test/AddLoanCode202612` (rollback: `upgrade-code-test/RemoveLoanCode202612`) · Spec
+**Treasury code** `4a3e7b3bd8881cdfa2c261033bd5bb65c79d40ad36444f1b956fd277a15d6695`, deployed 2026-12-23 08:50:13
+UTC, source verified · Loan code `ebf8672fa851e27cd75674b10b985d50a5cf436bac774957d47dc10d4767b2ee` (full code,
+not a library) for rounds from 1798131464 · Migrator `upgrade-code-test/AddLoanCode202612` (rollback:
+`upgrade-code-test/RemoveLoanCode202612`, possible until round 1798065928 started at 22:45:28 that day) · Loan
+limits 700,000 to 3,000,000 set by the governor at 09:32:41 · Spec
 [`2026-12-16-recovery-retry-and-governance-guards.md`](docs/specs/2026-12-16-recovery-retry-and-governance-guards.md)
 
 An outside researcher's report of 2026-11-29 found gaps that are still in the live treasury (`bd1bec3c`).
-Gaps 1 and 2 stay live until this release is deployed: gap 1 needs an elector answer with no credit, and gap 2
+Gaps 1 and 2 were live until this release was deployed: gap 1 needs an elector answer with no credit, and gap 2
 needs the halter.
 
 - **A "not yet" answer is put back, not booked as a total loss.** An elector answer with no credit used to
@@ -146,9 +160,10 @@ needs the halter.
 
 ---
 
-## Unreleased: loan size limits, share-only top-up, deposit pricing from recent rewards
+## 2026-12-16 — Loan size limits, share-only top-up, deposit pricing from recent rewards
 
-**Not deployed** · Migrator `upgrade-code-test/GuardNotDistributing`, rollback `StripBundle202612` · Specs
+**Treasury code** `bd1bec3cca450337ba3697d38ce664ba34b897680d753e354f65ca93afda03aa`, deployed 2026-12-16 09:19:58
+UTC, source verified · Migrator `upgrade-code-test/GuardNotDistributing`, rollback `StripBundle202612` · Specs
 [`2026-12-12-loan-size-limits.md`](docs/specs/2026-12-12-loan-size-limits.md),
 [`2026-12-12-leftover-top-up-share-only.md`](docs/specs/2026-12-12-leftover-top-up-share-only.md) and
 [`2026-12-12-deposit-price-from-recent-rewards.md`](docs/specs/2026-12-12-deposit-price-from-recent-rewards.md),
