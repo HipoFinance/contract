@@ -16,6 +16,17 @@ This file starts at **2026-07-16**. Earlier history is in the git log.
 
 ---
 
+## 2026-12-23: showState shows a loan's seat rate as bid (script only)
+
+No contract change. `scripts/showState.ts` undid a scaling of the stored seat fee by (loan + top-up) / loan
+that the treasury dropped with the December 2026 bundle (`bd1bec3c`), where the top-up became share-only and
+pays no seat fee. So every staked loan with a top-up showed a rate below its bid, in red when that fell under
+the minimum: in round 1798000392 a seat fee of 45.9 GRAM on an 850,000 loan with a 75,971 top-up showed 49.57,
+not 54.00. It now shows the stored fee over the loan. No loan decided under the older code is left. The same
+error on hipo.finance/borrowing/ was fixed the same day.
+
+---
+
 ## Unreleased: recovery retry, fine charging, a stored maximum stake and governance guards
 
 **Not deployed** · Migrator `upgrade-code-test/AddLoanCode202612` (rollback: `upgrade-code-test/RemoveLoanCode202612`) · Spec

@@ -438,7 +438,7 @@ export async function run(provider: NetworkProvider) {
         if (participation.staked != null && participation.staked.size > 0) {
             console.info('    %s', c.bold('Staked'))
             console.info('    %s', c.grey('--------'))
-            showRequests(participation.staked, testOnly, c, minSeatRate)
+            showRequests(participation.staked, testOnly, c, minSeatRate, [], true)
             console.info()
         }
     }
@@ -529,6 +529,7 @@ function showRequests(
     c: Palette,
     minSeatRate: bigint,
     order: bigint[] = [],
+    decided = false,
 ) {
     if (dict.size > 0) {
         const first = order.filter((k) => dict.has(k))
@@ -544,7 +545,11 @@ function showRequests(
             // rate is what the auction ranks the bid on: its seat fee per GRAM lent, in GRAM per million, and
             // what min_seat_rate is compared with. Red when below a minimum that is on: a request stored
             // before it, or one the minimum now refuses if it is sent again. min is the pool floor
-            // of the loan. A treasury before the seat fee auction shows the old bid columns instead.
+            // of the loan. A decided list (decided) rounds the rate up: a tail fill stores its seat fee rounded
+            // down, so its rate can read up to 1 nanoGRAM per GRAM below the bid, and rounding up keeps a bid
+            // at or above the minimum from reading below it. The rate may then read 0.001 per million above
+            // the floor-rounded figure the Requests list showed. A treasury before the seat fee auction shows
+            // the old bid columns instead.
             if (minSeatRate < 0n) {
                 const eff = request == null ? 0n : legacyBidEfficiency(request)
                 console.info(
@@ -559,7 +564,7 @@ function showRequests(
                 )
                 continue
             }
-            const rate = request == null ? 0n : bidRate(request)
+            const rate = request == null ? 0n : bidRate(request, decided)
             const rateText = perMillion(rate).padStart(9)
             console.info(
                 '        rate: %s   floor: %s   loan: %s   max: %s   stake: %s   seat: %s   borrower: %s',
@@ -575,21 +580,21 @@ function showRequests(
     }
 }
 
-// The seat fee the borrower bid for its loan. A decided loan that was given accrual carries its seat fee
-// scaled by (loan + accrue) / loan, so that is undone first: the row shows the rate that was bid, not one
-// it never ranked on. Rounding up recovers the bid exactly, since the scaling rounded down.
+// The seat fee stored for the loan. Since the December 2026 bundle (bd1bec3c) a top-up is share-only: the
+// treasury keeps the bid's seat fee on the loan as it was, so the stored fee is the bid, or for a tail fill
+// the bid scaled down to the part lent, at the same rate. (The code before the bundle scaled the fee by
+// (loan + accrue) / loan; no loan decided under it is left.)
 function bidSeatFee(request: Request): bigint {
-    const accrue = request.accrueAmount
-    if (accrue > 0n && request.loanAmount > 0n) {
-        const total = request.loanAmount + accrue
-        return ((request.seatFee ?? 0n) * request.loanAmount + total - 1n) / total
-    }
     return request.seatFee ?? 0n
 }
 
-// The bid's seat fee rate, in nanoGRAM per GRAM lent.
-function bidRate(request: Request): bigint {
-    return request.loanAmount > 0n ? (bidSeatFee(request) * 1_000_000_000n) / request.loanAmount : 0n
+// The bid's seat fee rate, in nanoGRAM per GRAM lent, rounded down, or up when roundUp (see showRequests).
+function bidRate(request: Request, roundUp = false): bigint {
+    if (request.loanAmount <= 0n) {
+        return 0n
+    }
+    const scaled = bidSeatFee(request) * 1_000_000_000n
+    return roundUp ? (scaled + request.loanAmount - 1n) / request.loanAmount : scaled / request.loanAmount
 }
 
 // The whole of request_sort_key, as utils.fc builds it: the seat fee rate in the top 40 bits, as
