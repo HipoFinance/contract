@@ -119,7 +119,9 @@ export async function run(provider: NetworkProvider) {
     // chain would.
     const configState = await provider.provider(configAddress).getState()
     if (configState.state.type !== 'active' || configState.state.data == null) {
-        console.info(c.redBold('Aborted: could not read the config contract, so the dry run cannot use the live config.'))
+        console.info(
+            c.redBold('Aborted: could not read the config contract, so the dry run cannot use the live config.'),
+        )
         return
     }
     const liveConfig = Cell.fromBoc(configState.state.data)[0].refs[0]
@@ -206,11 +208,17 @@ function printMigratorSource(name: string) {
     console.info()
 }
 
-// 'upgrade-code-test/OnlyUpgrade' -> wrappers/upgrade-code-test/only_upgrade.fc
+// The source file the migrator is compiled from: the first target of its compile config,
+// wrappers/<name>.compile.ts, so the file shown is the one that is built ('upgrade-code-test/AddLoanCode202612'
+// -> wrappers/upgrade-code-test/add_loan_code_2026_12.fc). A name derived from the class name missed the
+// underscore before a date ("add_loan_code202612"). The config is read as text, not imported, so how the
+// script is loaded does not matter; line comments are dropped first, so a commented-out target is not taken.
+// When no quoted target is found, a path that does not exist is returned, so the warning fires and names the
+// config: it never shows the config itself as the migrator source.
 function migratorSourcePath(name: string): string {
-    const cut = name.lastIndexOf('/')
-    const dir = cut === -1 ? '' : name.slice(0, cut)
-    const base = name.slice(cut + 1)
-    const snake = base.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase()
-    return join(__dirname, '..', 'wrappers', dir, snake + '.fc')
+    const root = join(__dirname, '..')
+    const config = join(root, 'wrappers', name + '.compile.ts')
+    const text = existsSync(config) ? readFileSync(config, 'utf8').replace(/\/\/.*$/gm, '') : ''
+    const target = /targets:\s*\[\s*['"]([^'"]+)['"]/.exec(text)?.[1]
+    return target == null ? config + ' (no quoted target found)' : join(root, target)
 }
