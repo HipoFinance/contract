@@ -138,6 +138,10 @@ verifier.ton.org does not list yet, paying its testnet fee from a wallet of its 
 `tools/verify.ts` covers setup: the wallet, and the FunC version the verifier compiles with.
 Verification is per code hash, so every upgrade needs it again; code already listed costs nothing.
 
+Then add the deploy to [`docs/deployments.md`](../docs/deployments.md): time, git hash, the
+transaction that started it and the code hash, all from the chain. That page replaces the
+`@hipo_deploy` Telegram channel.
+
 ## The Recovery Release
 
 > **Already performed on mainnet, 2026-12-23 08:50:13 UTC** (code hash `4a3e7b3b…`, source verified with

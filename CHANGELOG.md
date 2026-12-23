@@ -11,8 +11,21 @@ not repeat:
 - [`docs/specs/`](docs/specs) — why a change was made, and which alternatives were rejected.
 - [`scripts/upgrade_treasury.md`](scripts/upgrade_treasury.md) — how each upgrade was deployed, its
   migrator, and what was checked before and after.
+- [`docs/deployments.md`](docs/deployments.md) — the log of every mainnet deployment: time, commit,
+  transaction and code hash.
 
 This file starts at **2026-07-16**. Earlier history is in the git log.
+
+---
+
+## 2026-12-23: deployment log in the repo (docs only)
+
+No contract change. The deployment log moves from the Telegram channel `@hipo_deploy` to
+[`docs/deployments.md`](docs/deployments.md), so it is versioned and anyone can read it beside the code.
+Every post was checked against the chain. That found two wrong dates in the channel, one upgrade it
+missed (2026-09-09, `22d7118e…`) and eight unlogged deploys before 2026-08-25, mostly migration steps.
+It also found that the 2026-09-05 entry below named the wrong code hash; it is corrected to the one the
+treasury ran, `613a0184…`.
 
 ---
 
@@ -571,7 +584,8 @@ and changed what it spans.
 
 ## 2026-09-05 — Borrower fee and the HPO burn
 
-**Treasury code** `200e562398228a563957dbac54f6c8fc869b5b93f247d4f6e5b32059b4bd626e`
+**Treasury code** `613a0184bbce5d6729a7fa77fad1e9dcd4b7b58998b2eb4237ecf1352f9f463e`, deployed 2026-09-05 17:29:33
+UTC (read from the chain on 2026-12-23; this entry first named `200e5623…`, a code the treasury never ran)
 · Spec [`2026-08-31-borrower-fee-hpo-burn.md`](docs/specs/2026-08-31-borrower-fee-hpo-burn.md)
 
 A governance-settable share of the borrower's **contracted** reward is taken at loan recovery and
