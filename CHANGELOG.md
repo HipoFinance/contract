@@ -18,7 +18,11 @@ This file starts at **2026-07-16**. Earlier history is in the git log.
 
 ---
 
-## Unreleased: stake and recovery messages to the Loan are non-bounceable
+## 2026-12-24: stake and recovery messages to the Loan are non-bounceable
+
+**Treasury code** `1383982e4f8fbdef3bc5791e0877ccb74445cfb515332ef8f60880b01dffb29f`, deployed 2026-12-24 17:10:37
+UTC, source verified · No migrator · The 11 in-flight Loans were read at the upgrade: all active, no
+debt (`docs/deployments.md`)
 
 Fixes a critical bug reported on 2026-12-22 by Dickson Wu. Anyone could deploy their own future Loan
 early and let it fall more than 0.1 GRAM into storage debt, which takes 8 days with the 2026-12 Loan

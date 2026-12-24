@@ -1,6 +1,6 @@
 # Stake and recovery messages to the Loan are non-bounceable
 
-**Status:** implemented 2026-12-24, not deployed; the upgrade-time debt scan (last criterion) is left. Approved (Behrang, 2026-12-24; spec audit: audit twice). Amended 2026-12-24 with Behrang's
+**Status:** implemented and deployed 2026-12-24 17:10:37 UTC (treasury code `1383982e…`). Approved (Behrang, 2026-12-24; spec audit: audit twice). Amended 2026-12-24 with Behrang's
 yes: `send_message_to_loan` is non-bounceable too (Decision 3), and the uncapped-debt residual is accepted.
 
 ## Problem
@@ -229,7 +229,7 @@ the graphs do not show bounce flags.
       shelved Dune query filters on the bounced bit, which these sends do not change; jackpot has test
       copies of the wrappers only; operation and runbook mention the pull in prose. None depends on it.
 - [x] `docs/architecture.md` and `CHANGELOG.md` updated.
-- [ ] At upgrade time, the Loans of the rounds in flight are read from the chain for storage debt, and the
+- [x] At upgrade time, the Loans of the rounds in flight are read from the chain for storage debt, and the
       result is recorded in `docs/deployments.md`.
 
 ## Out of scope

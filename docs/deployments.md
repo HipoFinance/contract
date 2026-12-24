@@ -44,6 +44,7 @@ user or per validation round. Their code is listed under [Other code](#other-cod
 
 | Time                | Git       | Code hash                                                          | Tx                                                                                                                | Release                                              |
 | ------------------- | --------- | ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| 2026-12-24 17:10:37 | `1dcc88a` | `1383982e4f8fbdef3bc5791e0877ccb74445cfb515332ef8f60880b01dffb29f` | [`835917db…`](https://tonviewer.com/transaction/835917db209933d77db7fb31773c6e38f0ecc54e529864eaaf483985849e0528) | Non-bounceable Loan messages (storage-debt fix)      |
 | 2026-12-23 08:50:13 | `0c0bdd6` | `4a3e7b3bd8881cdfa2c261033bd5bb65c79d40ad36444f1b956fd277a15d6695` | [`ec9a48c1…`](https://tonviewer.com/transaction/ec9a48c13055ed4e8c9fb16d8350966a0bbb9f39613a714759ecb7e231547723) | Recovery retry, fine charging, stored maximum stake  |
 | 2026-12-16 09:19:58 | `45c7585` | `bd1bec3cca450337ba3697d38ce664ba34b897680d753e354f65ca93afda03aa` | [`c18b1290…`](https://tonviewer.com/transaction/c18b129060da362d46ebb5d1662566b5b373860338359f6a98f9ecb48d83bdcd) | Loan size limits, share-only top-up, deposit pricing |
 | 2026-12-11 19:38:10 | `5c13bd3` | `7cc8610979975320ace5b6500b2ab43874104f0d2f04449e33755942b645ace2` | [`46b8ef5e…`](https://tonviewer.com/transaction/46b8ef5e07a3f11a21e202cc67bd08d47e00887940cee6a32886dd4faa2f9dea) | The seat fee auction                                 |
@@ -65,6 +66,11 @@ user or per validation round. Their code is listed under [Other code](#other-cod
 | 2026-07-14 13:35:41 | `3a724a2` | `7943083571ddb781dc1462af23fd40c7539948909679ebde6d66559ce2b140cf` | [`e0a971b7…`](https://tonviewer.com/transaction/e0a971b7a43186c5c43e27d3f2d7393abad365db7aaed70805ca8bc2a835f5ac) | before the changelog                                 |
 | 2026-05-02 09:38:34 | `99fcd25` | `234682616b70138cb6d55be146ac0456ba79c2fad788f224b63058ddb5057bf2` | [`eff3b791…`](https://tonviewer.com/transaction/eff3b79139751c96a4bf1c8097d92acb4f6d4f50f8026c67849fbc4a8721a02f) | before the changelog                                 |
 | 2024-03-17 11:16:15 | `faba9eb` | `19cf2e91b5624a0b346507bd2d994c517b4422cee93f4712357faf97c9c0d9a0` | [`a5364cc1…`](https://tonviewer.com/transaction/a5364cc11912d18ea3b652f7661602b96cf5c8a1a2a4068465c11ac47b70519d) | first deploy of the v2 treasury                      |
+
+In-flight Loans at the 2026-12-24 upgrade, read from a liteserver at 17:21 UTC (masterchain block
+113940804), for storage debt (`docs/specs/2026-12-24-loan-messages-non-bounceable.md`): all 11 Loans of
+rounds 1798065928 (held, 6 loans) and 1798131464 (validating, 5 loans) were active, each with a balance of
+0.98308 GRAM, no recorded debt and no unpaid rent. None needed a top-up.
 
 ### Unlogged deploys before 2026-08-25
 
