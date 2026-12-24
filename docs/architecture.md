@@ -126,7 +126,7 @@ carries it again. The first attempt's `recover_stake_fee` came from the request'
 forward fee and the loan's gas of each `top_up`. If the treasury kept part of each answer instead, the
 loan's balance would reach 0 after a few put-backs; a loan with no balance cannot pay storage, and after
 some days (0.1 GRAM of debt, about 6 days for a loan of the 2026-12 code) the account freezes, the next
-`proxy_recover_stake` bounces, and the loan sits in `recovering`, where nothing resends to it.
+`proxy_recover_stake` gets no answer, and the loan sits in `recovering`, where nothing resends to it.
 An instant rejection of a new stake also has `ok?` false, but it carries the whole stake back, so it is
 not a no-credit answer and settles as before.
 
@@ -156,7 +156,7 @@ fleet-borrower and the `TreasuryRoundStuck` alert treat 0 as a round that has se
 see the elector, so the guard against giving up too early is in `scripts/settleLostLoans.ts`. It reads each
 loan's pending credit from the elector and the elector's past elections, and refuses while any loan of the
 round has credit or the round's election still holds frozen stakes. It also asks for the round to be typed
-back. A loan whose `proxy_recover_stake` bounced, or whose answer's compute phase failed, is in
+back. A loan whose `proxy_recover_stake` got no answer, or whose answer's compute phase failed, is in
 `recovering` with no answer coming, and neither retry reaches it: only the governor's
 `send_message_to_loan` does.
 
@@ -299,6 +299,36 @@ upgrade starts), while answers are parked, or while a loan is put back. See
   `recovering`, which is the safe direction but hides a real shortfall of the same size in `get_surplus`.
   Mid-round surplus is low by the rewards already booked. `total_recovered` is unchanged for this, because
   readers depend on it.
+
+### The Loan's storage debt and the three non-bounceable sends
+
+Loans live on the masterchain, where storage is dear. A Loan with no balance owes its rent as a debt: with
+the 2026-12 code (full code) about 0.015 GRAM a day. Once an active account owes more than 0.1 GRAM, the
+storage phase of its next transaction freezes it. Loan addresses are known in advance, so anyone can
+deploy a future Loan and let it fall into debt.
+
+That made the order of TON's phases matter. A bounceable message runs the storage phase before the credit
+phase, and the credit phase never pays an old debt. So a Loan prepared in debt kept it through a
+bounceable deploy, and the elector's bounceable answer then froze it. The answer bounced, and the elector
+drops every bounced message, so the stake was lost. A non-bounceable message runs the credit phase first,
+and the storage phase takes the whole debt out of the balance.
+
+So the treasury sends `proxy_new_stake` (in `process_loan_requests`), `proxy_recover_stake` (in
+`recover_stakes`) and the governor's pull (`send_message_to_loan`) non-bounceable. After any of them, a
+Loan that sends to the elector owes nothing:
+either the debt was paid, or the balance is zero and the Loan has no gas to send anything. The elector
+answers within seconds, so its answer never freezes a Loan. Whatever the Loan owed comes out of the stake
+or out of `recover_stake_fee` or the pull's value. See `docs/specs/2026-12-24-loan-messages-non-bounceable.md`.
+
+- A governor pull to a Loan that is frozen or missing, or with a body the Loan rejects, no longer
+  bounces: its coins stay at the Loan's address. Check the Loan is active before a pull, and read the
+  Loan's own transaction after it, since a pull that did nothing looks like success at the treasury.
+- If a Loan's first compute ever failed, the stake would stay in the Loan, which never stored the
+  elector's address, so `proxy_recover_stake` cannot pull it out. The repair is `send_message_to_loan`
+  with a `proxy_new_stake` body: the elector rejects it and the Loan relays its whole balance.
+- An untouched prepared Loan's debt has no cap, so its stake can come back short by a few GRAM. Below the
+  fine tolerance the pool bears most of it. This is a known residual, to be charged to the borrower by a
+  later Loan code.
 
 ### Loan economics
 

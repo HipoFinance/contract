@@ -18,6 +18,32 @@ This file starts at **2026-07-16**. Earlier history is in the git log.
 
 ---
 
+## Unreleased: stake and recovery messages to the Loan are non-bounceable
+
+Fixes a critical bug reported on 2026-12-22 by Dickson Wu. Anyone could deploy their own future Loan
+early and let it fall more than 0.1 GRAM into storage debt, which takes 8 days with the 2026-12 Loan
+code. Then they could win a loan with a stake signature the elector rejects. The debt survived the
+treasury's bounceable `proxy_new_stake`, because a bounceable message runs the storage phase before the
+credit phase. The elector's bounceable answer then froze the Loan and bounced, and the elector drops
+bounced messages, so the whole stake was lost. Done the same way to honest borrowers' Loans, it froze
+them and blocked recovery until each was repaired by hand.
+
+The treasury now sends `proxy_new_stake`, `proxy_recover_stake` and the governor's `send_message_to_loan`
+non-bounceable. The credit phase runs first, so the debt is paid out of the message before the Loan
+reaches the elector. A governor pull to a frozen or missing Loan, or with a body the Loan rejects, now
+leaves its coins there instead of bouncing them back. `scripts/sendMessageToLoan.ts` now attaches 1 GRAM
+instead of 0.1, so a Loan's debt cannot use up the pull before its gas, and it warns that a failed pull
+does not bounce. The Loan code and the message bodies are unchanged. New tests
+(`tests/LoanFreeze.spec.ts`) run the attack against the live elector code.
+
+Left open, accepted by Behrang for this release: an untouched prepared Loan's debt has no cap, so its
+stake can come back a few GRAM short, mostly at the pool's cost below the fine tolerance. Charging that to the borrower, a reserve kept in the
+Loan, self-destruction of a finished Loan, and a treasury withdraw from a destroyed Loan go to a later
+Loan-code spec. Declined: a random salt in the Loan address, and a top-up stopgap before the fix. See
+`docs/specs/2026-12-24-loan-messages-non-bounceable.md`.
+
+---
+
 ## 2026-12-23: deployment log in the repo (docs only)
 
 No contract change. The deployment log moves from the Telegram channel `@hipo_deploy` to

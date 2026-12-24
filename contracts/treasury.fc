@@ -1811,7 +1811,12 @@ int stake_ceiling(int min_loan, int max_stake_limit, int config_max_stake, int c
             .store_uint(op::proxy_new_stake, 32)
             .store_uint(query_id, 64)
             .store_ref(new_stake_msg);
-        send_msg(true, loan, state_init, body, ton_amount, send::regular);
+        ;; Non-bounceable: a bounceable message runs the storage phase before the credit phase, and the credit
+        ;; phase does not pay an old storage debt, so a Loan address prepared in debt would keep it and freeze on
+        ;; the elector's bounceable answer, which the elector then drops. A non-bounceable message runs credit
+        ;; first, so the storage phase pays the debt out of this message.
+        ;; See docs/specs/2026-12-24-loan-messages-non-bounceable.md.
+        send_msg(false, loan, state_init, body, ton_amount, send::regular);
 
         log_loan(
             round_since, min_payment, borrower_reward_share, loan_amount, accrue_amount, stake_amount,
@@ -2040,7 +2045,12 @@ int stake_ceiling(int min_loan, int max_stake_limit, int config_max_stake, int c
         builder recover = begin_cell()
             .store_uint(op::proxy_recover_stake, 32)
             .store_uint(query_id, 64);
-        send_msg(true, loan, null(), recover, recover_stake_fee, send::regular);
+        ;; Non-bounceable, for the same reason as proxy_new_stake in process_loan_requests: the credit phase runs
+        ;; first, so the storage phase pays whatever storage debt the Loan built up since its stake out of this
+        ;; message, before the elector's bounceable answer brings the credit. A bounceable message would leave
+        ;; the debt in place, and above the freeze limit the answer would freeze the Loan and bounce to the
+        ;; elector, which drops it. See docs/specs/2026-12-24-loan-messages-non-bounceable.md.
+        send_msg(false, loan, null(), recover, recover_stake_fee, send::regular);
     }
 
     ifnot staked.dict_empty?() {
@@ -2387,7 +2397,7 @@ int stake_ceiling(int min_loan, int max_stake_limit, int config_max_stake, int c
     ;; (retry_recover_stakes_fee), so a put-back costs the treasury nothing and a retry cannot drain
     ;; surplus. Keeping part of the value would also empty the loan's balance after a few put-backs: with
     ;; nothing to pay storage, the loan's debt grows until the account freezes (about 0.1 GRAM, some days
-    ;; for a loan of the 2026-12 code), the next proxy_recover_stake bounces, and the loan is left in
+    ;; for a loan of the 2026-12 code), the next proxy_recover_stake gets no answer, and the loan is left in
     ;; recovering, where nothing resends to it, holding the round's batch. The round is stored and the
     ;; handler returns, so recv_internal saves it: throw(0) would skip save_data and leave the request in
     ;; recovering, where no retry reaches it, and falling through to take_profit would hand the value to
@@ -3235,7 +3245,7 @@ int seat_fee_change_window?() inline {
     ;; Governor only, in every state. A pull of a loan whose stake the elector still holds answers with no credit,
     ;; and in a held or recovering round that answer is put back: the loan pays the forward fee and gas of the
     ;; put-back's top_up out of its own balance. Many cheap pulls from the halter could empty that balance, and a
-    ;; loan with no balance freezes from unpaid storage, after which its proxy_recover_stake bounces and the
+    ;; loan with no balance freezes from unpaid storage, after which its proxy_recover_stake gets no answer and the
     ;; round's batch waits on it. The halter has other tools: finish_participation in held, and the paid
     ;; retry_recover_stakes in recovering. The pull stays the governor's (the multisig's) repair tool. See
     ;; docs/specs/2026-12-16-recovery-retry-and-governance-guards.md.
@@ -3243,7 +3253,13 @@ int seat_fee_change_window?() inline {
     throw_unless(err::vset_not_changed, (vset_hash != current) & (vset_hash != previous));
     throw_unless(err::not_ready_to_finish_participation, now() >= stake_held_until);
 
-    send_msg(true, loan, null(), message.begin_parse().to_builder(), 0, send::remaining_value);
+    ;; Non-bounceable, for the same reason as proxy_recover_stake in recover_stakes: the storage phase pays the
+    ;; Loan's storage debt out of this message before the elector's bounceable answer arrives, so a pull to a
+    ;; Loan in debt neither freezes it nor lets the answer freeze it and be lost at the elector. A pull to a
+    ;; Loan that is frozen or missing, or with a body the Loan rejects, leaves its coins there instead of
+    ;; bouncing them back.
+    ;; See docs/specs/2026-12-24-loan-messages-non-bounceable.md.
+    send_msg(false, loan, null(), message.begin_parse().to_builder(), 0, send::remaining_value);
 
     throw(0);
 }

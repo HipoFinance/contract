@@ -74,3 +74,21 @@ The angles a code review takes here. First version from the team's design, for B
 - Invariants: what must stay true of balances, rounds and loans after every message.
 - Storage and upgrade compatibility: the stored layout, and an upgrade from the live version.
 - Gas and bounce: enough gas on every path, and what a bounced message leaves behind.
+- TON's transaction rules, not only the contract's logic (Behrang, 2026-12-24, after the storage-debt
+  freeze report). A transaction runs storage, credit, compute, action and bounce phases. For a bounceable
+  message the storage phase runs before the credit phase, and the credit phase does not pay an old debt.
+  For a non-bounceable message the credit phase runs first. Check the send modes the same way. Ask of
+  every message what happens when its destination already exists with storage debt, is frozen, or is
+  uninit:
+  - An active account freezes when its debt passes 0.1 GRAM.
+  - A frozen account whose state still hashes to its address is stored back as uninit, keeping its debt.
+    An uninit account cannot freeze, but a message carrying its StateInit redeploys it, and a bounceable
+    one leaves the debt in place, so the next storage phase can freeze it again.
+  - An uninit or frozen account is deleted once its debt passes 1 GRAM with nothing left on it.
+  - A message carrying a matching StateInit unfreezes a frozen account.
+  Only masterchain accounts (the Loans, the Librarian) can build such a debt in days.
+- The elector is part of the attack surface. It answers with bounceable messages and drops every bounced
+  message, so coins it sends to an account that cannot take them are lost for good. Test against the live
+  elector code.
+- Accounts the protocol deploys at a predictable address, the Loans above all, can be created first by
+  anyone.

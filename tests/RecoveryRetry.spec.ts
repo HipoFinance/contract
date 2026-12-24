@@ -1059,7 +1059,7 @@ describe('RecoveryRetry', () => {
         await validate(round)
         await setElector(new Map(), round.roundSince)
         await treasury.sendFinishParticipation({ roundSince: round.roundSince })
-        // loan 2 no longer answers (its proxy_recover_stake bounces), so its request stays in recovering
+        // loan 2 no longer answers (its account is gone), so its request stays in recovering
         await blockchain.setShardAccount(round.loan2.address, createEmptyShardAccount(round.loan2.address))
 
         const result = await treasury.sendSettleLostLoans(governor.getSender(), {

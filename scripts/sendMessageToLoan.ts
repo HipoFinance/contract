@@ -37,6 +37,9 @@ export async function run(provider: NetworkProvider) {
     console.info("  2. now() is at or past the round's stake_held_until")
     console.info('A round no longer present in participations passes both guards trivially, so this op')
     console.info('is effectively unrestricted for stale or already-removed rounds.')
+    console.info('The pull is non-bounceable: if the loan is frozen or missing, or rejects the message, the')
+    console.info("1 GRAM stays at the loan's address. Check the loan is active first, and read its own")
+    console.info('transaction afterwards.')
 
     const confirm = await ui.input('\n\nTo confirm sending the message, enter yes in capital case')
     if (confirm !== 'YES') {
@@ -44,7 +47,9 @@ export async function run(provider: NetworkProvider) {
         return
     }
 
-    await treasury.sendSendMessageToLoan(provider.sender(), { value: '0.1', borrower, roundSince, message })
+    // 1 GRAM: the pull is non-bounceable, so the Loan's storage debt is paid out of it first, and what is left
+    // must still cover the Loan's gas. On a successful pull the rest comes back with the answer.
+    await treasury.sendSendMessageToLoan(provider.sender(), { value: '1', borrower, roundSince, message })
 
     ui.write('Done')
 }

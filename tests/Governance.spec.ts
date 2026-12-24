@@ -651,23 +651,21 @@ describe('Governance', () => {
             success: true,
             outMessagesCount: 1,
         })
+        // the pull is non-bounceable (docs/specs/2026-12-24-loan-messages-non-bounceable.md): to a Loan that is not
+        // deployed it does nothing, and its value stays at the Loan's address instead of bouncing back
         expect(result.transactions).toHaveTransaction({
             from: treasury.address,
             to: loanAddress,
             value: between('0', '1'),
             body: bodyOp(op.proxyRecoverStake),
             success: false, // loan is not deployed
-            outMessagesCount: 1,
-        })
-        expect(result.transactions).toHaveTransaction({
-            from: loanAddress,
-            to: treasury.address,
-            value: between('0', '1'),
-            body: bodyOp(0xffffffff),
-            success: true,
             outMessagesCount: 0,
         })
-        expect(result.transactions).toHaveLength(4)
+        expect(result.transactions).not.toHaveTransaction({ from: loanAddress })
+        expect(result.transactions).toHaveLength(3)
+        const loanAccount = await blockchain.getContract(loanAddress)
+        expect(loanAccount.accountState?.type ?? 'uninit').toEqual('uninit')
+        expect(loanAccount.balance).toBeGreaterThan(toNano('0.9'))
 
         accumulateFees(result.transactions)
     })
