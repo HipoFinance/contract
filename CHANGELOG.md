@@ -18,6 +18,27 @@ This file starts at **2026-07-16**. Earlier history is in the git log.
 
 ---
 
+## 2026-12-24: topUp can send non-bounceable (script only)
+
+No contract change. `scripts/topUp.ts` asks whether to send non-bounceable, and the default is no.
+Blueprint ignores the `bounce` option and sends bounceable. On a masterchain account that is already
+over its freeze limit, such as a Librarian left unpaid, a bounceable top-up freezes the account before
+the coins land. With yes, the script gives the wallet the address in its non-bounceable form
+(`wrappers/nonBounceable.ts`). TON Connect and `--deeplink` wallets take the bounce flag from that form.
+The script refuses under a mnemonic wallet, which Blueprint signs with `bounce: true` whatever the
+address, and refuses a raw address, which has no checksum. It warns that the amount must be larger than
+the storage debt, because a smaller one goes to the debt and the account still freezes (a frozen account
+that still owes more than 1 GRAM is deleted), and that it does not unfreeze a frozen account. The script names the network first, since a Blueprint config can pick it without asking, and refuses
+an address whose testnet flag does not match the network. The
+confirmation names the form and the network, and after sending the script prints an
+explorer link to check the incoming message. `tests/NonBounceable.spec.ts` pins this against Blueprint 0.45.0. Left open: a
+testnet top-up through TON Connect before the first mainnet use, and moving `LibrarianFreezeSoon` and
+the "freezable" half of `LibrarianFrozen` to this script. A frozen account needs a message carrying its
+exact state. Declined: signing in the script with
+`@ton/ton`, which would keep a key outside Blueprint. See `docs/specs/2026-12-24-topup-non-bounceable.md`.
+
+---
+
 ## 2026-12-24: stake and recovery messages to the Loan are non-bounceable
 
 **Treasury code** `1383982e4f8fbdef3bc5791e0877ccb74445cfb515332ef8f60880b01dffb29f`, deployed 2026-12-24 17:10:37
