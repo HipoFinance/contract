@@ -18,6 +18,14 @@ This file starts at **2026-07-16**. Earlier history is in the git log.
 
 ---
 
+## 2026-12-26: showState prints code hashes (script only)
+
+No contract change. `scripts/showState.ts` printed each code cell whole, and the loan code is now a
+full code cell, not a one-cell library reference, so the output was hard to read. It now prints the
+hash of each wallet, collection, bill and loan code. A library code shows as `library <hash>` in yellow,
+with the hash of the code the Librarian publishes: that code runs only while the library stays
+published, and since global version 15 the Librarian can no longer add or remove a library.
+
 ## 2026-12-24: topUp can send non-bounceable (script only)
 
 No contract change. `scripts/topUp.ts` asks whether to send non-bounceable, and the default is no.

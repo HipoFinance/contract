@@ -1,4 +1,4 @@
-import { Address, Dictionary } from '@ton/core'
+import { Address, Cell, CellType, Dictionary } from '@ton/core'
 import { NetworkProvider } from '@ton/blueprint'
 import { TonClient } from '@ton/ton'
 import { AuctionClose, ParticipationState, Request, Treasury } from '../wrappers/Treasury'
@@ -329,7 +329,7 @@ export async function run(provider: NetworkProvider) {
         '    %s    %s %s',
         treasuryState.parent != null ? c.cyan(treasuryState.parent.toString({ testOnly })) : treasuryState.parent,
         c.grey('wallet code:'),
-        walletCode != null ? c.grey(String(walletCode)) : walletCode,
+        walletCode != null ? formatCode(walletCode, c) : walletCode,
     )
     console.info()
 
@@ -350,21 +350,21 @@ export async function run(provider: NetworkProvider) {
     console.info('    %s', c.bold('Collection Codes'))
     console.info('    %s', c.grey('----------------'))
     for (const key of treasuryState.collectionCodes.keys()) {
-        console.info('    %s: %s', key.toString().padStart(10), c.grey(String(treasuryState.collectionCodes.get(key))))
+        console.info('    %s: %s', key.toString().padStart(10), formatCode(treasuryState.collectionCodes.get(key), c))
     }
     console.info()
 
     console.info('    %s', c.bold('Bill Codes'))
     console.info('    %s', c.grey('----------'))
     for (const key of treasuryState.billCodes.keys()) {
-        console.info('    %s: %s', key.toString().padStart(10), c.grey(String(treasuryState.billCodes.get(key))))
+        console.info('    %s: %s', key.toString().padStart(10), formatCode(treasuryState.billCodes.get(key), c))
     }
     console.info()
 
     console.info('    %s', c.bold('Loan Codes'))
     console.info('    %s', c.grey('----------'))
     for (const key of treasuryState.loanCodes.keys()) {
-        console.info('    %s: %s', key.toString().padStart(10), c.grey(String(treasuryState.loanCodes.get(key))))
+        console.info('    %s: %s', key.toString().padStart(10), formatCode(treasuryState.loanCodes.get(key), c))
     }
     console.info()
 
@@ -683,6 +683,18 @@ function formatDate(seconds: bigint): string {
         dateStyle: 'full',
         timeStyle: 'full',
     })
+}
+
+// A code cell as its hash. A library cell holds only the hash of the code a librarian publishes, so it shows
+// that hash in yellow: the code runs only while the library stays published, and Hipo is moving off libraries.
+export function formatCode(code: Cell | undefined, c: Palette): string {
+    if (code == null) {
+        return c.red('(missing)')
+    }
+    if (code.type === CellType.Library) {
+        return c.yellow('library ' + code.bits.substring(8, 256).toString().toLowerCase())
+    }
+    return c.grey(code.hash().toString('hex'))
 }
 
 // A deficit is a loan loss the borrower's collateral could not cover, so any non-zero value is an
