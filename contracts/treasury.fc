@@ -1054,6 +1054,17 @@ int stake_ceiling(int min_loan, int max_stake_limit, int config_max_stake, int c
     return ceiling;
 }
 
+;; What a revision of a standing request pays. The request keeps the request fee its first bid prepaid, so a
+;; revision pays for its own gas, plus a share of the request fee for the seconds it adds to the close: a whole
+;; request fee for a whole auction::extension, rounded up. Holding the auction open alone up to participate_since
+;; therefore costs about as much as it did when every revision paid the whole fee.
+;; See docs/specs/2026-12-26-revision-fee-and-firm-rates.md. It is here and not beside request_loan_fee in
+;; utils.fc because a function added there changes the code of the wallet, the collection and the bill.
+int revision_fee(int total_fee, int added_seconds) inline {
+    int compute_fee = get_compute_fee(gas::revise_loan, false);
+    return compute_fee + muldivc(total_fee - compute_fee, added_seconds, auction::extension);
+}
+
 ;; A bid for the next round's loan auction: a loan, the seat fee the borrower offers Hipo for it, and a
 ;; cap on stake. Bids rank by seat fee per GRAM of loan (request_sort_key). The pool's part is not bid:
 ;; every request owes it the pool's floor, worked out from the measured rates and snapshotted here as min_payment. See
@@ -1160,13 +1171,22 @@ int stake_ceiling(int min_loan, int max_stake_limit, int config_max_stake, int c
     int min_payment = muldivc(
         floor_rate(last_measured_rate, previous_measured_rate, reward_share), loan_amount, one_gram
     );
+    ;; A bid in the last `extension` seconds before the close moves the close; the stored close only
+    ;; grows, and is never written past participate_since.
+    int closing? = now() >= close - auction::extension;
+    if closing? {
+        auction_close = max(auction_close, min(now() + auction::extension, participate_since));
+    }
+    ;; A new bid pays the whole request fee, which prepays one loan's life. A revision keeps the fee its request
+    ;; already holds and pays only for its own gas and for the seconds it adds to the close. `close` is the close
+    ;; before this bid, and the difference is negative when the bid leaves it where it is.
     ( int total_fee, _, _ ) = request_loan_fee();
+    int charged_fee = new_request? ? total_fee : revision_fee(total_fee, max(0, auction_close - close));
     int incoming_ton = get_incoming_value().pair_first();
-    int stake_amount = incoming_ton - total_fee + old_stake_amount;
+    int stake_amount = incoming_ton - charged_fee + old_stake_amount;
     total_borrowers_stake += stake_amount - old_stake_amount;
-    ;; only when `size` grows. A replacement pays another total_fee and keeps the same slot, so the
-    ;; extra sits on the balance unreserved -- an over-reserve in the safe direction, and the price
-    ;; of a counter that cannot drift upward forever.
+    ;; Only when `size` grows: one prepaid fee is held per standing request. What a revision pays is spent on its
+    ;; own gas and the rest of it sits on the balance unreserved.
     if new_request? {
         total_request_fees += total_fee;
     }
@@ -1205,12 +1225,24 @@ int stake_ceiling(int min_loan, int max_stake_limit, int config_max_stake, int c
     ;; A cap below what the borrower already stakes without any accrual could never be honoured.
     throw_if(err::invalid_parameters, max_stake & (max_stake < loan_amount + stake_amount));
     throw_if(err::stopped, stopped?);
-    ;; The last window: in the last `extension` seconds before participate_since an extension can no longer give the
-    ;; others a full window to answer, so a revision may not lower its loan or its exact seat fee per GRAM there. The
-    ;; exact rate, not the rounded rate of the sort key. Both products are below 2^240. The cap is not restricted.
-    if (~ new_request?) & (now() + auction::extension > participate_since) {
-        throw_if(err::not_accepting_loan_requests, loan_amount < old_loan_amount);
-        throw_if(err::not_accepting_loan_requests, seat_fee * old_loan_amount < old_seat_fee * loan_amount);
+    ifnot new_request? {
+        ;; The last window: in the last `extension` seconds before participate_since an extension can no longer give
+        ;; the others a full window to answer, so a revision may not lower its loan there. The cap is not restricted.
+        throw_if(
+            err::not_accepting_loan_requests,
+            (now() + auction::extension > participate_since) & (loan_amount < old_loan_amount)
+        );
+        ;; Rates are firm: a revision may never lower its seat fee per GRAM, and in the last `extension` seconds
+        ;; before the close, where it can move the close, it must raise it by at least auction::min_raise. So whoever
+        ;; keeps the auction open climbs with every step. The exact rate, not the rounded rate of the sort key. The
+        ;; loans are under the stake ceiling and the seat fees far under the loans, so the products are below 2^221.
+        ;; See docs/specs/2026-12-26-revision-fee-and-firm-rates.md.
+        int min_raise = closing? ? auction::min_raise : 0;
+        throw_if(
+            err::not_accepting_loan_requests,
+            seat_fee * one_gram * old_loan_amount
+                < old_seat_fee * one_gram * loan_amount + min_raise * loan_amount * old_loan_amount
+        );
     }
 
     builder request = pack_request(
@@ -1224,12 +1256,6 @@ int stake_ceiling(int min_loan, int max_stake_limit, int config_max_stake, int c
     ( cell bucket, _ ) = sorted.udict_get_ref?(120, sort_key);
     bucket~udict_set_builder(256, borrower_addr, begin_cell());
     sorted~udict_set_ref(120, sort_key, bucket);
-
-    ;; A bid in the last `extension` seconds before the close moves the close; the stored close only
-    ;; grows, and is never written past participate_since.
-    if now() >= close - auction::extension {
-        auction_close = max(auction_close, min(now() + auction::extension, participate_since));
-    }
 
     ( int max_validators, _, _ ) = get_validators_config();
     max_validators = min(max_validators, 100); ;; before increasing 100, check gas usage using MaxGas

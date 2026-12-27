@@ -1801,17 +1801,19 @@ describe('Loan', () => {
         })
         expect(result1.transactions).toHaveLength(3)
 
-        // should update previous request
+        // should update previous request, at a slightly higher rate, since a revision may not lower it
         const result2 = await treasury.sendRequestLoanV2(borrower.getSender(), {
             value: toNano('1') + fees.requestLoanFee, // fee
             roundSince: until1,
             loanAmount: '400000',
-            seatFee: '50',
+            seatFee: '81',
             maxStake: '0',
             newStakeMsg: emptyNewStakeMsg,
         })
 
         expect(result2.transactions).toHaveLength(2)
+        const updated = await treasury.getLoanRequest(until1, borrower.address)
+        expect([updated.loanAmount, updated.seatFee]).toEqual([toNano('400000'), toNano('81')])
 
         accumulateFees(result1.transactions)
         accumulateFees(result2.transactions)

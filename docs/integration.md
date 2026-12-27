@@ -271,21 +271,59 @@ bounce. A borrower cannot shrink its loan after the close. If withdrawals make a
 what is left, decide lends it what is left, if that is at least the minimum loan (the tail fill), with
 no message from the borrower.
 
-**Before the close**, a revision replaces the standing request and may change the loan, the seat fee
-and the cap in any direction. It is priced at the current reward share, borrower fee rate and pool floor
+**Before the close**, a revision replaces the standing request. It may change the loan and the cap in
+any direction, and may keep or raise the seat fee rate, never lower it: it is refused with exit code 201
+when `seat_fee × old_loan_amount` is below `old_seat_fee × loan_amount`. A borrower that changes its loan
+keeps its rate by rounding the new seat fee up: `ceil(old seat_fee × loan_amount / old loan_amount)`.
+Rounding down is a rate cut. A revision is priced at the current reward share, borrower fee rate and pool floor
 rate, and checked against the minimum seat rate, like a new bid. A raised `min_request_stake` (the
 minimum loan) or a lowered stake ceiling (a lowered `min_request_stake` or config 17), a raised config 17
 `max_stake_factor` or `min_stake`, or a higher punishment for the same stake (config 40) can make a
 revision fail the checks.
 
-**In the last window**, the last 15 minutes before `participate_since`, a revision is refused with exit
-code 201 when it lowers `loan_amount` or lowers the exact seat fee rate (`seat_fee × old_loan_amount`
-below `old_seat_fee × loan_amount`), because nobody has time to answer it. New bids and revisions that
-keep or raise both still land. A borrower that raises its loan there keeps its rate by rounding the new
-seat fee up: `ceil(old seat_fee × loan_amount / old loan_amount)`. Rounding down is a rate cut and is
-refused.
+**In the last 15 minutes before the close**, a revision must raise its rate by at least 1 GRAM per million
+GRAM of loan, whatever else it changes, or it is refused with exit code 201. A change at the same rate is
+refused too. In nanoGRAM and whole numbers, the lowest seat fee that is accepted is
 
-See `docs/specs/2026-11-17-soft-close-four-hours.md` and
+```
+ceil((old_seat_fee × 10^9 × loan_amount + 1000 × loan_amount × old_loan_amount) / (10^9 × old_loan_amount))
+```
+
+The rule applies when the transaction's time is at or after `close - 900`, so a revision sent just before
+that can land in it. After the first bid there, the close is never more than 15 minutes away, and every
+later revision falls under the rule.
+
+**In the last window**, the last 15 minutes before `participate_since`, a revision may also not lower
+`loan_amount` (exit code 201), because nobody has time to answer it.
+
+**What a bid pays.** A new bid pays the request fee, index 0 of `get_treasury_fees`. A revision does not pay
+it again. It pays
+
+```
+revision fee = gas part + ceil((request fee - gas part) × seconds added to the close / 900)
+```
+
+where the gas part is the price of 300,000 basechain gas, 0.02 GRAM at the prices of December 2026. A
+revision before the last 15 minutes adds no seconds. One in them adds `min(now + 900, participate_since)`
+less the close it found, between 0 and 899 seconds, so a revision always pays less than the request fee.
+Everything else you attach is added to your collateral, and comes back with it.
+
+- Attach at least 1.5 times the gas part (0.03 GRAM), because the attached value also limits the gas a
+  revision may use. The request fee is always enough, and is the simple choice when unsure.
+- A revision that attaches less than the revision fee pays the rest out of its collateral, and is refused
+  with exit code 102 if the collateral then falls short.
+- Attaching the whole request fee every time adds about 0.71 GRAM of collateral per revision. A borrower
+  close to the stake ceiling can reach it that way (exit code 109), so keep a few GRAM of room.
+
+These rules hold from the release of `docs/specs/2026-12-26-revision-fee-and-firm-rates.md`. The code
+before it takes the whole request fee from every revision, and lets a revision lower its rate until the
+last window.
+
+**Order of the checks.** The rate and loan rules above are checked last. A revision that also breaks another
+rule gets that rule's code: 114 below the minimum seat rate, 102 or 109 for the collateral and size checks, 106
+when the treasury is stopped. So a cut from a rate at the minimum gives 114, not 201.
+
+See also `docs/specs/2026-11-17-soft-close-four-hours.md` and
 `docs/specs/2026-12-14-close-ends-revisions-and-halter-min-loan.md`.
 
 ## Reading the Pending Take
@@ -531,7 +569,8 @@ Four rules that a classifier gets wrong easily, each learned from a real defect:
   >   It is charged at recovery after the pool and the burn, out of what would be returned to you, and
   >   also when the elector rejects your stake.
   > - **What the pool gets.** The pool floor (the pool's take of the higher of the last two measured rates on the loan, rounded up; index 34 is its rate) or its share of the reward, whichever is larger. It no longer depends on your bid. One exception since the measured floor: an elected loan whose elector reward fell short of the round's best by no more than one network fine pays its share of the charged reward, at least nine tenths of the floor, so the floor never keeps a loan that earned the network's yield from being measured. Only such an answer moves the measured rates.
-  > - **Collateral sizing.** Collateral (value less the request fee) must cover
+  > - **Collateral sizing.** Collateral (value less the request fee, and for a revision the old collateral plus
+  >   the value less the revision fee, see *Reading the Auction Close*) must cover
   >   `pool floor + burn floor + seat_fee + max punishment(loan + collateral)`, or the bid is refused with
   >   exit code 102. That collateral is enough for any top-up too, since the top-up adds no floor or seat fee
   >   (see the loan size limits note below). After the decide step `get_loan_request` returns the pool floor
@@ -570,9 +609,7 @@ Four rules that a classifier gets wrong easily, each learned from a real defect:
   > - **Nothing lands after the close.** From the close until `participate_since`, every
   >   `request_loan_v2`, a new bid or a revision, is refused with exit code 201, so a borrower can no
   >   longer shrink after the close (the tail fill above lends a loan that late withdrawals made too
-  >   large). In the last 15 minutes before `participate_since`, a revision may not lower its loan or its
-  >   exact seat fee rate. A borrower that raises its loan there keeps the rate by rounding the new seat
-  >   fee up, `ceil(old seat_fee × loan_amount / old loan_amount)`. See *Reading the Auction Close*.
+  >   large). What a revision may change before the close is in *Reading the Auction Close*.
   > - **The governor sets both limits.** `set_loan_limits#acf67f28 query_id:uint64
   >   min_loan:uint32 max_stake_limit:uint32` (whole GRAM) sets indices 29 and 30 together and replaces
   >   `set_min_loan#62215c27` and `set_auction_floors_v2#233420ab`, which the treasury now refuses (exit code 107). The halter is refused with exit code 103. The minimum must be above 0, a

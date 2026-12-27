@@ -253,9 +253,13 @@ new_stake_msg#_
 // burn floor, seat_fee and the max punishment of loan + collateral (exit 102), and more collateral lets
 // the loan take more of the leftover. max_stake is required, 0 for no cap, as in request_loan below.
 // The soft close ends every request: from the close until participate_since a new bid and a revision of a
-// standing request alike are refused with exit 201 and bounce, and the standing request stays as it was. In the
-// last 15 minutes before participate_since a revision may not lower its loan or its exact rate
-// (seat_fee * old_loan >= old_seat_fee * loan), exit 201.
+// standing request alike are refused with exit 201 and bounce, and the standing request stays as it was.
+// A revision may never lower its exact rate (seat_fee * old_loan >= old_seat_fee * loan), and in the last 15
+// minutes before the close it must raise it by at least 1000 nanoGRAM per GRAM of loan. In the last 15 minutes
+// before participate_since it may not lower its loan. Each is refused with exit 201. A new bid pays the request fee.
+// A revision pays its own gas, plus the rest of the request fee in proportion to the seconds it adds to the close (900
+// for a whole one), and what it attaches beyond that is added to its collateral. See
+// docs/specs/2026-12-26-revision-fee-and-firm-rates.md.
 request_loan_v2#77d54089
     query_id:uint64
     round_since:uint32

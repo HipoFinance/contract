@@ -9,19 +9,45 @@ import {
 } from '@ton/sandbox'
 import { Address, Cell, Dictionary, beginCell, external, toNano } from '@ton/core'
 import { readFileSync } from 'fs'
-import { bodyOp, createNewStakeMsg, createVset, getElector, logTotalFees, setConfig, updateFeeConfig } from './helper'
+import {
+    bodyOp,
+    createNewStakeMsg,
+    createVset,
+    getElector,
+    logTotalFees,
+    revisionFee,
+    setConfig,
+    updateFeeConfig,
+} from './helper'
 import { config, op } from '../wrappers/common'
-import { Treasury, TreasuryFees, emptyDictionaryValue, participationDictionaryValue } from '../wrappers/Treasury'
+import {
+    ParticipationState,
+    Treasury,
+    TreasuryFees,
+    emptyDictionaryValue,
+    participationDictionaryValue,
+    treasuryConfigToCell,
+} from '../wrappers/Treasury'
 import { createElectionConfig, electorConfigToCell } from '../wrappers/elector-test/Elector'
 import { Parent } from '../wrappers/Parent'
 import { Wallet } from '../wrappers/Wallet'
 import { buildBlockchainLibraries, exportLibCode } from '../wrappers/Librarian'
 
-// The soft close of the loan auction: docs/specs/2026-11-17-soft-close-four-hours.md.
+// The soft close of the loan auction: docs/specs/2026-11-17-soft-close-four-hours.md. Rates are firm since
+// docs/specs/2026-12-26-revision-fee-and-firm-rates.md: a revision may never lower its rate, and one in the last
+// 15 minutes before the close must raise it by at least 1 GRAM per million.
 // B = D - 14400, W = 900, D = participate_since from get_times.
 const W = 900
 const FOUR_HOURS = 14400
 const NOT_ACCEPTING = 201 // err::not_accepting_loan_requests
+const MIN_RAISE = 1000n // auction::min_raise, nanoGRAM per GRAM of loan
+
+const ceilDivide = (a: bigint, b: bigint) => (a + b - 1n) / b
+// The lowest seat fee on `loan` that keeps the rate of `oldSeatFee` on `oldLoan`
+const sameRate = (oldSeatFee: bigint, oldLoan: bigint, loan: bigint) => ceilDivide(oldSeatFee * loan, oldLoan)
+// The lowest seat fee on `loan` that raises that rate by the least a revision near the close must add
+const leastRaise = (oldSeatFee: bigint, oldLoan: bigint, loan: bigint) =>
+    ceilDivide(oldSeatFee * 1_000_000_000n * loan + MIN_RAISE * loan * oldLoan, 1_000_000_000n * oldLoan)
 
 const TIMEOUT = 300000
 jest.setTimeout(TIMEOUT)
@@ -483,17 +509,22 @@ describe('Soft Close', () => {
         expect(await storedS(r)).toEqual(r.B + 300)
     })
 
-    it('should never push S past D under chained requests, and refuse a request and a revision at t = D', async () => {
+    it('should never push S past D under chained requests, make the climb cost fees and rate, and refuse a request and a revision at t = D', async () => {
         const r = await setup()
         const first = await req(r, 'chain', L0, P0, r.B - 600)
         accepted(first.result, first.borrower.address)
+        const stakeBefore = (await treasury.getLoanRequest(r.until1, first.borrower.address)).stakeAmount
         let S = await storedS(r)
         expect(S).toEqual(r.B + 300)
         let steps = 0
+        let seatFee = P0
+        let attached = 0n
         while (S < r.D) {
-            // each replacement lands one second before the current close
-            const next = await req(r, 'chain', L0, P0, S - 1, { collateral: '0' })
+            // each replacement lands one second before the current close, and raises by the least it must
+            seatFee = leastRaise(seatFee, L0, L0)
+            const next = await req(r, 'chain', L0, seatFee, S - 1, { collateral: '0' })
             accepted(next.result, next.borrower.address)
+            attached += next.value
             const after = await storedS(r)
             expect(after).toBeGreaterThanOrEqual(S)
             expect(after).toBeLessThanOrEqual(r.D)
@@ -503,13 +534,25 @@ describe('Soft Close', () => {
             expect(steps).toBeLessThan(40)
         }
         expect(S).toEqual(r.D)
-        expect(steps).toBeGreaterThanOrEqual(15)
+        expect(steps).toBeGreaterThanOrEqual(16)
+        // what the revisions paid is what they attached less what became collateral
+        const standing = await treasury.getLoanRequest(r.until1, first.borrower.address)
+        const paid = attached - (standing.stakeAmount - stakeBefore)
+        expect(paid).toBeGreaterThanOrEqual(15n * fees.requestLoanFee)
+        // at least 16 GRAM per million GRAM lent more than the first bid
+        expect(seatFee - P0).toBeGreaterThanOrEqual((G(16) * L0) / G(1000000))
+        // the close is at D and cannot move, so one more raise pays only its gas
+        const last = await req(r, 'chain', L0, leastRaise(seatFee, L0, L0), r.D - 1, { collateral: '0' })
+        accepted(last.result, last.borrower.address)
+        const after = await treasury.getLoanRequest(r.until1, first.borrower.address)
+        expect(after.stakeAmount - standing.stakeAmount).toEqual(last.value - revisionFee(fees.requestLoanFee, 0))
+        expect(await storedS(r)).toEqual(r.D)
 
         const before = await snapshotState()
         const newcomer = await req(r, 'newcomer', L0, P0, r.D)
         expectRefused(newcomer.result, newcomer.borrower.address)
         // a revision at t = D
-        const revision = await req(r, 'chain', L1, P1, r.D, { collateral: '0' })
+        const revision = await req(r, 'chain', L0, G(700), r.D, { collateral: '0' })
         expectRefused(revision.result, revision.borrower.address)
         expect(await snapshotState()).toEqual(before)
     })
@@ -543,17 +586,20 @@ describe('Soft Close', () => {
     // ---------------------------------------------------------------------------------------------
 
     // The chained replacements of the test above, pushed until the close sits at D: the last window starts at D - W.
+    // Returns the borrower and the seat fee it has climbed to, on a loan of L0.
     async function pushCloseToD(r: Round, name: string) {
         const first = await req(r, name, L0, P0, r.B - 600)
         accepted(first.result, first.borrower.address)
         let S = await storedS(r)
+        let seatFee = P0
         while (S < r.D) {
-            const next = await req(r, name, L0, P0, S - 1, { collateral: '0' })
+            seatFee = leastRaise(seatFee, L0, L0)
+            const next = await req(r, name, L0, seatFee, S - 1, { collateral: '0' })
             accepted(next.result, next.borrower.address)
             S = await storedS(r)
         }
         expect(S).toEqual(r.D)
-        return first.borrower
+        return { borrower: first.borrower, seatFee }
     }
 
     it('should refuse a revision after E with a smaller, an equal and a larger loan, and leave the state byte-identical', async () => {
@@ -608,53 +654,146 @@ describe('Soft Close', () => {
         const before = await req(r, 'x', L0, G(610), r.B - W - 1, { collateral: '0' })
         accepted(before.result, x.borrower.address)
         expect(await storedS(r)).toEqual(0)
-        // a revision in the zone, a smaller loan at the exact price included (it is one second before the close)
-        const zone = await req(r, 'x', L1, P1, r.B - 1, { collateral: '0' })
+        // a revision in the zone, with a smaller loan (it is one second before the close)
+        const seatFee = leastRaise(G(610), L0, L1)
+        const zone = await req(r, 'x', L1, seatFee, r.B - 1, { collateral: '0' })
         accepted(zone.result, x.borrower.address)
         expect(await storedS(r)).toEqual(r.B - 1 + W)
         const request = await treasury.getLoanRequest(r.until1, x.borrower.address)
-        expect([request.loanAmount, request.seatFee]).toEqual([L1, P1])
+        expect([request.loanAmount, request.seatFee]).toEqual([L1, seatFee])
         expect((await treasury.getAuctionClose(r.until1)).close).toEqual(BigInt(r.B - 1 + W))
     })
 
-    it('should hold a revision in the last window to its loan and exact rate, and let every other bid land', async () => {
+    it('should hold a revision in the last window to its loan, and let a raise and a new bid land', async () => {
         const r = await setup()
-        const chain = await pushCloseToD(r, 'chain')
+        const { borrower: chain, seatFee } = await pushCloseToD(r, 'chain')
         const last = r.D - 100 // after D - W: the last window
         const standing = await treasury.getLoanRequest(r.until1, chain.address)
         const before = await snapshotState()
-        // a smaller loan at the exact price, and the same loan with a seat fee 1 nanoGRAM lower
-        const smaller = await req(r, 'chain', L1, P1, last, { collateral: '0' })
-        expectRefused(smaller.result, chain.address)
-        const cheaper = await req(r, 'chain', L0, P0 - 1n, last, { collateral: '0' })
-        expectRefused(cheaper.result, chain.address)
-        // a raised loan whose seat fee is rounded down is a rate cut: P0 * (L0 + 3 nanoGRAM) / L0 is P0 + 0.0045
-        const rounded = await req(r, 'chain', L0 + 3n, P0, last, { collateral: '0' })
-        expectRefused(rounded.result, chain.address)
+        // a smaller loan is refused there even at a much higher rate, by 1 nanoGRAM of loan too
+        for (const loan of [L1, L0 - 1n]) {
+            const smaller = await req(r, 'chain', loan, seatFee + G(100), last, { collateral: '100' })
+            expectRefused(smaller.result, chain.address)
+        }
+        // the same request, and a new cap at the same rate
+        for (const maxStake of [0n, G(760000)]) {
+            const same = await req(r, 'chain', L0, seatFee, last, { collateral: '0', maxStake })
+            expectRefused(same.result, chain.address)
+        }
         expect(await snapshotState()).toEqual(before)
         expect(await treasury.getLoanRequest(r.until1, chain.address)).toEqual(standing)
-        // a raised loan whose seat fee is rounded up keeps the rate, and S stays at D
-        const up = await req(r, 'chain', L0 + 3n, P0 + 1n, last, { collateral: '0' })
+        // the same loan and a larger one land with the raise, and S stays at D
+        const up = await req(r, 'chain', L0, leastRaise(seatFee, L0, L0), last, { collateral: '0' })
         accepted(up.result, chain.address)
-        expect(await storedS(r)).toEqual(r.D)
-        // a larger loan at a higher rate, a revision that keeps both, and a higher rate on the same loan
-        const larger = await req(r, 'chain', G(410000), G(620), last + 1, { collateral: '0' })
+        const larger = await req(r, 'chain', G(410000), G(640), last + 1, { collateral: '0' })
         accepted(larger.result, chain.address)
-        const keep = await req(r, 'chain', G(410000), G(620), last + 2, { collateral: '0' })
-        accepted(keep.result, chain.address)
-        const higher = await req(r, 'chain', G(410000), G(625), last + 3, { collateral: '0' })
-        accepted(higher.result, chain.address)
-        // a new bid lands too, and the close stays at D
-        const fresh = await req(r, 'fresh', L0, P0, last + 4)
+        // the cap is not restricted there: a lower cap lands with a raise
+        const capped = await req(r, 'chain', G(410000), G(645), last + 2, { collateral: '0', maxStake: G(700000) })
+        accepted(capped.result, chain.address)
+        // a new bid lands too, at any rate from the minimum, and the close stays at D
+        const fresh = await req(r, 'fresh', L0, G(100), last + 4)
         accepted(fresh.result, fresh.borrower.address)
         expect(await storedS(r)).toEqual(r.D)
         expect((await treasury.getAuctionClose(r.until1)).close).toEqual(BigInt(r.D))
-        // the cap is not restricted there: a lower cap lands
-        const capped = await req(r, 'chain', G(410000), G(625), last + 5, { collateral: '0', maxStake: G(700000) })
-        accepted(capped.result, chain.address)
     })
 
-    it('should let a revision before the close raise the loan, cut the exact rate and change the cap, at the current share and fee', async () => {
+    it('should take a smaller loan at D - 900 and refuse one a second later', async () => {
+        const r = await setup()
+        const x = await req(r, 'x', L0, P0, r.D - 901) // the first bid of an empty auction, so the close is D - 1
+        accepted(x.result, x.borrower.address)
+        const before = await req(r, 'x', L0 - 1n, G(610), r.D - W, { collateral: '0' })
+        accepted(before.result, x.borrower.address)
+        const after = await req(r, 'x', L0 - 2n, G(620), r.D - W + 1, { collateral: '0' })
+        expectRefused(after.result, x.borrower.address)
+    })
+
+    // ---------------------------------------------------------------------------------------------
+    // Firm rates (docs/specs/2026-12-26-revision-fee-and-firm-rates.md)
+    // ---------------------------------------------------------------------------------------------
+
+    it('should refuse a revision that lowers the exact rate, before the zone, in it and in the last window', async () => {
+        const r = await setup()
+        // an equal rate is accepted before the zone, with the same loan, a smaller and a larger one
+        const x = await req(r, 'x', L0, P0, early(r))
+        accepted(x.result, x.borrower.address)
+        let loan = L0
+        let seatFee = P0
+        for (const nextLoan of [L0, L1, G(410000), L0 + 3n, L0]) {
+            const nextSeatFee = sameRate(seatFee, loan, nextLoan)
+            const before = await snapshotState()
+            const cut = await req(r, 'x', nextLoan, nextSeatFee - 1n, early(r) + 2, { collateral: '0' })
+            expectRefused(cut.result, x.borrower.address)
+            expect(await snapshotState()).toEqual(before)
+            const equal = await req(r, 'x', nextLoan, nextSeatFee, early(r) + 2, { collateral: '0' })
+            accepted(equal.result, x.borrower.address)
+            loan = nextLoan
+            seatFee = nextSeatFee
+        }
+        // in the zone
+        const zone = await snapshotState()
+        const cut = await req(r, 'x', loan, seatFee - 1n, r.B - 600, { collateral: '0' })
+        expectRefused(cut.result, x.borrower.address)
+        expect(await snapshotState()).toEqual(zone)
+        expect(await storedS(r)).toEqual(0) // a refused revision does not move the close
+        // in the last window
+        const { borrower: chain, seatFee: climbed } = await pushCloseToD(r, 'chain')
+        const lastWindow = await snapshotState()
+        const late = await req(r, 'chain', L0, climbed - 1n, r.D - 100, { collateral: '0' })
+        expectRefused(late.result, chain.address)
+        expect(await snapshotState()).toEqual(lastWindow)
+    })
+
+    it('should ask a revision in the zone for a raise of 1 GRAM per million, with the same, a smaller and a larger loan', async () => {
+        const r = await setup()
+        const x = await req(r, 'x', L0, P0, early(r))
+        accepted(x.result, x.borrower.address)
+        const book = blockchain.snapshot()
+        // 1 GRAM per million on 400,000, 300,000 and 410,000 GRAM, from 1,500 GRAM per million
+        for (const [loan, seatFee] of [
+            [L0, G('600.4')],
+            [L1, G('450.3')],
+            [G(410000), G('615.41')],
+        ] as const) {
+            await blockchain.loadFrom(book)
+            setConfig(blockchain, config.currentValidators, createVset(r.since1, r.until1))
+            expect(leastRaise(P0, L0, loan)).toEqual(seatFee)
+            const before = await snapshotState()
+            for (const tooLow of [seatFee - 1n, sameRate(P0, L0, loan)]) {
+                const refused = await req(r, 'x', loan, tooLow, r.B - W, { collateral: '0' })
+                expectRefused(refused.result, x.borrower.address)
+            }
+            expect(await snapshotState()).toEqual(before)
+            const raise = await req(r, 'x', loan, seatFee, r.B - W, { collateral: '0' })
+            accepted(raise.result, x.borrower.address)
+            const request = await treasury.getLoanRequest(r.until1, x.borrower.address)
+            expect([request.loanAmount, request.seatFee]).toEqual([loan, seatFee])
+        }
+        // one second before the zone the same rate still lands
+        await blockchain.loadFrom(book)
+        setConfig(blockchain, config.currentValidators, createVset(r.since1, r.until1))
+        const same = await req(r, 'x', L1, P1, r.B - W - 1, { collateral: '0' })
+        accepted(same.result, x.borrower.address)
+    })
+
+    it('should charge a revision only its gas when participate_since moved before the stored close', async () => {
+        const r = await setup()
+        const a = await req(r, 'a', L0, P0, r.B - 600)
+        accepted(a.result, a.borrower.address)
+        const S = r.B + 300
+        expect(await storedS(r)).toEqual(S)
+        const newD = S - 50
+        setElectionsEndBefore(getElectionsEndBefore() + BigInt(r.D - newD))
+        expect(Number((await treasury.getTimes()).participateSince)).toEqual(newD)
+        const old = await treasury.getLoanRequest(r.until1, a.borrower.address)
+        // in the zone of S and in the last window of the new D: S stays, so no second is charged
+        const raise = await req(r, 'a', L0, leastRaise(P0, L0, L0), S - 100, { collateral: '0' })
+        accepted(raise.result, a.borrower.address)
+        expect(await storedS(r)).toEqual(S)
+        const request = await treasury.getLoanRequest(r.until1, a.borrower.address)
+        expect(request.stakeAmount - old.stakeAmount).toEqual(raise.value - revisionFee(fees.requestLoanFee, 0))
+    })
+
+    it('should let a revision before the close raise the loan and change the cap, at the current share and fee', async () => {
         const r = await setup()
         const x = await req(r, 'x', L0, P0, early(r), { maxStake: G(750000) })
         accepted(x.result, x.borrower.address)
@@ -667,11 +806,11 @@ describe('Soft Close', () => {
         const state = await treasury.getTreasuryState()
         expect([state.rewardShare, state.borrowerFee]).toEqual([26214n, 3277n])
 
-        // a larger loan, a lower exact rate, a dropped cap: the request takes the governor's current values
-        const raised = await req(r, 'x', G(450000), G(500), early(r) + 5, { collateral: '5', maxStake: 0n })
+        // a larger loan at the same rate, a dropped cap: the request takes the governor's current values
+        const raised = await req(r, 'x', G(450000), G(675), early(r) + 5, { collateral: '5', maxStake: 0n })
         accepted(raised.result, x.borrower.address)
         const after = await treasury.getLoanRequest(r.until1, x.borrower.address)
-        expect([after.loanAmount, after.seatFee, after.maxStake]).toEqual([G(450000), G(500), 0n])
+        expect([after.loanAmount, after.seatFee, after.maxStake]).toEqual([G(450000), G(675), 0n])
         expect(after.borrowerRewardShare).toEqual(26214n)
         expect(after.requestFee).toEqual(3277n)
         // the pool's take of the higher measured rate on the loan, rounded up, at the borrower's reward share
@@ -683,11 +822,11 @@ describe('Soft Close', () => {
             ((rate ?? 0n) * G(450000) * (65535n - after.borrowerRewardShare) + 65535n * G(1) - 1n) / (65535n * G(1)),
         )
         // a raised cap: a cap above the ceiling stays as the borrower set it
-        const capped = await req(r, 'x', G(450000), G(500), early(r) + 6, { collateral: '0', maxStake: G(760000) })
+        const capped = await req(r, 'x', G(450000), G(675), early(r) + 6, { collateral: '0', maxStake: G(760000) })
         accepted(capped.result, x.borrower.address)
         expect((await treasury.getLoanRequest(r.until1, x.borrower.address)).maxStake).toEqual(G(760000))
         const participation = await treasury.getParticipation(r.until1)
-        expect(participation.sorted?.get(keyOf(G(500), G(450000)))?.has(idOf(x.borrower.address))).toBe(true)
+        expect(participation.sorted?.get(keyOf(G(675), G(450000)))?.has(idOf(x.borrower.address))).toBe(true)
         expect(participation.sorted?.has(keyOf(P0, L0))).toBe(false)
     })
 
@@ -981,6 +1120,7 @@ describe('Soft Close', () => {
 
     it('should keep request_loan gas below gas::request_loan on a zone request that takes the eviction', async () => {
         const r = await setup()
+        await openOtherRounds(r)
         setMaxValidators(7)
         for (let i = 0; i < 7; i++) {
             const q = await req(r, `rv${String(i)}`, L0, G(300 + i * 20), early(r))
@@ -999,6 +1139,25 @@ describe('Soft Close', () => {
         expect(gas).toBeLessThan(declaredRequestLoanGas())
     })
 
+    // Seven other rounds, with keys that each fork off the path to this round's key at another bit, so that reading and
+    // writing the participation costs the most it can.
+    async function openOtherRounds(r: Round) {
+        const state = await treasury.getTreasuryState()
+        for (let bit = 0n; bit < 7n; bit++) {
+            state.participations.set(r.until1 ^ (1n << bit), { state: ParticipationState.Held })
+        }
+        await blockchain.setShardAccount(
+            treasury.address,
+            createShardAccount({
+                workchain: 0,
+                address: treasury.address,
+                code: treasuryCode,
+                data: treasuryConfigToCell(state),
+                balance: await treasury.getBalance(),
+            }),
+        )
+    }
+
     // A book of `count` requests, each from its own borrower, at `early`.
     async function fillBook(r: Round, prefix: string, count: number, pay: (i: number) => bigint) {
         const out: { name: string; borrower: SandboxContract<TreasuryContract> }[] = []
@@ -1013,6 +1172,7 @@ describe('Soft Close', () => {
 
     it('should keep request_loan gas below gas::request_loan with 100 requests in the book', async () => {
         const r = await setup()
+        await openOtherRounds(r)
         setMaxValidators(100)
         // payments 300, 305, ... 795: distinct keys; borrower 60 holds P0 = 600
         const book = await fillBook(r, 'fb', 100, (i) => G(300 + i * 5))
@@ -1052,12 +1212,13 @@ describe('Soft Close', () => {
     // A revision that also takes the eviction is reachable after config 16 lowers max_validators below the book size.
     it('should keep request_loan gas below gas::request_loan on a revision that takes the eviction', async () => {
         const r = await setup()
+        await openOtherRounds(r)
         setMaxValidators(100)
         // 100 distinct keys, payments 300, 305, ... 795
         const book = await fillBook(r, 'fb', 100, (i) => G(300 + i * 5))
         expect((await treasury.getParticipation(r.until1)).size).toEqual(100n)
         setMaxValidators(99)
-        const revision = await req(r, book[60].name, G(410000), G(615), r.B - 300, { collateral: '0' })
+        const revision = await req(r, book[60].name, G(410000), G(616), r.B - 300, { collateral: '0' })
         accepted(revision.result, revision.borrower.address)
         expect(revision.result.transactions).toHaveTransaction({ from: treasury.address, to: book[0].borrower.address })
         expect((await treasury.getParticipation(r.until1)).size).toEqual(99n)
@@ -1067,13 +1228,14 @@ describe('Soft Close', () => {
     })
 
     it('should keep request_loan gas below gas::request_loan on a revision that takes the eviction, 100 in one bucket', async () => {
-        // the revision keeps its key, the lowest address of the bucket
+        // the revision keeps its key, the lowest address of the bucket: before the zone, where no raise is asked
         const bucketRound = await setup()
+        await openOtherRounds(bucketRound)
         setMaxValidators(100)
         const bucket = await fillBook(bucketRound, 'ob', 100, () => P0)
         const byAddress = [...bucket].sort((a, b) => (idOf(a.borrower.address) < idOf(b.borrower.address) ? -1 : 1))
         setMaxValidators(99)
-        const same = await req(bucketRound, byAddress[0].name, L0, P0, bucketRound.B - 300, { collateral: '0' })
+        const same = await req(bucketRound, byAddress[0].name, L0, P0, early(bucketRound) + 5, { collateral: '0' })
         accepted(same.result, same.borrower.address)
         expect((await treasury.getParticipation(bucketRound.until1)).size).toEqual(99n)
         const bucketGas = computeGas(same.result, same.borrower.address)
@@ -1091,21 +1253,32 @@ describe('Soft Close', () => {
     for (const shared of [2, 3]) {
         it(`should keep request_loan gas below gas::request_loan on a revision that takes the eviction, ${String(shared)} at the bottom`, async () => {
             const r = await setup()
+            await openOtherRounds(r)
             setMaxValidators(100)
             const book = await fillBook(r, 'pb', 100, (i) => G(sharedBottomBook(shared)[i]))
             expect((await treasury.getParticipation(r.until1)).size).toEqual(100n)
             setMaxValidators(99)
-            const revision = await req(r, book[62].name, G(410000), G(615), r.B - 300, { collateral: '0' })
-            accepted(revision.result, revision.borrower.address)
-            expect((await treasury.getParticipation(r.until1)).size).toEqual(99n)
-            const gas = computeGas(revision.result, revision.borrower.address)
-            console.log(`request_loan gas, ${String(shared)} at the bottom, revision with eviction:`, gas)
-            expect(gas).toBeLessThan(declaredRequestLoanGas())
+            const snap = blockchain.snapshot()
+            const limit = declaredRequestLoanGas()
+            let worstGas = 0n
+            // the gas depends on where the borrower's address and key sit, so 40 borrowers revise in turn
+            for (let i = 30; i < 70; i++) {
+                await blockchain.loadFrom(snap)
+                setConfig(blockchain, config.currentValidators, createVset(r.since1, r.until1))
+                const revision = await req(r, book[i].name, G(410000), G(700), r.B - 300, { collateral: '0' })
+                accepted(revision.result, revision.borrower.address)
+                expect((await treasury.getParticipation(r.until1)).size).toEqual(99n)
+                const gas = computeGas(revision.result, revision.borrower.address)
+                expect(gas).toBeLessThan(limit)
+                worstGas = gas > worstGas ? gas : worstGas
+            }
+            console.log(`request_loan gas, ${String(shared)} at the bottom, revision with eviction, worst:`, worstGas)
         })
     }
 
     it('should keep request_loan gas below gas::request_loan on a new request that takes the eviction, a pair at the bottom', async () => {
         const r = await setup()
+        await openOtherRounds(r)
         setMaxValidators(100)
         await fillBook(r, 'pb', 100, (i) => G(sharedBottomBook(2)[i]))
         const snap = blockchain.snapshot()
@@ -1133,6 +1306,7 @@ describe('Soft Close', () => {
 
     it('should keep request_loan gas below gas::request_loan with 100 requests in one bucket', async () => {
         const r = await setup()
+        await openOtherRounds(r)
         setMaxValidators(100)
         const book = await fillBook(r, 'ob', 100, () => P0)
         const bucket = (await treasury.getParticipation(r.until1)).sorted?.get(keyOf(P0, L0))

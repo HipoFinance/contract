@@ -9,6 +9,7 @@ import {
     logTotalFees,
     accumulateFees,
     measuredRatesForFloor,
+    revisionFee,
     setConfig,
     updateFeeConfig,
 } from './helper'
@@ -572,11 +573,13 @@ describe('Stake Cap', () => {
         await request(fees.requestLoanFee, '0')
         expect(await cap()).toEqual(0n)
 
-        // the getter and the raw dict agree, and the collateral carried through every replacement
+        // the getter and the raw dict agree, and the collateral carried through every replacement: each of the four
+        // attached a whole request fee and paid only its gas, so the rest was added
         const loanRequest = await treasury.getLoanRequest(round.until1, borrower.address)
         const raw = must((await treasury.getParticipation(round.until1)).requests?.get(idOf(borrower.address)))
         expect(raw.maxStake).toEqual(loanRequest.maxStake)
-        expect(loanRequest.stakeAmount).toEqual(toNano('501'))
+        const added = 4n * (fees.requestLoanFee - revisionFee(fees.requestLoanFee, 0))
+        expect(loanRequest.stakeAmount).toEqual(toNano('501') + added)
     })
 
     it('should read a request packed by the previous code as uncapped, standing or staked', async () => {

@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-unnecessary-condition */
+import { createHash } from 'crypto'
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import { compile } from '@ton/blueprint'
@@ -9,6 +10,7 @@ import {
     SandboxContract,
     TreasuryContract,
     createShardAccount,
+    internal,
 } from '@ton/sandbox'
 import '@ton/test-utils'
 import { Address, Cell, Dictionary, beginCell, external, toNano } from '@ton/core'
@@ -132,6 +134,7 @@ describe('Max Gas', () => {
         ])
 
         logComputeGas(loanKeys)
+        logComputeGas(['revise_loan'])
 
         logUnknownGas()
     })
@@ -2085,6 +2088,158 @@ describe('Max Gas', () => {
             }
         }
     })
+
+    // gas::revise_loan is what a revision pays for its gas, and nothing else a revision pays covers it. Bidders choose
+    // their rates, loans and addresses, so this is the deepest book of 100 bids that those choices allow, with addresses
+    // nobody could find in practice. Each of the other bids makes one more fork on the path to the revised one:
+    // - in the sorted dictionary, a key that first differs from the revised key at another bit: 40 bits of rate, then
+    //   12 bits of loan
+    // - in the requests, an address that first differs from the revised address at another bit
+    // - in the bucket of the revised key, the bids left over, with the addresses that share the most with it
+    // Seven other rounds are open. See docs/specs/2026-12-26-revision-fee-and-firm-rates.md.
+    for (const eviction of [false, true]) {
+        const which = eviction ? 'that takes the eviction ' : ''
+        it(`should find max gas for a revision ${which}in the deepest book of 100 bids`, async () => {
+            blockchain.now = Math.floor(Date.now() / 1000)
+            const start = BigInt(blockchain.now)
+            const before = await treasury.getTimes()
+            const electedFor = before.nextRoundSince - before.currentRoundSince
+            setConfig(blockchain, config.currentValidators, createVset(start, start + electedFor))
+            const setMaxValidators = (max: number) => {
+                const cell = beginCell().storeUint(max, 16).storeUint(max, 16).storeUint(13, 16).endCell()
+                setConfig(blockchain, config.validators, cell)
+            }
+            setMaxValidators(count)
+            const times = await treasury.getTimes()
+            const roundSince = times.nextRoundSince
+            blockchain.now = Number(times.participateSince) - 14400 - 1000 // before the last 15 minutes
+
+            // the live limits, and seven more rounds whose keys fork off the path to this one
+            const state = await treasury.getTreasuryState()
+            state.minRequestStake = 700000n
+            state.maxStakeLimit = 3000000n
+            state.minSeatRate = 50000n
+            state.borrowerFee = 32768n
+            state.participations = Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue)
+            for (let bit = 0n; bit < 7n; bit++) {
+                state.participations.set(roundSince ^ (1n << bit), {
+                    state: ParticipationState.Held,
+                    pendingTake: toNano('1'),
+                    totalStaked: toNano('1'),
+                    rateP: 1n,
+                    weightW: 1n,
+                    gainG: 1n,
+                    referenceYield: 1n,
+                })
+            }
+            await blockchain.setShardAccount(
+                treasury.address,
+                createShardAccount({
+                    workchain: 0,
+                    address: treasury.address,
+                    code: treasuryCode,
+                    data: treasuryConfigToCell(state),
+                    balance: toNano('20'),
+                }),
+            )
+
+            // A sort key is 40 bits of rate (in 2^-48) and then the complement of the loan (in 2^40 nanoGRAM).
+            const revisedKey = { rate: 1n << 34n, loanComplement: 2048n }
+            const keys: { rate: bigint; loanComplement: bigint }[] = []
+            for (let bit = 0n; bit < 40n; bit++) {
+                if (bit !== 34n) {
+                    keys.push({ ...revisedKey, rate: revisedKey.rate ^ (1n << bit) })
+                } else if (!eviction) {
+                    // below the revised key. With an eviction the revised key is the lowest one, so that the eviction
+                    // walks the same deep path again.
+                    keys.push({ ...revisedKey, rate: 7n << 31n })
+                }
+            }
+            for (let bit = 0n; bit < 12n; bit++) {
+                if (bit !== 11n) {
+                    keys.push({ ...revisedKey, loanComplement: revisedKey.loanComplement ^ (1n << bit) })
+                } else if (!eviction) {
+                    keys.push({ ...revisedKey, loanComplement: 1500n })
+                }
+            }
+            const forks = keys.length
+            while (keys.length < count - 1) {
+                keys.push(revisedKey)
+            }
+
+            // the revised address starts with 98 ones, and neighbor number n leaves it n bits earlier than the first
+            const random = (seed: string) => BigInt('0x' + createHash('sha256').update(seed).digest('hex'))
+            const longestPrefix = 98
+            const revisedAddress = ((1n << 256n) - 1n) ^ (1n << BigInt(255 - longestPrefix))
+            const neighborAddress = (n: number) => {
+                if (n > longestPrefix) return random('neighbor')
+                const bit = BigInt(255 - longestPrefix + n)
+                return (((revisedAddress ^ (1n << bit)) >> bit) << bit) | (random(String(n)) & ((1n << bit) - 1n))
+            }
+            const toAddress = (hash: bigint) => new Address(0, Buffer.from(hash.toString(16).padStart(64, '0'), 'hex'))
+
+            // no real wallet stands behind these addresses, so their messages are made here
+            const maxFactor = 294912 // config 17's, 4.5
+            const newStakeMsg = beginCell()
+                .storeUint(0, 256)
+                .storeUint(0, 32)
+                .storeUint(maxFactor, 32)
+                .storeUint(0, 256)
+                .storeRef(beginCell().storeUint(0, 512))
+                .endCell()
+            const send = async (hash: bigint, key: { rate: bigint; loanComplement: bigint }, value: bigint) => {
+                const loanUnits = 4096n - key.loanComplement
+                // a loan of whole units and a half; the smallest needs almost a whole one to reach the minimum loan
+                const loanAmount = (loanUnits << 40n) + (loanUnits < 640n ? (1n << 40n) - 1n : 1n << 39n)
+                const body = beginCell()
+                    .storeUint(op.requestLoanV2, 32)
+                    .storeUint(0, 64)
+                    .storeUint(roundSince, 32)
+                    .storeCoins(loanAmount)
+                    .storeCoins((key.rate * loanAmount + (1n << 48n) - 1n) >> 48n)
+                    .storeCoins(1n) // a cap, which is raised to the stake ceiling and makes the request larger
+                    .storeRef(newStakeMsg)
+                    .endCell()
+                const from = toAddress(hash)
+                const result = await blockchain.sendMessage(internal({ from, to: treasury.address, value, body }))
+                expect(result.transactions).toHaveTransaction({ from, to: treasury.address, success: true })
+                return result
+            }
+            const surplus = async () => {
+                const after = await treasury.getTreasuryState()
+                return (await treasury.getBalance()) - after.totalBorrowersStake - after.totalRequestFees
+            }
+
+            const collateral = fees.requestLoanFee + toNano('7000')
+            await send(revisedAddress, revisedKey, collateral)
+            for (let i = 0; i < keys.length; i++) {
+                // the bids in the bucket of the revised key get the addresses closest to the revised one
+                const neighbor = i < forks ? count - 1 - forks + i : i - forks
+                await send(neighborAddress(neighbor), keys[i], collateral)
+            }
+            const participation = await treasury.getParticipation(roundSince)
+            expect(participation.size).toEqual(BigInt(count))
+            expect(participation.sorted?.size).toEqual(forks + 1)
+
+            if (eviction) {
+                setMaxValidators(count - 1)
+            }
+            const surplusBefore = await surplus()
+            const result = await send(revisedAddress, revisedKey, toNano('0.03'))
+            expect((await treasury.getParticipation(roundSince)).size).toEqual(BigInt(eviction ? count - 1 : count))
+            expect((await treasury.getLoanRequest(roundSince, toAddress(revisedAddress))).found).toBe(true)
+            expect(await surplus()).toBeGreaterThan(surplusBefore)
+            const used = extractUsedGas(result.transactions[0])
+            console.log(`revise_loan, deepest book of 100 bids${eviction ? ', with an eviction' : ''}:`, used)
+            if (eviction) {
+                // more than a revision pays for: the fee that the evicted request had prepaid covers it
+                expect(used).toBeLessThan(450000n)
+            } else {
+                storeComputeGas('revise_loan', op.requestLoanV2, result.transactions[0])
+                expect(used).toBeGreaterThan(270000n) // the book is still the deep one
+            }
+        }, 300000) // 100 bids take longer than the default 30 seconds on a loaded machine
+    }
 
     // Guards the declared gas::* constants against the gas the ops actually burn. Users pre-pay fees derived from
     // these constants — and wallet.fc carries a frozen copy of the fee functions — so a constant that no longer

@@ -1,7 +1,7 @@
 import { compile } from '@ton/blueprint'
-import { Blockchain, SandboxContract, TreasuryContract, createShardAccount } from '@ton/sandbox'
-import { Cell, Dictionary, beginCell, toNano } from '@ton/core'
-import { bodyOp, createVset, emptyNewStakeMsg, logTotalFees, setConfig, updateFeeConfig } from './helper'
+import { Blockchain, SandboxContract, SendMessageResult, TreasuryContract, createShardAccount } from '@ton/sandbox'
+import { Address, Cell, Dictionary, beginCell, toNano } from '@ton/core'
+import { bodyOp, createVset, emptyNewStakeMsg, logTotalFees, revisionFee, setConfig, updateFeeConfig } from './helper'
 import { config, op } from '../wrappers/common'
 import {
     Treasury,
@@ -201,9 +201,8 @@ describe('Request fees', () => {
         await bid(borrower, until, '50')
         expect((await treasury.getTreasuryState()).totalRequestFees).toEqual(fees.requestLoanFee)
 
-        // A re-bid pays another fee and keeps the same slot. The counter follows `size`, so it does
-        // not move -- the extra fee stays on the balance unreserved, which is the safe direction.
-        // Following the money instead would make the counter climb forever.
+        // A re-bid keeps the same slot and the fee that slot holds. The counter follows `size`, so it does
+        // not move: what a re-bid pays is for its own gas, and none of it is held for the loan.
         await bid(borrower, until, '60')
         expect((await treasury.getTreasuryState()).totalRequestFees).toEqual(fees.requestLoanFee)
 
@@ -360,5 +359,200 @@ describe('Request fees', () => {
             }),
         )
         expect(await treasury.getMaxBurnableTokens()).toEqual(0n)
+    })
+
+    // A borrower pays the request fee once. A revision pays its own gas, plus a share of the request fee for the
+    // seconds it adds to the close. See docs/specs/2026-12-26-revision-fee-and-firm-rates.md.
+    describe('revisions', () => {
+        const loan = toNano('400000')
+        const oneMillion = 1_000_000n
+        // the seat fee on `loan` at a rate in GRAM per million
+        const seatFeeAt = (rate: bigint) => (loan * rate) / oneMillion
+
+        // Pins the clock and returns the round's start and its base close.
+        async function openAuction() {
+            blockchain.now = Math.floor(Date.now() / 1000)
+            const { times, electedFor, until } = await openRound()
+            const since = until - electedFor
+            setConfig(blockchain, config.currentValidators, createVset(since, until))
+            const participateSince = Number((await treasury.getTimes()).participateSince)
+            const baseClose = participateSince - 14400
+            expect(baseClose - 5000).toBeGreaterThan(blockchain.now)
+            return { times, electedFor, until, participateSince, baseClose }
+        }
+
+        async function send(name: string, until: bigint, seatFee: bigint, value: bigint, at: number) {
+            blockchain.now = at
+            const borrower = await blockchain.treasury(name)
+            const result = await treasury.sendRequestLoanV2(borrower.getSender(), {
+                value,
+                roundSince: until,
+                loanAmount: loan,
+                seatFee,
+                maxStake: 0n,
+                newStakeMsg: emptyNewStakeMsg,
+            })
+            expect(result.transactions).toHaveTransaction({
+                from: borrower.address,
+                to: treasury.address,
+                body: bodyOp(op.requestLoanV2),
+                success: true,
+            })
+            return { borrower, result }
+        }
+
+        const collateralOf = async (until: bigint, borrower: Address) =>
+            (await treasury.getLoanRequest(until, borrower)).stakeAmount
+
+        async function surplus() {
+            const state = await treasury.getTreasuryState()
+            return (await treasury.getBalance()) - state.totalBorrowersStake - state.totalRequestFees
+        }
+
+        function computeFee(result: SendMessageResult, from: Address) {
+            const tx = result.transactions.find(
+                (t) => t.inMessage?.info.type === 'internal' && t.inMessage.info.src.equals(from),
+            )
+            const phase = tx?.description.type === 'generic' ? tx.description.computePhase : undefined
+            if (phase?.type !== 'vm') throw new Error('no compute phase')
+            return phase.gasFees
+        }
+
+        it('should take the whole request fee from a new bid, before the last 15 minutes and in them', async () => {
+            const { until, baseClose } = await openAuction()
+            const value = toNano('1500') + 7n
+            let standing = 0n
+            for (const [name, at] of [
+                ['first', baseClose - 1000],
+                ['second', baseClose - 901],
+                ['third', baseClose - 900],
+                ['fourth', baseClose - 1], // moves the close by 899 seconds
+            ] as const) {
+                const { borrower } = await send(name, until, seatFeeAt(100n), value, at)
+                expect(await collateralOf(until, borrower.address)).toEqual(value - fees.requestLoanFee)
+                standing += 1n
+                const state = await treasury.getTreasuryState()
+                expect(state.totalRequestFees).toEqual(standing * fees.requestLoanFee)
+                expect(state.totalBorrowersStake).toEqual(standing * (value - fees.requestLoanFee))
+            }
+        })
+
+        it('should take only its gas from a revision before the last 15 minutes', async () => {
+            const { until, baseClose } = await openAuction()
+            const { borrower } = await send('borrower', until, seatFeeAt(100n), toNano('1500'), baseClose - 2000)
+            let collateral = await collateralOf(until, borrower.address)
+            const gasOnly = revisionFee(fees.requestLoanFee, 0)
+            expect(gasOnly).toBeBetween(toNano('0.019'), toNano('0.021'))
+            // the whole request fee as before, a small value, and less than the fee: the collateral pays the rest
+            for (const [index, value] of [fees.requestLoanFee, toNano('0.03'), gasOnly - 1n].entries()) {
+                await send('borrower', until, seatFeeAt(100n), value, baseClose - 1000 + index)
+                collateral += value - gasOnly
+                expect(await collateralOf(until, borrower.address)).toEqual(collateral)
+                const state = await treasury.getTreasuryState()
+                expect(state.totalBorrowersStake).toEqual(collateral)
+                expect(state.totalRequestFees).toEqual(fees.requestLoanFee)
+            }
+        })
+
+        it('should charge a revision for the seconds it adds to the close, rounded up', async () => {
+            const { until, electedFor, baseClose } = await openAuction()
+            const { borrower } = await send('borrower', until, seatFeeAt(100n), toNano('1500'), baseClose - 2000)
+            const before = await collateralOf(until, borrower.address)
+            const book = blockchain.snapshot()
+            const value = toNano('1')
+            for (const added of [0, 1, 450, 899]) {
+                await blockchain.loadFrom(book)
+                setConfig(blockchain, config.currentValidators, createVset(until - electedFor, until))
+                const { result } = await send('borrower', until, seatFeeAt(101n), value, baseClose - 900 + added)
+                expect((await treasury.getAuctionClose(until)).close).toEqual(BigInt(baseClose + added))
+                const paid = value - ((await collateralOf(until, borrower.address)) - before)
+                expect(paid).toEqual(revisionFee(fees.requestLoanFee, added))
+                expect(paid).toBeLessThan(fees.requestLoanFee)
+                expect(paid).toBeGreaterThan(computeFee(result, borrower.address))
+                expect((await treasury.getTreasuryState()).totalRequestFees).toEqual(fees.requestLoanFee)
+            }
+            // rounded up: one second costs at least its exact share of the rest of the request fee
+            const rest = fees.requestLoanFee - revisionFee(fees.requestLoanFee, 0)
+            expect(rest % 900n).not.toEqual(0n)
+            const oneSecond = revisionFee(fees.requestLoanFee, 1) - revisionFee(fees.requestLoanFee, 0)
+            expect(oneSecond).toEqual(rest / 900n + 1n)
+        })
+
+        it('should not let the surplus fall over 50 revisions', async () => {
+            const { until, baseClose } = await openAuction()
+            for (let i = 0; i < 6; i++) {
+                await send('rival' + String(i), until, seatFeeAt(60n + BigInt(i)), toNano('1500'), baseClose - 4000)
+            }
+            const { borrower } = await send('borrower', until, seatFeeAt(50n), toNano('1500'), baseClose - 4000)
+            let last = await surplus()
+            for (let i = 1; i <= 50; i++) {
+                // the first 25 before the last 15 minutes, the others in them
+                const at = i <= 25 ? baseClose - 3000 + i * 10 : baseClose - 900 + i * 10
+                const seatFee = seatFeeAt(50n + BigInt(i))
+                const { result } = await send('borrower', until, seatFee, toNano('0.03'), at)
+                expect(computeFee(result, borrower.address)).toBeLessThan(revisionFee(fees.requestLoanFee, 0))
+                const now = await surplus()
+                expect(now).toBeGreaterThan(last)
+                last = now
+            }
+            expect((await treasury.getTreasuryState()).totalRequestFees).toEqual(7n * fees.requestLoanFee)
+        })
+
+        // A first bid and three revisions, one of them in the last 15 minutes.
+        async function bidAndRevise(until: bigint, baseClose: number) {
+            const values = [toNano('1500'), fees.requestLoanFee, toNano('3'), toNano('1')]
+            const { borrower } = await send('borrower', until, seatFeeAt(50n), values[0], baseClose - 2000)
+            await send('borrower', until, seatFeeAt(50n), values[1], baseClose - 1500)
+            await send('borrower', until, seatFeeAt(55n), values[2], baseClose - 1400)
+            await send('borrower', until, seatFeeAt(56n), values[3], baseClose - 600)
+            const expected =
+                values.reduce((sum, value) => sum + value) -
+                fees.requestLoanFee -
+                2n * revisionFee(fees.requestLoanFee, 0) -
+                revisionFee(fees.requestLoanFee, 300)
+            expect(await collateralOf(until, borrower.address)).toEqual(expected)
+            return { borrower, expected }
+        }
+
+        it('should give an evicted request all its collateral back, with what its revisions added', async () => {
+            const { until, baseClose } = await openAuction()
+            const { borrower, expected } = await bidAndRevise(until, baseClose)
+            setConfig(
+                blockchain,
+                config.validators,
+                beginCell().storeUint(1, 16).storeUint(1, 16).storeUint(1, 16).endCell(),
+            )
+            const { result } = await send('higher', until, seatFeeAt(70n), toNano('1500'), baseClose - 500)
+            expect(result.transactions).toHaveTransaction({
+                from: treasury.address,
+                to: borrower.address,
+                body: bodyOp(op.requestRejected),
+                value: expected,
+                success: true,
+            })
+            const state = await treasury.getTreasuryState()
+            expect(state.totalBorrowersStake).toEqual(toNano('1500') - fees.requestLoanFee)
+            expect(state.totalRequestFees).toEqual(fees.requestLoanFee)
+        })
+
+        it('should give a refused request all its collateral back, with what its revisions added', async () => {
+            const { until, electedFor, participateSince, baseClose } = await openAuction()
+            const { borrower, expected } = await bidAndRevise(until, baseClose)
+            // nothing is staked in the pool, so decide has nothing to lend and refuses the request
+            blockchain.now = participateSince
+            setConfig(blockchain, config.currentValidators, createVset(until - electedFor, until))
+            setConfig(blockchain, config.nextValidators, null)
+            const result = await treasury.sendParticipateInElection({ roundSince: until })
+            expect(result.transactions).toHaveTransaction({
+                from: treasury.address,
+                to: borrower.address,
+                body: bodyOp(op.requestRejected),
+                value: expected,
+                success: true,
+            })
+            const state = await treasury.getTreasuryState()
+            expect(state.totalBorrowersStake).toEqual(0n)
+            expect(state.totalRequestFees).toEqual(0n)
+        })
     })
 })

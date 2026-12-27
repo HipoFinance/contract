@@ -492,21 +492,30 @@ units fails and does not set a wrong value.
 close, where the base close is four hours before `participate_since` (`auction::base_close_before`).
 An accepted bid in the last 15 minutes before the close (`auction::extension`) moves the stored close
 to the smaller of 15 minutes after now and `participate_since`. So an outbid borrower always has 15
-minutes to answer, and the last move before `participate_since` costs a sniper about sixteen paid
-requests. In a round nobody has bid in yet, the first bid after the base close opens such a window. The
+minutes to answer, and the last move before `participate_since` costs a sniper about sixteen request
+fees and a rate at least 16 GRAM per million higher, if it holds the auction open with one bid. In a round nobody has bid in yet, the first bid after the base close opens such a window. The
 stored close lives in the open participation's `stake_held_until` slot. `get_auction_close` returns it
 without the reader knowing that.
 
 From the close until `participate_since`, every `request_loan_v2` is refused with exit 201 and
 bounced: a new bid and a revision of a standing request alike, whatever it asks for. The refusal
 comes before any state is written, so the standing request is unchanged. Before the close a revision
-may move in any direction and is priced at the current reward share, borrower fee rate and pool floor
-(from the measured rates), and checked against the minimum seat rate, like a new bid.
+is priced at the current reward share, borrower fee rate and pool floor (from the measured rates), and
+checked against the minimum seat rate, like a new bid.
 
-In the last window, the last 15 minutes before `participate_since`, nobody could answer an extension, so
-a revision may not lower its loan or its exact seat fee rate (`seat_fee × old_loan_amount` below
-`old_seat_fee × loan_amount` is refused with 201). New bids and revisions that keep or raise both still
-land. A borrower that raises its loan there keeps its rate by rounding the new seat fee up.
+**Rates are firm.** A revision may never lower its exact seat fee rate (`seat_fee × old_loan_amount`
+below `old_seat_fee × loan_amount` is refused with 201). In the last 15 minutes before the close it must
+raise the rate by at least 1 GRAM per million GRAM of loan (`auction::min_raise`), or it is refused with
+201 too, so whoever keeps the auction open climbs with every step. A revision may lower its loan, except
+in the last window, the last 15 minutes before `participate_since`, where nobody could answer an
+extension.
+
+**A borrower pays the request fee once.** It prepays one loan's life, and `total_request_fees` holds one
+per standing request. A revision pays only for its own gas (`gas::revise_loan`, above the deepest book of
+100 bids that chosen rates, loans and addresses can build), plus a share of the request fee for the
+seconds it adds to the close: a whole request fee for a whole 15 minutes (`revision_fee`). The rest of
+what it attaches is added to its collateral. Without the charge for seconds, holding the auction open
+would cost only gas. See `docs/specs/2026-12-26-revision-fee-and-firm-rates.md`.
 
 Shrinking after the close is gone. It let a bidder fill the pool before the close and cut its loan once
 nobody could answer, which left the room idle. The tail fill in `decide_loan_requests` now lends a loan

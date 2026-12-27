@@ -18,6 +18,27 @@ This file starts at **2026-07-16**. Earlier history is in the git log.
 
 ---
 
+## Unreleased: a revision pays its own cost, and rates only go up
+
+**Not deployed** · No migrator · Spec
+[`2026-12-26-revision-fee-and-firm-rates.md`](docs/specs/2026-12-26-revision-fee-and-firm-rates.md)
+
+- **A borrower pays the request fee once.** Every change of a standing bid paid it again, up to 142 GRAM in one
+  round, for a loan whose life still happens once. A revision now pays its own gas, about 0.02 GRAM, plus a share
+  of the request fee for the seconds it adds to the close. The seconds are charged so that holding the
+  auction open alone still costs about 12 GRAM. What else it attaches is added to its collateral.
+- **Rates are firm.** A revision may never lower its seat fee rate. In the last 15 minutes before the close it must
+  raise it by at least 1 GRAM per million, so whoever extends the auction pays for it if it wins. Both are refused
+  with exit 201. The loan may still shrink, except in the last window.
+- **`gas::revise_loan` is 300,000**, far above an ordinary revision, because bidders choose the rates, loans and
+  addresses that decide how deep the dictionaries are. `MaxGas.spec.ts` builds the deepest book of 100 bids.
+- **`gas::request_loan` rises from 70,000 to 81,000**, which adds 0.0007 GRAM to the request fee. The tests now
+  measure it with seven other rounds open too, and the worst case there used more than 70,000.
+- **Borrower software must be updated first**: one that lowers a rate, or raises it by less than the step near
+  the close, gets exit 201.
+- Declined: a cheap revision without the charge for seconds, a raise charged to losers, proxy bidding, and a seat
+  fee total that may not fall. Accepted: fresh wallets can still extend without raising, at a whole request fee each.
+
 ## 2026-12-26: showState prints code hashes (script only)
 
 No contract change. `scripts/showState.ts` printed each code cell whole, and the loan code is now a

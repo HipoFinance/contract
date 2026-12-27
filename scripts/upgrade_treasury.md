@@ -142,6 +142,44 @@ Then add the deploy to [`docs/deployments.md`](../docs/deployments.md): time, gi
 transaction that started it and the code hash, all from the chain. That page replaces the
 `@hipo_deploy` Telegram channel.
 
+## The Revision Fee and Firm Rates Release
+
+> **Not deployed.** Spec `docs/specs/2026-12-26-revision-fee-and-firm-rates.md`. Treasury code only: no
+> migrator, no change in storage, messages or getters.
+
+A revision pays its own gas and the seconds it adds to the close, not another request fee. It may never lower
+its seat fee rate, and in the last 15 minutes before the close it must raise it by at least 1 GRAM per million.
+
+### Before sending
+
+1. **Borrowers first.** The releases of `fleet-borrower` and `borrower` that send no lower rate, and no raise
+   under the step near the close, are out and run on our hosts. Outside borrowers have been told. Software that
+   breaks the rules gets exit 201 and its standing bid stays.
+2. **No standing bid that can still be revised.** A borrower that bid high under the old rules could not come
+   back down under the new ones. Upgrade after the close (`get_auction_close` for the next round), or before the
+   first bid of the next round. The order runs when the last signer signs, so check it again just before the
+   last signature.
+3. **No participation is `distributing`**, or `upgrade_code` is refused with exit 111.
+4. **The request fee rises by 11,000 gas**, 0.0007 GRAM (`gas::request_loan` 70,000 to 81,000). Borrowers read
+   it live. A fee prepaid before the upgrade is released at the new size, so `total_request_fees` drops 0.0007 GRAM
+   too much for each such request, and stays that much too low until the counter next reaches 0, where the
+   subtraction stops. Until then the treasury holds back that much less from lending and instant unstakes: 0.007
+   GRAM for ten such requests, against a separate storage reserve of 10 GRAM.
+5. **Dry run.** `scripts/upgradeCode.ts`, with `migratorName` `null`, replays the upgrade against live state and
+   must report ok with no change in state.
+
+### After it lands
+
+1. The code hash matches, and the source is verified (`npm run verify`).
+2. `showState.ts` reads the same state as before.
+3. At the first revision of the next round, the collateral grows by what was attached less about 0.02 GRAM, and
+   `total_request_fees` does not move.
+
+### Rolling back
+
+Send the previous code with `upgrade_code`, with no migrator. Standing requests stay valid. The old code takes
+the whole request fee from a revision again and lets it lower its rate until the last window.
+
 ## The Recovery Release
 
 > **Already performed on mainnet, 2026-12-23 08:50:13 UTC** (code hash `4a3e7b3b…`, source verified with

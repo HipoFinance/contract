@@ -181,6 +181,19 @@ export function getElector(blockchain: Blockchain): Address {
     return Address.parseRaw('-1:' + electorAddr.toString(16).padStart(64, '0'))
 }
 
+// The gas price of basechain in updateFeeConfig: a flat price for the first 100 gas, then a price per 2^16 gas.
+function basechainGasFee(gas: bigint) {
+    return 6667n + ((gas - 100n) * 4369067n + 65535n) / 65536n
+}
+
+// What a revision of a standing request pays, worked out here and not read from the contract: the gas part, 300,000 gas
+// (gas::revise_loan), and the rest of the request fee in proportion to the seconds added to the close, a whole one for
+// 900 seconds, rounded up. See docs/specs/2026-12-26-revision-fee-and-firm-rates.md.
+export function revisionFee(requestFee: bigint, addedSeconds: number): bigint {
+    const gasPart = basechainGasFee(300000n)
+    return gasPart + ((requestFee - gasPart) * BigInt(addedSeconds) + 899n) / 900n
+}
+
 export function updateFeeConfig(blockchain: Blockchain) {
     const config = Dictionary.loadDirect(Dictionary.Keys.BigInt(32), Dictionary.Values.Cell(), blockchain.config)
 

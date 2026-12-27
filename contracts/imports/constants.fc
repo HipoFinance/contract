@@ -241,7 +241,13 @@ const int gas::migrate_wallet_cost = 14796;
 const int gas::proxy_merge_wallet = 7841;
 const int gas::merge_wallet = 7443;
 
-const int gas::request_loan = 70000;
+const int gas::request_loan = 81000;
+;; What a revision of a standing request pays for its gas (revision_fee), instead of another whole request fee.
+;; Unlike gas::request_loan, which is measured on ordinary books, this covers the deepest book of 100 bids that
+;; chosen rates, loans and addresses can build, because nothing else a revision pays covers its gas.
+;; MaxGas.spec.ts measures that book. It must stay below the basechain gas in request_loan_fee, so that a revision
+;; never pays more than a new bid. See docs/specs/2026-12-26-revision-fee-and-firm-rates.md.
+const int gas::revise_loan = 300000;
 const int gas::participate_in_election = 33000;
 const int gas::decide_loan_requests = 30000;
 const int gas::process_loan_requests = 33000;
@@ -287,6 +293,9 @@ const int one_gram = 1000000000;
 ;; See docs/specs/2026-11-17-soft-close-four-hours.md.
 const int auction::base_close_before = 14400; ;; 4 hours
 const int auction::extension = 900; ;; 15 minutes
+;; The least a revision in the last `extension` seconds before the close must add to its seat fee rate, in nanoGRAM
+;; per GRAM of loan. See docs/specs/2026-12-26-revision-fee-and-firm-rates.md.
+const int auction::min_raise = 1000; ;; 1 GRAM per million GRAM lent
 
 
 ;; Recipient of the borrower fee: EQDcjZDWvotoVE0X4HSdt2pR3b2sBZ4XikzSVSdPiqdQMLRK, the deployed
