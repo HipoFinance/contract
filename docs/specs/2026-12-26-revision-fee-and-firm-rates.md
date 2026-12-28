@@ -1,7 +1,7 @@
 # Revisions pay their own cost, and extending the auction raises the price
 
-**Status:** implemented, not deployed (approved by Behrang, 2026-12-27; spec and code each audited twice). The
-last acceptance criterion, the borrower releases, is open and must be met before the upgrade.
+**Status:** implemented, not deployed (approved by Behrang, 2026-12-27; spec and code each audited twice). All
+acceptance criteria are met since 2026-12-28.
 
 ## Problem
 
@@ -246,8 +246,8 @@ last window leaves the others at least 15 minutes to use the room it frees.
 - [x] `request_loan_v2` stays under `gas::request_loan` (81,000) in the worst cases already tested, now with other
       rounds open too. If it does not, `gas::request_loan` is raised to fit (`tests/SoftClose.spec.ts`, `tests/MaxGas.spec.ts`, `tests/MinGas.spec.ts`).
 - [x] `npm run check` passes.
-- [ ] `fleet-borrower` and `borrower` send no lower rate and no raise under the step in the zone, checked by
-      their own tests, before the upgrade.
+- [x] `fleet-borrower` and `borrower` send no lower rate and no raise under the step in the zone, checked by
+      their own tests, before the upgrade (`borrower` v3.3.0, `fleet-borrower` `79cc8d2`, 2026-12-28).
 
 ## Out of scope
 
