@@ -39,6 +39,13 @@ This file starts at **2026-07-16**. Earlier history is in the git log.
 - Declined: a cheap revision without the charge for seconds, a raise charged to losers, proxy bidding, and a seat
   fee total that may not fall. Accepted: fresh wallets can still extend without raising, at a whole request fee each.
 
+## 2026-12-29: files for Anthropic's OSS Scanner, and SECURITY.md
+
+No contract change. [OSS Scanner](https://github.com/anthropics/oss-scanner) scans enrolled open source projects for
+vulnerabilities and reports privately. `.oss-scanner/Dockerfile` builds the repo for it, and `.oss-scanner/threat_model.md`
+says what to protect and how we rate severity. `SECURITY.md` names the address for private reports. Declined: enrolling the
+website, a static site that holds no funds. Open: whether Anthropic accepts the project.
+
 ## 2026-12-29: a frozen Librarian cannot be restored (texts and one script)
 
 No contract change. A review ran the Librarian's state at global version 18, mainnet's version. A frozen
