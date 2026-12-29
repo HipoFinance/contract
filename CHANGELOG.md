@@ -39,6 +39,13 @@ This file starts at **2026-07-16**. Earlier history is in the git log.
 - Declined: a cheap revision without the charge for seconds, a raise charged to losers, proxy bidding, and a seat
   fee total that may not fall. Accepted: fresh wallets can still extend without raising, at a whole request fee each.
 
+## 2026-12-29: the quote message is documented as the unstake rate
+
+No contract change. `docs/integration.md` now describes `provide_current_quote`, which it never mentioned. The answer is
+`total_coins` and `total_tokens`, the unstake rate. A deposit mints slightly fewer tokens while a round owes its reward.
+Declined: answering with the deposit price, which would value hGRAM too high for a lender and can fall. Left open: a
+separate message for the deposit price, if a contract ever needs one.
+
 ## 2026-12-29: files for Anthropic's OSS Scanner, and SECURITY.md
 
 No contract change. [OSS Scanner](https://github.com/anthropics/oss-scanner) scans enrolled open source projects for

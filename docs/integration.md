@@ -392,6 +392,30 @@ Call get method `get_treasury_state` on **treasury** and then divide `total_coin
 
 Both totals include the protocol's dead shares (unowned tokens and their backing coins). This is intentional: the exchange rate is defined over all shares, dead or not, so do not subtract them when computing it.
 
+## Asking for the Rate from a Contract
+
+A contract cannot call get methods, but it can ask **treasury** for the exchange rate with a message. The schemas are in `contracts/schema.tlb`:
+
+    provide_current_quote#ad83913f
+        query_id:uint64
+        custom_payload:(Maybe ^Cell)
+            = InternalMsgBody;
+
+    take_current_quote#0a420458
+        query_id:uint64
+        quote_numerator:uint128
+        quote_denominator:uint128
+        custom_payload:(Maybe ^Cell)
+            = InternalMsgBody;
+
+Anyone may send `provide_current_quote`. An attached value of 0.05 GRAM is enough. The treasury answers the sender with `take_current_quote`, non-bounceable, carrying the rest of the value and the same `query_id` and `custom_payload`. `quote_numerator` is `total_coins` and `quote_denominator` is `total_tokens`. Accept the answer only from the treasury's address.
+
+**This is the unstake rate.** `tokens * quote_numerator / quote_denominator`, rounded down, is what `tokens` hGRAM are worth now, so use it to unstake or to value hGRAM.
+
+**It is not the deposit price.** While a round owes its reward, a deposit mints slightly fewer tokens than `coins * quote_denominator / quote_numerator`, because its price also counts `pending_take` (see *Deposit and Stake* above). The gap is usually below 0.1%, and it is zero when no round owes a reward. A contract that deposits must not require the quoted amount. It should use the amount of hGRAM it receives.
+
+The answer also does not say whether deposits are open. A deposit is refused with exit code `111` while a round's loans are being decided, so a contract that deposits must handle the bounce.
+
 ## Calculating APY of hGRAM
 
 The GRAM rewards paid to validators change in each round of validation, because of different runtime conditions, like for example, the number of transactions in that round. As a result, APY is only an estimate.
