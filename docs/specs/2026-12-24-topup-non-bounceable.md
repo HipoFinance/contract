@@ -100,7 +100,8 @@ No decisions needed beyond approval: see Open questions.
 - `tests/NonBounceable.spec.ts` (new): the criteria below.
 - `CHANGELOG.md`: one entry. The run-book pages `alerts/LibrarianFreezeSoon.md` and the "freezable"
   half of `alerts/LibrarianFrozen.md` get the script as the tested path, as a separate run-book change.
-  The "frozen" half does not: unfreezing needs a message that carries the account's exact state, which
+  The "frozen" half does not (corrected 2026-12-29: a frozen Librarian cannot be restored at all, because TON
+  refuses to send a state that holds libraries): unfreezing needs a message that carries the account's exact state, which
   this script does not send.
 
 ## Invariants

@@ -93,7 +93,8 @@ beyond the open questions below.
    frozen keeps the fee, and the request stays in `recovering` as it does today when the message bounces.
    So does a Loan whose debt leaves too little of the fee for the Loan's gas and forward fee (from a little
    below `recover_stake_fee` up to that fee plus 0.1 GRAM): compute is skipped or fails and nothing
-   answers. That takes about 20 days at zero balance. An active Loan whose debt is above the fee plus
+   answers. That takes about 11 to 15 days at zero balance (corrected 2026-12-29, measured at global version 18:
+   a "not yet" answer stops coming from day 11, an answer with the credit from day 15). An active Loan whose debt is above the fee plus
    0.1 GRAM is frozen by the message itself. The old bounceable message froze or bounced in all these
    cases too, so nothing is worse. The repair is by hand in each case.
 3. `send_message_to_loan`, the governor's repair tool, is non-bounceable too (amended 2026-12-24,
@@ -151,9 +152,10 @@ beyond the open questions below.
 - A governor pull to a frozen or missing Loan leaves the pull's value at the Loan's address (Decision 3).
   Only the governor can cause it, with its own coins.
 - A liveness case that needs the governor's repair, as today: a round stuck in recovering long enough for a
-  Loan's debt to pass `recover_stake_fee` (about 19 days at zero balance; the request then gets no answer)
-  or to freeze the Loan (about 26 days). An honest Loan holding the 1 GRAM confirmation reaches this only
-  after about 87 days.
+  Loan's debt to use up `recover_stake_fee` (about 11 to 15 days at zero balance; the request then gets no
+  answer) or to freeze the Loan (about 26 days). An honest Loan holding the 1 GRAM confirmation reaches this
+  only after about 77 days. (The first two limits were 19 and 87 days here until 2026-12-29: they left out the
+  Loan's own gas and forward fees. The stake stays safe in the elector in every case.)
 
 ## Changes
 

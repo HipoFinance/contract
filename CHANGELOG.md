@@ -39,6 +39,19 @@ This file starts at **2026-07-16**. Earlier history is in the git log.
 - Declined: a cheap revision without the charge for seconds, a raise charged to losers, proxy bidding, and a seat
   fee total that may not fall. Accepted: fresh wallets can still extend without raising, at a whole request fee each.
 
+## 2026-12-29: a frozen Librarian cannot be restored (texts and one script)
+
+No contract change. A review ran the Librarian's state at global version 18, mainnet's version. A frozen
+Librarian cannot be brought back: TON refuses to send a message whose StateInit holds libraries (version 18),
+and refuses a library added by an ordinary account (version 15, code 46). The texts that named those two
+repairs are corrected. Its coins last until about November 2027, and an alert fires 90 days before that.
+
+`scripts/proxyWithdrawSurplus.ts` now warns and asks for a `y` when the address is on the masterchain, because
+the withdrawal leaves the Librarian 1 GRAM, about 9 days of storage. It does not refuse. Its prompt now says that
+the address is the contract to withdraw from (it said the one that receives the surplus). The time limits in
+`docs/specs/2026-12-24-loan-messages-non-bounceable.md` are corrected too: a Loan with no coins stops answering
+a recovery after about 11 to 15 days, not 19 to 20, and an honest one after about 77 days, not 87.
+
 ## 2026-12-26: showState prints code hashes (script only)
 
 No contract change. `scripts/showState.ts` printed each code cell whole, and the loan code is now a
@@ -63,7 +76,7 @@ confirmation names the form and the network, and after sending the script prints
 explorer link to check the incoming message. `tests/NonBounceable.spec.ts` pins this against Blueprint 0.45.0. Left open: a
 testnet top-up through TON Connect before the first mainnet use, and moving `LibrarianFreezeSoon` and
 the "freezable" half of `LibrarianFrozen` to this script. A frozen account needs a message carrying its
-exact state. Declined: signing in the script with
+exact state. (Corrected 2026-12-29: that cannot restore the Librarian, see that entry.) Declined: signing in the script with
 `@ton/ton`, which would keep a key outside Blueprint. See `docs/specs/2026-12-24-topup-non-bounceable.md`.
 
 ---

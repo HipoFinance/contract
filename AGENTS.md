@@ -85,7 +85,8 @@ The angles a code review takes here. First version from the team's design, for B
     An uninit account cannot freeze, but a message carrying its StateInit redeploys it, and a bounceable
     one leaves the debt in place, so the next storage phase can freeze it again.
   - An uninit or frozen account is deleted once its debt passes 1 GRAM with nothing left on it.
-  - A message carrying a matching StateInit unfreezes a frozen account.
+  - A message carrying a matching StateInit unfreezes a frozen account, unless that state holds libraries: from
+    global version 18 such a message cannot be sent, so a frozen Librarian cannot be restored.
   Only masterchain accounts (the Loans, the Librarian) can build such a debt in days.
 - The elector is part of the attack surface. It answers with bounceable messages and drops every bounced
   message, so coins it sends to an account that cannot take them are lost for good. Test against the live
