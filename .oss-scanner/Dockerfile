@@ -1,6 +1,6 @@
 # Builds the Hipo contracts and their tests for Anthropic's OSS Scanner (https://github.com/anthropics/oss-scanner).
 # The scan runs without network access, so everything it needs is installed here.
-FROM node:24-bookworm
+FROM node:24-bookworm-slim
 COPY . /src
 WORKDIR /src
 
