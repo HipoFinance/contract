@@ -1,7 +1,7 @@
 # Revisions pay their own cost, and extending the auction raises the price
 
-**Status:** implemented, not deployed (approved by Behrang, 2026-12-27; spec and code each audited twice). All
-acceptance criteria are met since 2026-12-28.
+**Status:** implemented and deployed 2026-12-30 16:56:22 UTC (treasury code `ae42bacd…`). Approved by Behrang,
+2026-12-27; spec and code each audited twice. All acceptance criteria are met since 2026-12-28.
 
 ## Problem
 

@@ -18,9 +18,10 @@ This file starts at **2026-07-16**. Earlier history is in the git log.
 
 ---
 
-## Unreleased: a revision pays its own cost, and rates only go up
+## 2026-12-30: a revision pays its own cost, and rates only go up
 
-**Not deployed** · No migrator · Spec
+**Treasury code** `ae42bacdc9084e3522f7c41f8f27979dec550f1d47c3f861bd581f00724a5445`, deployed 2026-12-30 16:56:22
+UTC, source verified · No migrator · Counts from the bidding for round 1798721288 · Spec
 [`2026-12-26-revision-fee-and-firm-rates.md`](docs/specs/2026-12-26-revision-fee-and-firm-rates.md)
 
 - **A borrower pays the request fee once.** Every change of a standing bid paid it again, up to 142 GRAM in one

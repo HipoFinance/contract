@@ -144,8 +144,9 @@ transaction that started it and the code hash, all from the chain. That page rep
 
 ## The Revision Fee and Firm Rates Release
 
-> **Not deployed.** Spec `docs/specs/2026-12-26-revision-fee-and-firm-rates.md`. Treasury code only: no
-> migrator, no change in storage, messages or getters.
+> **Already performed on mainnet, 2026-12-30 16:56:22 UTC** (code hash `ae42bacd…`, source verified). Spec
+> `docs/specs/2026-12-26-revision-fee-and-firm-rates.md`. Treasury code only: no migrator, no change in
+> storage, messages or getters.
 
 A revision pays its own gas and the seconds it adds to the close, not another request fee. It may never lower
 its seat fee rate, and in the last 15 minutes before the close it must raise it by at least 1 GRAM per million.
