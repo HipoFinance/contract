@@ -517,8 +517,9 @@ Four rules that a classifier gets wrong easily, each learned from a real defect:
   appears when an unstake cannot be served; it restores the tokens and must not be
   classified as a withdrawal. It arises in two places: from `reserve_tokens`, when an
   instant-mode unstake cannot be paid right away, and at the tail of a deferred unstake's
-  burn trace, when `burn_tokens` finds the treasury short of GRAM and no later round left
-  to postpone the bill to. In the second case a `burn_bill` → `bill_burned` →
+  burn trace, when `burn_tokens` finds the treasury short of GRAM and either no later round
+  is left to postpone the bill to, or the bill no longer carries enough gas money for one
+  more postponement (since the release of 2026-12-31). In the second case a `burn_bill` → `bill_burned` →
   `burn_tokens#7cffe1ee` trace ends in a rollback instead of a `withdrawal_notification`,
   so an earlier unstake request in that trace stays outstanding rather than completing.
 
@@ -769,7 +770,7 @@ Four rules that a classifier gets wrong easily, each learned from a real defect:
   | 1 `loan` | in `process_loan_requests`, right after each loan's `proxy_new_stake` | `min_payment:Coins borrower_reward_share:uint16 loan_amount:Coins accrue_amount:Coins stake_amount:Coins borrower_fee:uint16 borrower:MsgAddress` |
   | 2 `repayment` | in each `recover_stake_result` that settles a loan at once, and in each `settle_parked_loans` for every loan it settles | `repayment_amount:Coins loan_amount:Coins accrue_amount:Coins stakers_share:Coins governor_share:Coins borrower_share:Coins burn_share:Coins borrower:MsgAddress` |
   | 3 `finish` | in `last_bill_burned` | `total_staked:Coins total_recovered:Coins total_coins:Coins total_tokens:Coins` |
-  | 4 `failed_burning_tokens` | in `burn_tokens`, when an unstake bill can be neither paid nor postponed and is rolled back | `total_coins:Coins total_tokens:Coins coins:Coins tokens:Coins owner:MsgAddress` |
+  | 4 `failed_burning_tokens` | in `burn_tokens`, when an unstake bill can be neither paid nor postponed and is rolled back; skipped when the treasury has no free coins to pay for it | `total_coins:Coins total_tokens:Coins coins:Coins tokens:Coins owner:MsgAddress` |
   | 5 `deficit` | beside a `repayment` whose collateral did not cover the loss | `loan_amount:Coins accrue_amount:Coins incoming_ton:Coins shortfall:Coins deficit:Coins borrower:MsgAddress` |
 
   Two rules for reading them. **A log is the treasury's only if the treasury's own transaction

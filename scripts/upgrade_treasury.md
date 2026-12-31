@@ -142,6 +142,33 @@ Then add the deploy to [`docs/deployments.md`](../docs/deployments.md): time, gi
 transaction that started it and the code hash, all from the chain. That page replaces the
 `@hipo_deploy` Telegram channel.
 
+## The Postponed Unstake Release
+
+> **Already performed on mainnet, 2026-12-31 11:56:53 UTC** (code hash `5eb93420…`, source verified). Spec
+> `docs/specs/2026-12-29-postponed-unstake-fee-and-round-limit.md`. Treasury code only: no migrator, no change in
+> storage, messages or getters.
+
+A deferred unstake is postponed to a later round only when its bill can pay for that and for its end. Otherwise the
+owner gets the hGRAM back.
+
+### Before sending
+
+1. **No participation is `distributing`**, or `upgrade_code` is refused with exit 111.
+2. **`total_unstaking` is 0**, or no waiting bill was postponed twice before. Such a bill may already be too poor to
+   reach the treasury, and the new code cannot help it.
+3. **The order comes from the governor multisig.** On 2026-12-31 the first order was made in another multisig of the
+   team. The treasury refused it with exit 103 and nothing changed.
+4. **Dry run.** `scripts/upgradeCode.ts`, with `migratorName` `null`, must report no change in state.
+
+### After it lands
+
+1. The code hash matches, and the source is verified (`npm run verify`).
+2. `showState.ts` reads the same state as before.
+
+### Rolling back
+
+Send the previous code with `upgrade_code`, with no migrator. Waiting bills stay valid, and the old fault is back.
+
 ## The Revision Fee and Firm Rates Release
 
 > **Already performed on mainnet, 2026-12-30 16:56:22 UTC** (code hash `ae42bacd…`, source verified). Spec

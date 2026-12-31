@@ -674,6 +674,13 @@ Deferred unstakes reserve the tokens (`total_unstaking`), mint a bill on the **e
 non-open participation (so payout happens at the first opportunity), and pay out GRAM at the
 rate current when the bill burns.
 
+When the treasury is short of coins as a bill burns, `burn_tokens` postpones the unstake: it mints a new bill in the
+next round that holds bills, on the gas money the old bill has left. It does so only when that covers
+`postponed_bill_fee`: this burn, the new bill, its burn, and the payout or give-back at its end. Otherwise, or with no
+later round, the owner gets the hGRAM back (`rollback_unstake`). The treasury never pays for a postponement, because its
+own coins are the storage reserve. The wallet's minimum fee covers one. See
+`docs/specs/2026-12-29-postponed-unstake-fee-and-round-limit.md`.
+
 "Enough liquid GRAM" is the balance less three things the treasury cannot spend: the 10 GRAM
 storage floor (`fee::treasury_storage`), the borrowers' collateral (`total_borrowers_stake`),
 and the fees standing loan requests have prepaid for their rounds' message chains
@@ -758,7 +765,8 @@ bill was already burned (`burn_bill` throws `err::stopped` on a second try), bec
 counted in `next_item_index` but its `assign_bill` aborted so the account was never
 initialised, because the collection's own `bill_burned` transaction aborted after the bill
 had already committed `revoked_at`, or because the bill was reaped for storage after an
-earlier burn. In every case the message is non-bounceable, so the collection is never told.
+earlier burn. Until the release of 2026-12-31 it could also be a bill postponed twice, whose gas money had
+run out. In every case the message is non-bounceable, so the collection is never told.
 
 A wedged round holds nothing else back — `burning` satisfies neither `owes_reward?` nor
 `holds_bills?`, so later rounds proceed normally — but it occupies a participation slot and

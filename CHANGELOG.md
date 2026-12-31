@@ -18,6 +18,28 @@ This file starts at **2026-07-16**. Earlier history is in the git log.
 
 ---
 
+## 2026-12-31: a postponed unstake never runs out of gas
+
+**Treasury code** `5eb93420bffe3308b22e6fa0cd8057b3ff97cb62607fd49e4a21775ce6cfff35`, deployed 2026-12-31 11:56:53
+UTC, source verified · No migrator · Spec
+[`2026-12-29-postponed-unstake-fee-and-round-limit.md`](docs/specs/2026-12-29-postponed-unstake-fee-and-round-limit.md)
+
+- **A deferred unstake is postponed only when its bill can pay for it.** When the treasury is short of coins as a bill
+  burns, the unstake moves to a later round as a new bill, on the gas money the old one has left. A bill with the
+  wallet's minimum fee could be postponed twice, ran out at its third burn, and stopped the payouts of every bill
+  behind it until the governor repaired the round. Now a bill that cannot pay for one more postponement and its payout
+  ends there: the owner gets the hGRAM back and can unstake again. No coins could leave the treasury through the
+  fault, and in the 34 days before 2026-12-29 no unstake was postponed.
+- **The minimum fee still pays for one postponement**, so a large unstake can wait one more round as before. A bill
+  that carries more can be postponed more often.
+- **An empty treasury skips the log of a give-back.** The treasury's own coins pay for it, and failing there would
+  have lost the tokens.
+- **For integrators:** no message changed shape. An unstake can now also end in a rollback while a later round is left.
+- `gas::burn_tokens_cost` (25,000) records what `burn_tokens` can use. The limit of 8 rounds stays and has a test now.
+- Declined: paying the postponement from the treasury, which spends its storage reserve; a higher minimum fee in the
+  wallet; a counter in every bill; a lower limit of rounds. Left open: a large rise of gas prices, or many months,
+  between a postponement and the next burn.
+
 ## 2026-12-30: a revision pays its own cost, and rates only go up
 
 **Treasury code** `ae42bacdc9084e3522f7c41f8f27979dec550f1d47c3f861bd581f00724a5445`, deployed 2026-12-30 16:56:22
