@@ -871,6 +871,39 @@ cell find_code(cell dict, int round_since) inline {
     send_msg(false, fixed_parent.to_builder(), null(), minted, 0, send::remaining_value);
 }
 
+;; What a bill must bring to be postponed: this burn, its new bill, the next burn, and the end of it, which is the payout
+;; or the tokens going back. It is the share that unstake_tokens_fee and unstake_all_fee set aside for a second try, so
+;; an unstake that attached exactly that fee is postponed once, with one version of the collection and bill code.
+;; For that it counts gas::burn_tokens as they do, and not its _cost twin: the forward fees, counted for full cells,
+;; cover the difference. The forward fees of mint_bill and assign_bill count the collection's and the bill's code as
+;; library cells. With their full code this is too low, and so are unstake_tokens_fee and burn_all_fee.
+int postponed_bill_fee() inline_ref {
+    int compute_gas =
+        gas::burn_tokens + ;; the postponement itself
+        gas::mint_bill +
+        gas::assign_bill +
+        gas::burn_bill +
+        gas::bill_burned +
+        gas::burn_tokens +
+        gas::proxy_tokens_burned +
+        gas::tokens_burned;
+    int compute_fee = get_compute_fee(compute_gas, false);
+
+    int s_fwd_fee = get_forward_fee(0, 0, false);
+    int m_fwd_fee = get_forward_fee(1, 1023, false);
+    int l_fwd_fee = get_forward_fee(1 + 3, 1023 * 2, false);
+    int forward_fee =
+        l_fwd_fee + ;; mint_bill
+        l_fwd_fee + ;; assign_bill
+        s_fwd_fee + ;; burn_bill
+        m_fwd_fee + ;; bill_burned
+        m_fwd_fee + ;; burn_tokens
+        m_fwd_fee + ;; proxy_tokens_burned
+        m_fwd_fee; ;; tokens_burned
+
+    return compute_fee + forward_fee;
+}
+
 () burn_tokens(slice src, slice s) impure inline {
     unpack_extension();
 
@@ -917,13 +950,20 @@ cell find_code(cell dict, int round_since) inline {
             }
         } until ~ f?;
 
-        ifnot next_round_since {
-            ;; No round left to postpone to. The bill has already been burned, so nothing survives to
+        int postponed_fee = postponed_bill_fee();
+        if (next_round_since == 0) | (incoming_ton < postponed_fee) {
+            ;; No round left to postpone to, or a bill that cannot pay for one more postponement. The treasury does
+            ;; not pay it: its own coins are the storage reserve. A bill minted with less would run dry in the middle
+            ;; of its burn and stop every bill behind it. This bill has already been burned, so nothing survives to
             ;; drive a later retry: returning here would destroy the owner's tokens outright and leave
-            ;; total_unstaking counting an unstake that can never finish, which shrinks every future
-            ;; round's stake through the reserved_amount term in distribute. Roll the unstake back
-            ;; instead, exactly as reserve_tokens does when it cannot reserve the coins.
-            log_failed_burning_tokens(round_since, total_coins, total_tokens, coins, tokens, owner);
+            ;; total_unstaking counting an unstake that can never finish, which shrinks every future round's
+            ;; stake through the reserved_amount term in distribute. Roll the unstake back instead, exactly as
+            ;; reserve_tokens does when it cannot reserve the coins.
+            ;; The treasury's own coins pay for the log, so an empty treasury skips it: failing here would
+            ;; destroy the tokens.
+            if available_ton + fee::treasury_storage >= postponed_fee {
+                log_failed_burning_tokens(round_since, total_coins, total_tokens, coins, tokens, owner);
+            }
 
             ;; fixed_parent rather than parent: the wallet that holds this owner's unstaking balance
             ;; sits under the parent recorded on the bill, which set_parent may have replaced since.

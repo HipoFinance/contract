@@ -1819,6 +1819,62 @@ describe('Loan', () => {
         accumulateFees(result2.transactions)
     })
 
+    for (const otherRounds of [7, 8]) {
+        const accepted = otherRounds < 8
+        it(`should ${accepted ? 'take' : 'refuse'} the first bid of a round when ${String(otherRounds)} other rounds exist`, async () => {
+            const times = await treasury.getTimes()
+            const electedFor = times.nextRoundSince - times.currentRoundSince
+            const since = BigInt(Math.floor(Date.now() / 1000)) - electedFor / 2n
+            const until = since + electedFor
+            setConfig(blockchain, config.currentValidators, createVset(since, until))
+
+            const state = await treasury.getTreasuryState()
+            for (let i = 1n; i <= BigInt(otherRounds); i += 1n) {
+                state.participations.set(until - i * electedFor, { state: ParticipationState.Held })
+            }
+            const treasuryBalance = await treasury.getBalance()
+            await blockchain.setShardAccount(
+                treasury.address,
+                createShardAccount({
+                    workchain: 0,
+                    address: treasury.address,
+                    code: treasuryCode,
+                    data: treasuryConfigToCell(state),
+                    balance: treasuryBalance,
+                }),
+            )
+
+            const borrower = await blockchain.treasury('borrower')
+            const balanceBefore = await borrower.getBalance()
+            const result = await treasury.sendRequestLoanV2(borrower.getSender(), {
+                value: toNano('151') + fees.requestLoanFee,
+                roundSince: until,
+                loanAmount: '300000',
+                seatFee: '5',
+                maxStake: '0',
+                newStakeMsg: emptyNewStakeMsg,
+            })
+
+            expect(result.transactions).toHaveTransaction({
+                from: borrower.address,
+                to: treasury.address,
+                body: bodyOp(op.requestLoanV2),
+                success: accepted,
+                exitCode: accepted ? 0 : err.notAcceptingLoanRequests,
+            })
+            const after = await treasury.getTreasuryState()
+            expect(after.participations.size).toBe(8)
+            expect(after.participations.has(until)).toBe(accepted)
+            const spent = balanceBefore - (await borrower.getBalance())
+            if (accepted) {
+                expect(spent).toBeGreaterThan(toNano('151'))
+            } else {
+                expect(spent).toBeLessThan(toNano('0.1')) // the bid came back, less gas
+                expect(await treasury.getBalance()).toEqual(treasuryBalance)
+            }
+        })
+    }
+
     it('should handle dense election spans', async () => {
         const electedFor = 3600n
         const electionsStartBefore = 1800n

@@ -900,6 +900,66 @@ describe('Max Gas', () => {
         storeComputeGas('burn_tokens', op.burnTokens, resultBurn.transactions[6])
     })
 
+    // The costliest burn_tokens: the round of the bill is already deleted, eight later rounds have the deepest keys, and
+    // the collection and bill code have five versions. Only the last round may hold bills, so the search visits them all.
+    for (const holdsBills of [true, false]) {
+        const outcome = holdsBills ? 'postpones a bill' : 'gives the tokens back'
+        it(`should find max gas for burn_tokens that ${outcome} past eight rounds in a deep dict`, async () => {
+            const staker = await blockchain.treasury('deepStaker')
+            const roundSince = 1795706632n & ~0xffn
+            const laterRounds = [...Array(8).keys()].map((bit) => roundSince + (1n << BigInt(bit)))
+
+            const state = await treasury.getTreasuryState()
+            state.participations = Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue)
+            for (const later of laterRounds) {
+                state.participations.set(later, { state: ParticipationState.Burning })
+            }
+            if (holdsBills) {
+                state.participations.set(laterRounds[7], { state: ParticipationState.Staked })
+            }
+            state.collectionCodes = Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell())
+            state.collectionCodes.set(0n, collectionCode)
+            state.billCodes = Dictionary.empty(Dictionary.Keys.BigUint(32), Dictionary.Values.Cell())
+            state.billCodes.set(0n, billCode)
+            for (const later of laterRounds.slice(4)) {
+                state.collectionCodes.set(later, collectionCode)
+                state.billCodes.set(later, billCode)
+            }
+            expect(state.collectionCodes.size).toBe(5)
+            state.totalUnstaking = toNano('7')
+            await blockchain.setShardAccount(
+                treasury.address,
+                createShardAccount({
+                    workchain: 0,
+                    address: treasury.address,
+                    code: treasuryCode,
+                    data: treasuryConfigToCell(state),
+                    balance: toNano('10') + state.totalBorrowersStake + state.totalRequestFees,
+                }),
+            )
+
+            const collection = await treasury.getCollectionAddress(roundSince)
+            const body = beginCell()
+                .storeUint(op.burnTokens, 32)
+                .storeUint(0, 64)
+                .storeCoins(toNano('7'))
+                .storeAddress(staker.address)
+                .storeAddress(parent.address)
+                .storeUint(roundSince, 32)
+                .endCell()
+            const result = await blockchain.sendMessage(
+                internal({ from: collection, to: treasury.address, value: toNano('0.1'), body }),
+            )
+            expect(result.transactions).toHaveTransaction({
+                from: treasury.address,
+                to: holdsBills ? await treasury.getCollectionAddress(laterRounds[7]) : parent.address,
+                body: bodyOp(holdsBills ? op.mintBill : op.proxyRollbackUnstake),
+            })
+            console.info(`burn_tokens that ${outcome}, deep dict:`, extractUsedGas(result.transactions[0]))
+            storeComputeGas('burn_tokens', op.burnTokens, result.transactions[0])
+        })
+    }
+
     it('should handle a single loan request to log compute gas', async () => {
         const times = await treasury.getTimes()
         const electedFor = times.nextRoundSince - times.currentRoundSince

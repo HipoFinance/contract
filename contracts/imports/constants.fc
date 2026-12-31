@@ -186,18 +186,19 @@ const int op::remove_library = 0x6bd0ce52;
 
 
 ;; Every gas::* below is what its op costs, and fee functions add them up to decide what a caller must
-;; attach. Four of them cannot be changed, because the Wallet compiles them in; two of those are short
+;; attach. Four of them cannot be changed, because the Wallet compiles them in; three of those are short
 ;; of what their ops burn today and carry a `_cost` twin that is:
 ;;
 ;;   gas::migrate_wallet  -- summed by upgrade_wallet_fee()
 ;;   gas::send_unstake_all -- summed by unstake_all_fee(); short again by 150 gas since the recovery release
 ;;                           (docs/specs/2026-12-16-recovery-retry-and-governance-guards.md) made the
 ;;                           treasury's code larger
+;;   gas::burn_tokens     -- summed by unstake_tokens_fee() and unstake_all_fee(); short when the coins are missing
+;;                           and the search for the next round that holds bills passes several rounds without any.
+;;                           postponed_bill_fee() reads the frozen one on purpose, see there.
 ;;
-;; The other two are frozen too but cover their ops again: gas::burn_tokens (unstake_tokens_fee()) since the
-;; loan config release took four fields out of the extension every such op parses, and gas::reserve_tokens
-;; (unstake_tokens_fee()) since the release in which deposits stopped minting bills made the treasury's code
-;; smaller, so their twins were dropped.
+;; The fourth, gas::reserve_tokens (unstake_tokens_fee()), covers its op again since the release in which deposits
+;; stopped minting bills made the treasury's code smaller, so its twin was dropped.
 ;;
 ;; All three of those fee functions are compiled into wallet.fc. Raising a constant they read changes the
 ;; Wallet code cell, and then this repo no longer compiles to the wallet deployed on mainnet, which is
@@ -228,6 +229,7 @@ const int gas::unstake_tokens = 9040;
 const int gas::proxy_reserve_tokens = 6538;
 const int gas::reserve_tokens = 15798; ;; frozen, see above
 const int gas::burn_tokens = 17738; ;; frozen, see above
+const int gas::burn_tokens_cost = 25000;
 const int gas::proxy_tokens_burned = 7307;
 const int gas::tokens_burned = 7179;
 const int gas::send_unstake_all = 14031; ;; frozen, see above

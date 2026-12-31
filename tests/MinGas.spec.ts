@@ -1,7 +1,14 @@
 import { compile } from '@ton/blueprint'
-import { Blockchain, BlockchainTransaction, createShardAccount, SandboxContract, TreasuryContract } from '@ton/sandbox'
+import {
+    Blockchain,
+    BlockchainTransaction,
+    createShardAccount,
+    internal,
+    SandboxContract,
+    TreasuryContract,
+} from '@ton/sandbox'
 import '@ton/test-utils'
-import { Cell, Dictionary, fromNano, toNano } from '@ton/core'
+import { beginCell, Cell, Dictionary, fromNano, toNano } from '@ton/core'
 import { bodyOp, createVset, emptyNewStakeMsg, setConfig, updateFeeConfig } from './helper'
 import { config, err, op } from '../wrappers/common'
 import {
@@ -500,18 +507,15 @@ describe('Min Gas', () => {
     })
 
     // Both tests above stop after one round. But an unstake bill that burns while the treasury is
-    // still illiquid is neither paid nor rolled back: burn_tokens mints a NEW bill on the next round
-    // that holds bills, and the staker's purse travels with it, because mint_bill forwards the
-    // remaining value and a bill hands its whole balance back when it burns. unstake_tokens_fee
-    // budgets exactly one such retry -- the lines marked "second try" -- so the question is what
-    // happens on the third round, and the fourth.
+    // still illiquid is not paid: burn_tokens mints a NEW bill on the next round that holds bills, as
+    // long as the old one brings enough for that, and the staker's purse travels with it, because
+    // mint_bill forwards the remaining value and a bill hands its whole balance back when it burns.
+    // unstake_tokens_fee budgets exactly one such retry -- the lines marked "second try" -- so the
+    // question is what happens on the third round, and the fourth.
     //
-    // The answer is that a postponement does not draw on the staker's fee at all. Each round the
-    // treasury fronts burn_all_fee to the collection, the collection spends burn_bill_fee to burn the
-    // bill, and the bill returns everything it holds -- so the purse comes out of every round LARGER
-    // than it went in. The "second try" budget is a reserve that is never touched. This test walks
-    // four postponements and asserts the purse never shrinks, which is the property that makes the
-    // number of rounds irrelevant.
+    // The purse grows here only because retry_burn_all passes on 0.02 GRAM, far more than the treasury
+    // attaches when it burns a round by itself, and the first bill of a round keeps what is left of it.
+    // On the treasury's own funding every purse shrinks, the first one too: see 'Postponed bills' below.
     it('should keep funding a postponed unstake round after round on exactly the fee', async () => {
         const staker = await blockchain.treasury('staker')
         const walletAddress = await parent.getWalletAddress(staker.address)
@@ -593,6 +597,320 @@ describe('Min Gas', () => {
             (paidOut - toNano('5')).toString(),
         )
         expect(paidOut).toBeGreaterThan(toNano('5'))
+    })
+
+    // burn_tokens postpones a bill only when the bill can pay for it, and gives the tokens back otherwise. The unstakes
+    // here attach exactly the fee the wallet demands, which pays for two burns: one postponement and the end.
+    describe('Postponed bills', () => {
+        // The live spacing of rounds, and the keys that make the participations dict deepest: each one leaves the
+        // path to the first at another bit.
+        const firstRound = 1795706632n
+        const spacedRounds = [...Array(8).keys()].map((i) => firstRound + BigInt(i) * 65536n)
+        const alignedRound = firstRound & ~0x7fn
+        const deepRounds = [alignedRound, ...[...Array(7).keys()].map((i) => alignedRound + (1n << BigInt(i)))]
+
+        const illiquid = toNano('13') // 3 GRAM above the storage reserve, against 5 GRAM for each unstake
+        const liquid = toNano('60')
+        const postponedBillFee = 6595806n // postponed_bill_fee() at the prices of updateFeeConfig
+        // Passed on by retry_burn_all, this leaves the collection with no more than the treasury attaches when it burns
+        // a round by itself. More would hide a bill that runs dry, because the first bill keeps what is left.
+        const burnValue = toNano('0.00358')
+
+        function opOf(tx: BlockchainTransaction): number {
+            const body = tx.inMessage?.body.beginParse()
+            return body != null && body.remainingBits >= 32 ? body.preloadUint(32) : 0
+        }
+
+        // What the treasury itself adds to the new bill: what left with mint_bill, plus what this transaction and the
+        // message cost, less what burn_tokens brought in.
+        function addedByTreasury(tx: BlockchainTransaction): bigint | undefined {
+            const desc = tx.description
+            const mint = tx.outMessages.values().find((m) => m.body.beginParse().preloadUint(32) === op.mintBill)
+            if (
+                mint?.info.type !== 'internal' ||
+                tx.inMessage?.info.type !== 'internal' ||
+                desc.type !== 'generic' ||
+                desc.computePhase.type !== 'vm'
+            ) {
+                return undefined
+            }
+            const forwardFees = desc.actionPhase?.totalFwdFees ?? 0n
+            return mint.info.value.coins + forwardFees + desc.computePhase.gasFees - tx.inMessage.info.value.coins
+        }
+
+        async function unstakeWithMinimumFee(count: number, rounds: bigint[], extra = 0n) {
+            const wallets: SandboxContract<Wallet>[] = []
+            const stakers: SandboxContract<TreasuryContract>[] = []
+            for (let i = 0; i < count; i++) {
+                const staker = await blockchain.treasury('postponedStaker' + String(i))
+                await treasury.sendDepositCoins(staker.getSender(), { value: toNano('10') + fees.depositCoinsFee })
+                stakers.push(staker)
+                const walletAddress = await parent.getWalletAddress(staker.address)
+                wallets.push(blockchain.openContract(Wallet.createFromAddress(walletAddress)))
+            }
+            const state = await treasury.getTreasuryState()
+            for (const roundSince of rounds) {
+                state.participations.set(roundSince, { state: ParticipationState.Staked })
+            }
+            await setTreasuryState(state, illiquid)
+            for (let i = 0; i < count; i++) {
+                const result = await wallets[i].sendUnstakeTokens(stakers[i].getSender(), {
+                    value: (await wallets[i].getWalletFees()).unstakeTokensFee + extra,
+                    tokens: '5',
+                })
+                expect(failedTransactions(result)).toHaveLength(0)
+            }
+            expect((await treasury.getTreasuryState()).totalUnstaking).toEqual(toNano('5') * BigInt(count))
+            return wallets
+        }
+
+        // Burns the bills of a round with a treasury that holds this balance. retry_burn_all passes its value on, so
+        // the burn itself takes nothing from the balance.
+        async function burnRound(roundSince: bigint, balance: bigint, collateral = 0n, requestFees = 0n) {
+            const state = await treasury.getTreasuryState()
+            state.participations.set(roundSince, { state: ParticipationState.Burning })
+            state.totalBorrowersStake = collateral
+            state.totalRequestFees = requestFees
+            await setTreasuryState(state, balance)
+            const result = await treasury.sendRetryBurnAll(governor.getSender(), {
+                value: burnValue,
+                roundSince,
+            })
+            const count = (code: number) => result.transactions.filter((tx) => opOf(tx) === code).length
+            return {
+                failed: failedTransactions(result).length,
+                postponed: count(op.mintBill),
+                givenBack: count(op.rollbackUnstake),
+                paid: count(op.tokensBurned),
+                deleted: !(await treasury.getTreasuryState()).participations.has(roundSince),
+                balance: await treasury.getBalance(),
+                added: result.transactions
+                    .filter((tx) => opOf(tx) === op.burnTokens)
+                    .map(addedByTreasury)
+                    .filter((added) => added != null),
+            }
+        }
+
+        async function expectNothingUnstaking() {
+            expect((await treasury.getTreasuryState()).totalUnstaking).toEqual(0n)
+        }
+
+        it('should burn on no more coins than the treasury attaches by itself', async () => {
+            const burnAllValue = (result: { transactions: BlockchainTransaction[] }) => {
+                const info = result.transactions.find((tx) => opOf(tx) === op.burnAll)?.inMessage?.info
+                return info?.type === 'internal' ? info.value.coins : 0n
+            }
+            await unstakeWithMinimumFee(1, spacedRounds)
+
+            const state = await treasury.getTreasuryState()
+            state.participations.set(spacedRounds[0], { state: ParticipationState.ReadyToBurn })
+            state.participations.set(spacedRounds[1], { state: ParticipationState.Burning })
+            await setTreasuryState(state, illiquid)
+            const retried = await treasury.sendRetryBurnAll(governor.getSender(), {
+                value: burnValue,
+                roundSince: spacedRounds[1],
+            })
+            const released = await treasury.sendRetryBurnReady(governor.getSender(), { value: '0.1' })
+
+            expect(burnAllValue(retried)).toBeGreaterThan(0n)
+            expect(burnAllValue(retried)).toBeLessThanOrEqual(burnAllValue(released))
+            console.info(
+                '    burn_all arrives with %s, and with %s from the treasury itself',
+                burnAllValue(retried).toString(),
+                burnAllValue(released).toString(),
+            )
+        })
+
+        async function expectTokensBack(wallets: SandboxContract<Wallet>[]) {
+            for (const wallet of wallets) {
+                const [tokens, , unstaking] = await wallet.getWalletState()
+                expect([tokens, unstaking]).toEqual([toNano('10'), 0n])
+            }
+            await expectNothingUnstaking()
+        }
+
+        for (const [count, name, rounds] of [
+            [1, 'live', spacedRounds],
+            [4, 'live', spacedRounds],
+            [4, 'the deepest', deepRounds],
+        ] as const) {
+            const unstakes = `${String(count)} minimum-fee unstakes with ${name} keys`
+
+            it(`should postpone once and then pay, ${unstakes}`, async () => {
+                await unstakeWithMinimumFee(count, [...rounds])
+                const first = await burnRound(rounds[0], illiquid)
+                expect(first).toMatchObject({ failed: 0, postponed: count, givenBack: 0, deleted: true })
+                expect(first.added).toEqual(Array(count).fill(0n))
+                const second = await burnRound(rounds[1], liquid)
+                expect(second).toMatchObject({ failed: 0, paid: count, deleted: true })
+                await expectNothingUnstaking()
+            })
+
+            it(`should postpone once and then give the tokens back, ${unstakes}`, async () => {
+                const wallets = await unstakeWithMinimumFee(count, [...rounds])
+                expect(await burnRound(rounds[0], illiquid)).toMatchObject({ failed: 0, postponed: count })
+                const second = await burnRound(rounds[1], illiquid)
+                expect(second).toMatchObject({ failed: 0, postponed: 0, givenBack: count, deleted: true })
+                await expectTokensBack(wallets)
+            })
+        }
+
+        for (const later of ['pay them', 'give their tokens back'] as const) {
+            it(`should postpone bills that carry enough seven times on their own coins and then ${later}`, async () => {
+                const wallets = await unstakeWithMinimumFee(3, spacedRounds, toNano('0.1'))
+                for (const roundSince of spacedRounds.slice(0, -1)) {
+                    const burn = await burnRound(roundSince, illiquid)
+                    expect(burn).toMatchObject({ failed: 0, postponed: 3, givenBack: 0, deleted: true })
+                    expect(burn.added).toEqual([0n, 0n, 0n])
+                    expect(burn.balance).toBeGreaterThanOrEqual(illiquid)
+                }
+                const pay = later === 'pay them'
+                const last = await burnRound(spacedRounds[7], pay ? liquid : illiquid)
+                expect(last).toMatchObject({ failed: 0, paid: pay ? 3 : 0, givenBack: pay ? 0 : 3, deleted: true })
+                if (pay) {
+                    await expectNothingUnstaking()
+                } else {
+                    await expectTokensBack(wallets)
+                }
+            })
+        }
+
+        for (const balance of ['0', '0.0000001', '0.0001', '0.003', '0.0065', '0.0067', '1', '10']) {
+            it(`should lose no unstake with ${balance} GRAM in the treasury`, async () => {
+                const wallets = await unstakeWithMinimumFee(4, spacedRounds)
+                const first = await burnRound(spacedRounds[0], toNano(balance))
+                expect(first).toMatchObject({ failed: 0, postponed: 4, givenBack: 0, deleted: true })
+                const second = await burnRound(spacedRounds[1], toNano(balance))
+                expect(second).toMatchObject({ failed: 0, postponed: 0, givenBack: 4, deleted: true })
+                await expectTokensBack(wallets)
+            })
+
+            it(`should give the tokens back without a later round and with ${balance} GRAM in the treasury`, async () => {
+                const wallets = await unstakeWithMinimumFee(3, [firstRound])
+                const burn = await burnRound(firstRound, toNano(balance))
+                expect(burn).toMatchObject({ failed: 0, givenBack: 3, deleted: true })
+                await expectTokensBack(wallets)
+            })
+        }
+
+        for (const [name, collateral, requestFees] of [
+            ['collateral of the borrowers', toNano('1000'), 0n],
+            ['request fees', 0n, toNano('30')],
+        ] as const) {
+            it(`should take nothing from the ${name}`, async () => {
+                await unstakeWithMinimumFee(4, spacedRounds)
+                const reserved = collateral + requestFees
+                const first = await burnRound(spacedRounds[0], reserved, collateral, requestFees)
+                expect(first).toMatchObject({ failed: 0, postponed: 4, deleted: true })
+                expect(first.balance).toBeGreaterThanOrEqual(reserved)
+                const second = await burnRound(spacedRounds[1], reserved, collateral, requestFees)
+                expect(second).toMatchObject({ failed: 0, givenBack: 4, deleted: true })
+                expect(second.balance).toBeGreaterThanOrEqual(reserved)
+            })
+        }
+
+        // The hardest case for the threshold: a bill that brings exactly postponed_bill_fee, minted past eight rounds at
+        // the deepest keys with several versions of the collection and bill code, then burned between two other bills,
+        // so that it also pays for the burn of the next one. It ends with coins to pay it, with nothing in the
+        // treasury, or short of coins past seven later rounds without bills, which is the costliest end because the
+        // search is long and the log is written.
+        for (const [outcome, versions] of [
+            ['paid', 1],
+            ['paid', 7],
+            ['given back', 1],
+            ['given back', 7],
+            ['given back past seven rounds', 1],
+            ['given back past seven rounds', 5],
+        ] as const) {
+            it(`should bring a bill with exactly the needed coins to its end, ${outcome}, ${String(versions)} code versions`, async () => {
+                const staker = await blockchain.treasury('thresholdStaker')
+                await treasury.sendDepositCoins(staker.getSender(), { value: toNano('20') + fees.depositCoinsFee })
+                const wallet = blockchain.openContract(
+                    Wallet.createFromAddress(await parent.getWalletAddress(staker.address)),
+                )
+                const lastRound = deepRounds[7]
+                const state = await treasury.getTreasuryState()
+                for (const roundSince of deepRounds.slice(1)) {
+                    state.participations.set(roundSince, { state: ParticipationState.Burning })
+                }
+                state.participations.set(lastRound, { state: ParticipationState.Staked })
+                for (const roundSince of deepRounds.slice(9 - versions)) {
+                    state.collectionCodes.set(roundSince, collectionCode)
+                    state.billCodes.set(roundSince, billCode)
+                }
+                await setTreasuryState(state, illiquid)
+                // One bill in the last round, and one in the first, which is then deleted: the burn below plays its bill.
+                const unstakeOne = async () => {
+                    const unstake = await wallet.sendUnstakeTokens(staker.getSender(), {
+                        value: toNano('0.1'),
+                        tokens: '5',
+                    })
+                    expect(failedTransactions(unstake)).toHaveLength(0)
+                }
+                await unstakeOne()
+                const withFirst = await treasury.getTreasuryState()
+                withFirst.participations.set(deepRounds[0], { state: ParticipationState.Staked })
+                await setTreasuryState(withFirst, illiquid)
+                await unstakeOne()
+                const withoutFirst = await treasury.getTreasuryState()
+                withoutFirst.participations.delete(deepRounds[0])
+                await setTreasuryState(withoutFirst, illiquid)
+                expect(withoutFirst.totalUnstaking).toEqual(toNano('10'))
+
+                const burnTokens = async (value: bigint) => {
+                    const body = beginCell()
+                        .storeUint(op.burnTokens, 32)
+                        .storeUint(0, 64)
+                        .storeCoins(toNano('5'))
+                        .storeAddress(staker.address)
+                        .storeAddress(parent.address)
+                        .storeUint(deepRounds[0], 32)
+                        .endCell()
+                    const from = await treasury.getCollectionAddress(deepRounds[0])
+                    const result = await blockchain.sendMessage(internal({ from, to: treasury.address, value, body }))
+                    expect(failedTransactions(result)).toHaveLength(0)
+                    return result.transactions.map(opOf)
+                }
+                const postponed = await burnTokens(postponedBillFee)
+                expect(postponed).toContain(op.mintBill)
+                expect(postponed).not.toContain(op.rollbackUnstake)
+                await unstakeOne()
+
+                blockchain.now = Math.floor(Date.now() / 1000) + 30 * 86400
+                if (outcome === 'given back past seven rounds') {
+                    const later = await treasury.getTreasuryState()
+                    later.participations = Dictionary.empty(Dictionary.Keys.BigUint(32), participationDictionaryValue)
+                    for (const distance of [0n, 1n, 2n, 4n, 8n, 16n, 32n, 64n]) {
+                        later.participations.set(lastRound + distance, { state: ParticipationState.Burning })
+                    }
+                    await setTreasuryState(later, illiquid)
+                }
+                const balance = { paid: liquid, 'given back': 0n, 'given back past seven rounds': illiquid }[outcome]
+                const end = await burnRound(lastRound, balance)
+                expect(end).toMatchObject({ failed: 0, deleted: true, postponed: 0 })
+                expect([end.paid, end.givenBack]).toEqual(outcome === 'paid' ? [3, 0] : [0, 3])
+            })
+        }
+
+        it('should give the tokens back when a bill brings less than one more postponement needs', async () => {
+            const staker = await blockchain.treasury('postponedStaker0')
+            const wallets = await unstakeWithMinimumFee(1, spacedRounds)
+            const body = beginCell()
+                .storeUint(op.burnTokens, 32)
+                .storeUint(0, 64)
+                .storeCoins(toNano('5'))
+                .storeAddress(staker.address)
+                .storeAddress(parent.address)
+                .storeUint(spacedRounds[0], 32)
+                .endCell()
+            const from = await treasury.getCollectionAddress(spacedRounds[0])
+            const result = await blockchain.sendMessage(
+                internal({ from, to: treasury.address, value: postponedBillFee - 1n, body }),
+            )
+            expect(failedTransactions(result)).toHaveLength(0)
+            expect(result.transactions.map(opOf)).toContain(op.rollbackUnstake)
+            await expectTokensBack(wallets)
+        })
     })
 
     it('should print average gas usage for stake and unstake', async () => {
